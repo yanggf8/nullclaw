@@ -14680,6 +14680,31 @@ test "Agent max_tokens override wins for an unknown model" {
     try std.testing.expectEqual(@as(?u32, 32000), agent.max_tokens_override);
 }
 
+test "Agent reasoning_effort from config reaches the agent with and without a profile" {
+    const allocator = std.testing.allocator;
+    var cfg = Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .default_model = "GLM-5.3",
+        .allocator = allocator,
+    };
+    cfg.reasoning_effort = "none";
+
+    var noop = observability.NoopObserver{};
+    var plain = try Agent.fromConfigWithProfile(allocator, &cfg, undefined, &.{}, null, noop.observer(), null);
+    defer plain.deinit();
+    try std.testing.expectEqualStrings("none", plain.reasoning_effort.?);
+
+    const profile = config_types.NamedAgentConfig{
+        .name = "p",
+        .provider = "openrouter",
+        .model = "GLM-5.3",
+    };
+    var named = try Agent.fromConfigWithProfile(allocator, &cfg, undefined, &.{}, null, noop.observer(), profile);
+    defer named.deinit();
+    try std.testing.expectEqualStrings("none", named.reasoning_effort.?);
+}
+
 test "Agent turn records a truncated response" {
     const allocator = std.testing.allocator;
     var provider_state = NoToolsTestProvider{ .replies = &.{

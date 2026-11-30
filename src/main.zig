@@ -409,7 +409,7 @@ fn printAgentUsage() void {
         \\  --model MODEL                 Override default model
         \\  --temperature TEMP            Override sampling temperature
         \\  --max-tokens N                Cap output tokens (thinking included) for this call
-        \\  --reasoning-effort E          Thinking budget for this call: none|minimal|low|medium|high|xhigh
+        \\  --reasoning-effort E          Thinking for this call: none (off)|minimal|low|medium|high|xhigh
         \\  --workspace PATH              Override workspace directory
         \\  --skill SKILL                 Activate a named skill at startup
         \\  --verbose, -v                 Enable verbose logging

@@ -674,7 +674,13 @@ fn appendAnthropicThinkingConfig(
     reasoning_effort: ?[]const u8,
 ) !void {
     const effort = root.normalizeOpenAiReasoningEffort(reasoning_effort) orelse return;
-    if (std.ascii.eqlIgnoreCase(effort, "none")) return;
+    if (std.ascii.eqlIgnoreCase(effort, "none")) {
+        // Explicitly requested: turn thinking off (some compatible endpoints
+        // ignore budget_tokens, so this is the only reliable lever). Unset
+        // (null, handled above) leaves the provider default untouched.
+        try buf.appendSlice(allocator, ",\"thinking\":{\"type\":\"disabled\"}");
+        return;
+    }
 
     // Anthropic extended thinking requires a budget. Keep a conservative floor
     // and never exceed output budget.
@@ -1163,7 +1169,7 @@ test "buildChatRequestBody low effort with max_tokens 32000 gives a 1024 thinkin
     try std.testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}") != null);
 }
 
-test "buildChatRequestBody omits thinking config when reasoning_effort is none" {
+test "reasoning_effort none disables thinking in both request builders" {
     const allocator = std.testing.allocator;
     const msgs = [_]ChatMessage{
         .{ .role = .user, .content = "hello" },
@@ -1175,8 +1181,29 @@ test "buildChatRequestBody omits thinking config when reasoning_effort is none" 
 
     const body = try buildChatRequestBody(allocator, req, "claude-3-opus", 0.7);
     defer allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"disabled\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "budget_tokens") == null);
 
+    const sbody = try buildStreamingChatRequestBody(allocator, req, "claude-3-opus", 0.7);
+    defer allocator.free(sbody);
+    try std.testing.expect(std.mem.indexOf(u8, sbody, "\"thinking\":{\"type\":\"disabled\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sbody, "budget_tokens") == null);
+}
+
+test "unset reasoning_effort emits no thinking key in either request builder" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]ChatMessage{
+        .{ .role = .user, .content = "hello" },
+    };
+    const req = ChatRequest{ .messages = &msgs };
+
+    const body = try buildChatRequestBody(allocator, req, "claude-3-opus", 0.7);
+    defer allocator.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"thinking\"") == null);
+
+    const sbody = try buildStreamingChatRequestBody(allocator, req, "claude-3-opus", 0.7);
+    defer allocator.free(sbody);
+    try std.testing.expect(std.mem.indexOf(u8, sbody, "\"thinking\"") == null);
 }
 
 test "buildStreamingChatRequestBody contains same messages as non-streaming" {
