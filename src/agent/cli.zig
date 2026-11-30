@@ -374,6 +374,7 @@ const ParsedAgentArgs = struct {
     provider_override: ?[]const u8 = null,
     model_override: ?[]const u8 = null,
     temperature_override: ?f64 = null,
+    max_tokens: ?u32 = null,
     agent_name: ?[]const u8 = null,
     workspace_override: ?[]const u8 = null,
     skill_name: ?[]const u8 = null,
@@ -387,7 +388,16 @@ const AgentArgParseResult = union(enum) {
     ok: ParsedAgentArgs,
     missing_value: []const u8,
     invalid_temperature: []const u8,
+    invalid_max_tokens: []const u8,
 };
+
+/// `--max-tokens` value: a decimal u32 greater than zero, else null.
+fn parseMaxTokens(value: []const u8) ?u32 {
+    if (value.len == 0) return null;
+    for (value) |c| if (!std.ascii.isDigit(c)) return null;
+    const n = std.fmt.parseInt(u32, value, 10) catch return null;
+    return if (n == 0) null else n;
+}
 
 fn parseAgentArgs(args: []const []const u8) AgentArgParseResult {
     var parsed = ParsedAgentArgs{};
@@ -415,6 +425,10 @@ fn parseAgentArgs(args: []const []const u8) AgentArgParseResult {
             i += 1;
             const temp = std.fmt.parseFloat(f64, args[i]) catch return .{ .invalid_temperature = args[i] };
             parsed.temperature_override = temp;
+        } else if (std.mem.eql(u8, arg, "--max-tokens")) {
+            if (i + 1 >= args.len) return .{ .missing_value = arg };
+            i += 1;
+            parsed.max_tokens = parseMaxTokens(args[i]) orelse return .{ .invalid_max_tokens = args[i] };
         } else if (std.mem.eql(u8, arg, "--agent")) {
             if (i + 1 >= args.len) return .{ .missing_value = arg };
             i += 1;
@@ -544,6 +558,16 @@ fn writeNoToolsAck(w: *std.Io.Writer) !void {
     try w.writeAll(NO_TOOLS_ACK ++ "\n");
 }
 
+pub const TRUNCATED_LINE = "nullclaw: response truncated (stop_reason=max_tokens)";
+
+fn writeTruncatedLine(w: *std.Io.Writer) !void {
+    try w.writeAll(TRUNCATED_LINE ++ "\n");
+}
+
+fn writeProviderStreamError(w: *std.Io.Writer, detail: []const u8) !void {
+    try w.print("nullclaw: provider stream error: {s}\n", .{detail});
+}
+
 fn applyCliNoTools(agent: *Agent) void {
     agent.tools_disabled = true;
     agent.reflect_after_turn = false;
@@ -645,6 +669,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             log.err("Invalid --temperature value: {s}", .{value});
             return;
         },
+        .invalid_max_tokens => |value| {
+            log.err("Invalid --max-tokens value: {s} (expected a positive integer)", .{value});
+            return error.InvalidAgentArgs;
+        },
     };
     if (agentArgConflict(parsed_args)) |message| {
         log.err("{s}", .{message});
@@ -670,6 +698,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             cfg.temperature = temp;
         }
     }
+    // Output cap for this process's call only (named profiles carry no cap of
+    // their own, so it applies with --agent too). Uses the explicit-override
+    // path of resolveMaxTokens; nothing is written back to the config file.
+    if (parsed_args.max_tokens) |n| cfg.max_tokens = n;
     if (parsed_args.verbose) {
         log.warn("Verbose flag detected, enabling verbose logging", .{});
         verbose.setVerbose(true);
@@ -990,10 +1022,30 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
                 try maybePrintAllProvidersFailedHint(allocator, w, cfg.default_provider);
                 try w.flush();
             }
+            if (err == error.ProviderStreamError) {
+                const detail = providers.snapshotLastApiErrorDetail(allocator) catch null;
+                defer if (detail) |d| allocator.free(d);
+                var err_buf: [1024]u8 = undefined;
+                var err_w = std_compat.fs.File.stderr().writerStreaming(&err_buf);
+                writeProviderStreamError(&err_w.interface, detail orelse "unknown") catch {};
+                err_w.interface.flush() catch {};
+            }
             return err;
         };
         defer allocator.free(response);
         logCliTiming(timing_enabled, cli_start_ms, "turn_done");
+
+        // A reply cut at the output cap is not an answer: fail the call (the
+        // streamed part may already be on stdout) and keep it out of the session.
+        // Streaming (append) writer: a positional one would write at offset 0 of a
+        // redirected stderr file and clobber earlier lines.
+        if (agent.last_turn_truncated) {
+            var trunc_buf: [128]u8 = undefined;
+            var trunc_w = std_compat.fs.File.stderr().writerStreaming(&trunc_buf);
+            writeTruncatedLine(&trunc_w.interface) catch {};
+            trunc_w.interface.flush() catch {};
+            return error.ResponseTruncated;
+        }
 
         persistCliTurn(&agent, message, response);
         logCliTiming(timing_enabled, cli_start_ms, "turn_persisted");
@@ -1524,6 +1576,50 @@ test "writeNoToolsAck writes the fixed line" {
     var w = std.Io.Writer.fixed(&buf);
     try writeNoToolsAck(&w);
     try std.testing.expectEqualStrings("nullclaw: tools disabled\n", w.buffered());
+}
+
+test "parseAgentArgs parses --max-tokens" {
+    const args = [_][]const u8{ "-m", "hi", "--max-tokens", "32000" };
+    const parsed = parseAgentArgs(&args).ok;
+    try std.testing.expectEqual(@as(?u32, 32000), parsed.max_tokens);
+    try std.testing.expectEqualStrings("hi", parsed.message_arg.?);
+}
+
+test "parseAgentArgs rejects a bad --max-tokens" {
+    const bad_values = [_][]const u8{ "0", "-1", "abc", "32000x", "4294967296" };
+    for (bad_values) |value| {
+        const args = [_][]const u8{ "--max-tokens", value };
+        switch (parseAgentArgs(&args)) {
+            .invalid_max_tokens => |got| try std.testing.expectEqualStrings(value, got),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    const missing = [_][]const u8{"--max-tokens"};
+    switch (parseAgentArgs(&missing)) {
+        .missing_value => |opt| try std.testing.expectEqualStrings("--max-tokens", opt),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "parseAgentArgs keeps --max-tokens inside the message value" {
+    const args = [_][]const u8{ "-m", "--max-tokens" };
+    const parsed = parseAgentArgs(&args).ok;
+    try std.testing.expectEqualStrings("--max-tokens", parsed.message_arg.?);
+    try std.testing.expect(parsed.max_tokens == null);
+}
+
+test "writeTruncatedLine writes the fixed line" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeTruncatedLine(&w);
+    try std.testing.expectEqualStrings("nullclaw: response truncated (stop_reason=max_tokens)\n", w.buffered());
+}
+
+test "writeProviderStreamError writes the prefixed message" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeProviderStreamError(&w, "Overloaded");
+    try std.testing.expectEqualStrings("nullclaw: provider stream error: Overloaded\n", w.buffered());
 }
 
 test "noToolsAgenticModelProvider flags provider-prefixed agentic refs" {

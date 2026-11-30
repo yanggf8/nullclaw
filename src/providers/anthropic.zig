@@ -236,6 +236,10 @@ pub const AnthropicProvider = struct {
         }
 
         const model_str = if (root_obj.get("model")) |m| (if (m == .string) m.string else "") else "";
+        const truncated = if (root_obj.get("stop_reason")) |sr|
+            sr == .string and std.mem.eql(u8, sr.string, "max_tokens")
+        else
+            false;
 
         return .{
             .content = if (text_parts.items.len > 0) try text_parts.toOwnedSlice(allocator) else null,
@@ -243,6 +247,7 @@ pub const AnthropicProvider = struct {
             .tool_calls = try tool_calls_list.toOwnedSlice(allocator),
             .usage = usage,
             .model = try allocator.dupe(u8, model_str),
+            .truncated = truncated,
         };
     }
 
@@ -1056,6 +1061,32 @@ test "parseNativeResponse thinking block only no visible text" {
     }
     try std.testing.expect(response.content == null);
     try std.testing.expectEqualStrings("silent reasoning", response.reasoning_content.?);
+}
+
+test "parseNativeResponse flags a max_tokens stop" {
+    const allocator = std.testing.allocator;
+    const truncated_body =
+        \\{"content":[{"type":"text","text":"["}],"stop_reason":"max_tokens","model":"m"}
+    ;
+    const truncated = try AnthropicProvider.parseNativeResponse(allocator, truncated_body);
+    defer {
+        if (truncated.content) |c_val| allocator.free(c_val);
+        allocator.free(truncated.tool_calls);
+        allocator.free(truncated.model);
+    }
+    try std.testing.expectEqualStrings("[", truncated.content.?);
+    try std.testing.expect(truncated.truncated);
+
+    const complete_body =
+        \\{"content":[{"type":"text","text":"["}],"stop_reason":"end_turn","model":"m"}
+    ;
+    const complete = try AnthropicProvider.parseNativeResponse(allocator, complete_body);
+    defer {
+        if (complete.content) |c_val| allocator.free(c_val);
+        allocator.free(complete.tool_calls);
+        allocator.free(complete.model);
+    }
+    try std.testing.expect(!complete.truncated);
 }
 
 test "parseNativeResponse usage missing defaults to zero" {

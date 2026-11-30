@@ -368,6 +368,9 @@ pub const Agent = struct {
     token_limit_override: ?u64 = null,
     max_tokens: u32 = max_tokens_resolver.DEFAULT_MODEL_MAX_TOKENS,
     max_tokens_override: ?u32 = null,
+    /// Set when any provider response in the last `turn()` stopped at the output
+    /// cap. The turn still returns the text; the CLI single-message path fails on it.
+    last_turn_truncated: bool = false,
     reasoning_effort: ?[]const u8 = null,
     verbose_level: VerboseLevel = .off,
     reasoning_mode: ReasoningMode = .off,
@@ -2284,6 +2287,7 @@ pub const Agent = struct {
     /// execute tools, and loop until a final text response is produced.
     pub fn turn(self: *Agent, user_message: []const u8) ![]const u8 {
         self.traceTiming("entered");
+        self.last_turn_truncated = false;
         self.resetTurnToolTrace();
         defer self.resetTurnToolTrace();
         self.context_was_compacted = false;
@@ -2699,6 +2703,7 @@ pub const Agent = struct {
                     .tool_calls = &.{},
                     .usage = stream_result.usage,
                     .model = stream_result.model,
+                    .truncated = stream_result.truncated,
                 };
             } else {
                 self.recordLlmRequestEvent(turn_model_name, messages);
@@ -2871,6 +2876,7 @@ pub const Agent = struct {
                 self.traceTiming("provider_chat_done");
             }
             self.logLlmResponse(iteration + 1, response_attempt, &response);
+            if (response.truncated) self.last_turn_truncated = true;
 
             const duration_ms: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
 
@@ -3168,7 +3174,9 @@ pub const Agent = struct {
                 self.allocator.free(base_text);
 
                 // ── Cache store (only for direct responses, no tool calls) ──
-                if (response_cache_allowed) {
+                // A reply cut at the output cap is never cached: a later identical
+                // prompt would be served the partial text as a success.
+                if (response_cache_allowed and !self.last_turn_truncated) {
                     if (self.response_cache) |rc| {
                         var store_key_buf: [16]u8 = undefined;
                         const sys_prompt = if (self.history.items.len > 0 and self.history.items[0].role == .system)
@@ -14271,6 +14279,8 @@ const NoToolsTestProvider = struct {
         content: []const u8,
         /// When true, the reply also carries one native `shell` tool call.
         native_shell_call: bool = false,
+        /// When true, the reply reports an output-cap stop.
+        truncated: bool = false,
     };
 
     replies: []const Reply,
@@ -14345,6 +14355,7 @@ const NoToolsTestProvider = struct {
             .tool_calls = tool_calls,
             .usage = .{},
             .model = try allocator.dupe(u8, "test-model"),
+            .truncated = reply.truncated,
         };
     }
 
@@ -14645,4 +14656,141 @@ test "Agent tools_disabled adds no priority-tool hint to the message" {
     try std.testing.expectEqualStrings("ok", result);
     try std.testing.expectEqualStrings("echo pwned", provider_state.last_user_content.?);
     try std.testing.expect(!provider_state.last_user_had_parts);
+}
+
+test "Agent max_tokens override wins for an unknown model" {
+    const allocator = std.testing.allocator;
+    var cfg = Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .default_model = "GLM-5.3",
+        .allocator = allocator,
+    };
+    cfg.max_tokens = 32000;
+
+    var noop = observability.NoopObserver{};
+    var agent = try Agent.fromConfig(allocator, &cfg, undefined, &.{}, null, noop.observer());
+    defer agent.deinit();
+
+    try std.testing.expectEqual(@as(u32, 32000), agent.max_tokens);
+    try std.testing.expectEqual(@as(?u32, 32000), agent.max_tokens_override);
+}
+
+test "Agent turn records a truncated response" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{ .replies = &.{
+        .{ .content = "[", .truncated = true },
+        .{ .content = "ok" },
+    } };
+    defer provider_state.deinit();
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &.{});
+    agent.tools_disabled = false;
+    defer agent.deinit();
+
+    const first = try agent.turn("judge these");
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings("[", first);
+    try std.testing.expect(agent.last_turn_truncated);
+
+    const second = try agent.turn("again");
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings("ok", second);
+    try std.testing.expect(!agent.last_turn_truncated);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
+}
+
+test "Agent streaming turn records a truncated stream" {
+    const allocator = std.testing.allocator;
+
+    const TruncatedStreamProvider = struct {
+        stream_calls: usize = 0,
+
+        fn chatWithSystem(_: *anyopaque, allocator_: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+            return allocator_.dupe(u8, "");
+        }
+        fn chat(_: *anyopaque, _: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!ChatResponse {
+            return error.ShouldNotChat;
+        }
+        fn supportsNativeTools(_: *anyopaque) bool {
+            return false;
+        }
+        fn supportsStreaming(_: *anyopaque) bool {
+            return true;
+        }
+        fn streamChat(
+            ptr: *anyopaque,
+            allocator_: std.mem.Allocator,
+            _: providers.ChatRequest,
+            _: []const u8,
+            _: f64,
+            callback: providers.StreamCallback,
+            callback_ctx: *anyopaque,
+        ) anyerror!providers.StreamChatResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.stream_calls += 1;
+            callback(callback_ctx, providers.StreamChunk.textDelta("["));
+            callback(callback_ctx, providers.StreamChunk.finalChunk());
+            return .{ .content = try allocator_.dupe(u8, "["), .truncated = true };
+        }
+        fn getName(_: *anyopaque) []const u8 {
+            return "truncated-stream";
+        }
+        fn deinitFn(_: *anyopaque) void {}
+    };
+
+    var provider_state = TruncatedStreamProvider{};
+    const provider_vtable = Provider.VTable{
+        .chatWithSystem = TruncatedStreamProvider.chatWithSystem,
+        .chat = TruncatedStreamProvider.chat,
+        .supportsNativeTools = TruncatedStreamProvider.supportsNativeTools,
+        .getName = TruncatedStreamProvider.getName,
+        .deinit = TruncatedStreamProvider.deinitFn,
+        .supports_streaming = TruncatedStreamProvider.supportsStreaming,
+        .stream_chat = TruncatedStreamProvider.streamChat,
+    };
+    const provider = Provider{ .ptr = @ptrCast(&provider_state), .vtable = &provider_vtable };
+
+    var agent = try noToolsTestAgent(provider, &.{});
+    defer agent.deinit();
+    const test_cb: providers.StreamCallback = struct {
+        fn cb(_: *anyopaque, _: providers.StreamChunk) void {}
+    }.cb;
+    var stream_dummy: u8 = 0;
+    agent.stream_callback = test_cb;
+    agent.stream_ctx = @ptrCast(&stream_dummy);
+
+    const result = try agent.turn("judge these");
+    defer allocator.free(result);
+
+    try std.testing.expectEqualStrings("[", result);
+    try std.testing.expect(agent.last_turn_truncated);
+    try std.testing.expectEqual(@as(usize, 1), provider_state.stream_calls);
+}
+
+test "Agent never caches a truncated response" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{ .replies = &.{
+        .{ .content = "[", .truncated = true },
+        .{ .content = "[{\"id\":1}]" },
+    } };
+    defer provider_state.deinit();
+
+    var response_cache = try cache.ResponseCache.init(":memory:", 60, 1000);
+    defer response_cache.deinit();
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &.{});
+    agent.response_cache = &response_cache;
+    defer agent.deinit();
+
+    const first = try agent.turn("judge these");
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings("[", first);
+    try std.testing.expect(agent.last_turn_truncated);
+
+    agent.clearHistory();
+    const second = try agent.turn("judge these");
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings("[{\"id\":1}]", second);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
 }

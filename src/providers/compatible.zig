@@ -1107,12 +1107,20 @@ pub const OpenAiCompatibleProvider = struct {
                 const model_str = if (root_obj.get("model")) |m| (if (m == .string) try allocator.dupe(u8, m.string) else try allocator.dupe(u8, "")) else try allocator.dupe(u8, "");
                 errdefer if (model_str.len > 0) allocator.free(model_str);
 
+                // finish_reason=length with a non-empty reply: the output cap cut it short.
+                // (The fully empty case already returned NoResponseContent above.)
+                const truncated = if (choices.array.items[0].object.get("finish_reason")) |fr|
+                    fr == .string and std.mem.eql(u8, fr.string, "length")
+                else
+                    false;
+
                 return .{
                     .content = content,
                     .tool_calls = owned_tool_calls,
                     .usage = usage,
                     .model = model_str,
                     .reasoning_content = reasoning_content,
+                    .truncated = truncated,
                 };
             }
         }
@@ -1943,6 +1951,24 @@ test "parseNativeResponse empty string content with no tools or reasoning return
         error.NoResponseContent,
         OpenAiCompatibleProvider.parseNativeResponse(std.testing.allocator, body),
     );
+}
+
+test "parseNativeResponse flags finish_reason length with content" {
+    const allocator = std.testing.allocator;
+    const body =
+        \\{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}],"model":"glm-5"}
+    ;
+    var result = try OpenAiCompatibleProvider.parseNativeResponse(allocator, body);
+    defer result.deinit(allocator);
+    try std.testing.expectEqualStrings("partial", result.content.?);
+    try std.testing.expect(result.truncated);
+
+    const stop_body =
+        \\{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}],"model":"glm-5"}
+    ;
+    var stop_result = try OpenAiCompatibleProvider.parseNativeResponse(allocator, stop_body);
+    defer stop_result.deinit(allocator);
+    try std.testing.expect(!stop_result.truncated);
 }
 
 test "parseNativeResponse null content with reasoning_content succeeds" {

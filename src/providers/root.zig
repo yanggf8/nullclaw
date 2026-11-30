@@ -206,6 +206,9 @@ pub const ChatResponse = struct {
     model: []const u8 = "",
     /// Optional reasoning/thinking content from models that support it (e.g. Claude extended thinking).
     reasoning_content: ?[]const u8 = null,
+    /// True when the provider stopped at the output cap (Anthropic `stop_reason: "max_tokens"`,
+    /// OpenAI-compatible `finish_reason: "length"`): `content` is incomplete.
+    truncated: bool = false,
 
     /// True when the LLM wants to invoke at least one tool.
     pub fn hasToolCalls(self: ChatResponse) bool {
@@ -275,6 +278,8 @@ pub const StreamChatResult = struct {
     reasoning_content: ?[]const u8 = null,
     usage: TokenUsage = .{},
     model: []const u8 = "",
+    /// True when the stream ended at the output cap; see `ChatResponse.truncated`.
+    truncated: bool = false,
 };
 
 pub fn shouldRecoverPartialStream(accumulated_len: usize, saw_done: bool) bool {
@@ -317,6 +322,7 @@ pub fn emitChatResponseAsStream(
         .reasoning_content = reasoning_content,
         .usage = response.usage,
         .model = response.model,
+        .truncated = response.truncated,
     };
 }
 
@@ -903,6 +909,25 @@ test "emitChatResponseAsStream frees unused chat response fields" {
     try std.testing.expectEqualStrings("hello", result.content.?);
     try std.testing.expectEqualStrings("private reasoning", result.reasoning_content.?);
     try std.testing.expectEqualStrings("test-model", result.model);
+}
+
+test "emitChatResponseAsStream keeps truncated" {
+    const allocator = std.testing.allocator;
+    var response = ChatResponse{
+        .content = try allocator.dupe(u8, "["),
+        .model = try allocator.dupe(u8, "m"),
+        .truncated = true,
+    };
+    const Noop = struct {
+        fn onChunk(_: *anyopaque, _: StreamChunk) void {}
+    };
+    var dummy: u8 = 0;
+    const result = emitChatResponseAsStream(allocator, &response, Noop.onChunk, @ptrCast(&dummy));
+    defer if (result.content) |content| allocator.free(content);
+    defer if (result.model.len > 0) allocator.free(result.model);
+
+    try std.testing.expect(result.truncated);
+    try std.testing.expectEqualStrings("[", result.content.?);
 }
 
 test "Provider.streamChat fallback emits single chunk and final" {
