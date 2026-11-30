@@ -375,6 +375,7 @@ const ParsedAgentArgs = struct {
     model_override: ?[]const u8 = null,
     temperature_override: ?f64 = null,
     max_tokens: ?u32 = null,
+    reasoning_effort: ?[]const u8 = null,
     agent_name: ?[]const u8 = null,
     workspace_override: ?[]const u8 = null,
     skill_name: ?[]const u8 = null,
@@ -389,7 +390,16 @@ const AgentArgParseResult = union(enum) {
     missing_value: []const u8,
     invalid_temperature: []const u8,
     invalid_max_tokens: []const u8,
+    invalid_reasoning_effort: []const u8,
 };
+
+const REASONING_EFFORT_VALUES = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh" };
+
+/// `--reasoning-effort` value: one of the accepted levels (case-insensitive).
+fn isValidReasoningEffort(value: []const u8) bool {
+    for (REASONING_EFFORT_VALUES) |v| if (std.ascii.eqlIgnoreCase(value, v)) return true;
+    return false;
+}
 
 /// `--max-tokens` value: a decimal u32 greater than zero, else null.
 fn parseMaxTokens(value: []const u8) ?u32 {
@@ -429,6 +439,11 @@ fn parseAgentArgs(args: []const []const u8) AgentArgParseResult {
             if (i + 1 >= args.len) return .{ .missing_value = arg };
             i += 1;
             parsed.max_tokens = parseMaxTokens(args[i]) orelse return .{ .invalid_max_tokens = args[i] };
+        } else if (std.mem.eql(u8, arg, "--reasoning-effort")) {
+            if (i + 1 >= args.len) return .{ .missing_value = arg };
+            i += 1;
+            if (!isValidReasoningEffort(args[i])) return .{ .invalid_reasoning_effort = args[i] };
+            parsed.reasoning_effort = args[i];
         } else if (std.mem.eql(u8, arg, "--agent")) {
             if (i + 1 >= args.len) return .{ .missing_value = arg };
             i += 1;
@@ -673,6 +688,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             log.err("Invalid --max-tokens value: {s} (expected a positive integer)", .{value});
             return error.InvalidAgentArgs;
         },
+        .invalid_reasoning_effort => |value| {
+            log.err("Invalid --reasoning-effort value: {s} (expected none|minimal|low|medium|high|xhigh)", .{value});
+            return error.InvalidAgentArgs;
+        },
     };
     if (agentArgConflict(parsed_args)) |message| {
         log.err("{s}", .{message});
@@ -702,6 +721,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     // their own, so it applies with --agent too). Uses the explicit-override
     // path of resolveMaxTokens; nothing is written back to the config file.
     if (parsed_args.max_tokens) |n| cfg.max_tokens = n;
+    // Thinking budget for this call only; never written back to the config.
+    if (parsed_args.reasoning_effort) |e| cfg.reasoning_effort = e;
     if (parsed_args.verbose) {
         log.warn("Verbose flag detected, enabling verbose logging", .{});
         verbose.setVerbose(true);
@@ -1969,4 +1990,36 @@ test "filterNoToolsProviderChain is a no-op without agentic entries" {
     try std.testing.expectEqualStrings("x", out.model_routes[0].hint);
     try std.testing.expectEqualStrings("openrouter", out.model_routes[0].provider);
     try std.testing.expectEqualStrings("openrouter/o", out.model_fallbacks[0].fallbacks[0]);
+}
+
+test "parseAgentArgs parses --reasoning-effort case-insensitively" {
+    const values = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "LOW", "XHigh" };
+    for (values) |value| {
+        const args = [_][]const u8{ "-m", "hi", "--reasoning-effort", value };
+        const parsed = parseAgentArgs(&args).ok;
+        try std.testing.expectEqualStrings(value, parsed.reasoning_effort.?);
+    }
+}
+
+test "parseAgentArgs rejects a bad --reasoning-effort" {
+    const bad_values = [_][]const u8{ "", "extreme", "lo", "low ", "1024" };
+    for (bad_values) |value| {
+        const args = [_][]const u8{ "--reasoning-effort", value };
+        switch (parseAgentArgs(&args)) {
+            .invalid_reasoning_effort => |got| try std.testing.expectEqualStrings(value, got),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    const missing = [_][]const u8{"--reasoning-effort"};
+    switch (parseAgentArgs(&missing)) {
+        .missing_value => |opt| try std.testing.expectEqualStrings("--reasoning-effort", opt),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "parseAgentArgs keeps --reasoning-effort inside the message value" {
+    const args = [_][]const u8{ "-m", "--reasoning-effort" };
+    const parsed = parseAgentArgs(&args).ok;
+    try std.testing.expectEqualStrings("--reasoning-effort", parsed.message_arg.?);
+    try std.testing.expect(parsed.reasoning_effort == null);
 }

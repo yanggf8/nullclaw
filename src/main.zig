@@ -91,7 +91,7 @@ const TOP_LEVEL_USAGE = std.fmt.comptimePrint(
     \\
     \\OPTIONS:
     \\  onboard [--interactive] [--api-key KEY] [--provider PROV] [--model MODEL] [--memory MEM]
-    \\  agent [-m MESSAGE] [-s SESSION] [--isolated] [--no-tools] [--provider PROVIDER] [--model MODEL] [--temperature TEMP] [--max-tokens N] [--workspace PATH] [--skill SKILL]
+    \\  agent [-m MESSAGE] [-s SESSION] [--isolated] [--no-tools] [--provider PROVIDER] [--model MODEL] [--temperature TEMP] [--max-tokens N] [--reasoning-effort E] [--workspace PATH] [--skill SKILL]
     \\  acp [--provider PROVIDER] [--model MODEL] [--temperature TEMP] [--agent NAME] [--skill NAME]
     \\  gateway [--port PORT] [--host HOST] [--workspace PATH]
     \\  status [--json]
@@ -303,6 +303,7 @@ fn agentHelpRequested(args: []const []const u8) bool {
             std.mem.eql(u8, arg, "--model") or
             std.mem.eql(u8, arg, "--temperature") or
             std.mem.eql(u8, arg, "--max-tokens") or
+            std.mem.eql(u8, arg, "--reasoning-effort") or
             std.mem.eql(u8, arg, "--agent") or
             std.mem.eql(u8, arg, "--workspace") or
             std.mem.eql(u8, arg, "--skill"))
@@ -408,6 +409,7 @@ fn printAgentUsage() void {
         \\  --model MODEL                 Override default model
         \\  --temperature TEMP            Override sampling temperature
         \\  --max-tokens N                Cap output tokens (thinking included) for this call
+        \\  --reasoning-effort E          Thinking budget for this call: none|minimal|low|medium|high|xhigh
         \\  --workspace PATH              Override workspace directory
         \\  --skill SKILL                 Activate a named skill at startup
         \\  --verbose, -v                 Enable verbose logging

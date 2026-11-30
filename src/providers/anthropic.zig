@@ -1146,6 +1146,23 @@ test "buildChatRequestBody emits thinking config when reasoning_effort is set" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"budget_tokens\":") != null);
 }
 
+test "buildChatRequestBody low effort with max_tokens 32000 gives a 1024 thinking budget" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]ChatMessage{
+        .{ .role = .user, .content = "hello" },
+    };
+    const req = ChatRequest{
+        .messages = &msgs,
+        .max_tokens = 32000,
+        .reasoning_effort = "low",
+    };
+
+    const body = try buildChatRequestBody(allocator, req, "claude-3-opus", 0.7);
+    defer allocator.free(body);
+
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}") != null);
+}
+
 test "buildChatRequestBody omits thinking config when reasoning_effort is none" {
     const allocator = std.testing.allocator;
     const msgs = [_]ChatMessage{
