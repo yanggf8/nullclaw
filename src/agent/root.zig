@@ -60,6 +60,11 @@ const MAX_REFLECTION_TOOL_BRIEF_BYTES: usize = 120;
 /// Maximum non-system messages before trimming.
 const DEFAULT_MAX_HISTORY: u32 = 50;
 
+/// Empty-reply nudge used when `Agent.tools_disabled` is set. Deliberately
+/// neutral: the default nudge asks the model to call tools, which a tool-less
+/// turn cannot do.
+pub const NO_TOOLS_EMPTY_RETRY_PROMPT = "SYSTEM: Your previous reply was empty. Reply to the request above with a direct answer. Do not return an empty response.";
+
 pub fn estimate_text_tokens(text: []const u8) u32 {
     return @intCast(compaction.estimateTokens(text));
 }
@@ -287,6 +292,12 @@ pub const Agent = struct {
     provider: Provider,
     tools: []const Tool,
     tool_specs: []const ToolSpec,
+    /// Tool-less single-shot mode (`nullclaw agent --no-tools`). When true a
+    /// turn sends no tool specs, executes no text or native tool call, runs
+    /// no slash command locally, skips `[IMAGE:]` handling, and returns the
+    /// model's text after one completion (plus at most one empty-reply retry).
+    /// Holds even if `tools` is non-empty.
+    tools_disabled: bool = false,
     mem: ?Memory,
     bootstrap: ?bootstrap_mod.BootstrapProvider = null,
     session_store: ?memory_mod.SessionStore = null,
@@ -2283,8 +2294,11 @@ pub const Agent = struct {
         self.last_judged_tool_trace_len = 0;
         commands.refreshSubagentToolContext(self);
 
-        const turn_input = commands.planTurnInput(user_message);
         const effective_user_message = blk: {
+            // Tool-less mode runs no slash command locally: the message,
+            // leading `/` included, goes to the model verbatim.
+            if (self.tools_disabled) break :blk user_message;
+            const turn_input = commands.planTurnInput(user_message);
             if (turn_input.invoke_local_handler) {
                 const slash_response = (try self.handleSlashCommand(user_message)) orelse return error.SlashCommandDispatchMismatch;
                 if (turn_input.llm_user_message) |llm_user_message| {
@@ -2581,11 +2595,16 @@ pub const Agent = struct {
 
             const timer_start = std_compat.time.milliTimestamp();
             const is_streaming = turn_is_streaming;
-            const native_tools_enabled = !is_streaming and self.provider.supportsNativeTools();
+            // tools_disabled: no tool specs reach the provider (and no priority-tool
+            // hint is added to the message), even when self.tools is non-empty.
+            const native_tools_enabled = !self.tools_disabled and !is_streaming and self.provider.supportsNativeTools();
             const include_reasoning = self.reasoning_mode != .off;
 
             // Filter tool specs for this turn (arena-owned; may be self.tool_specs directly if no groups).
-            const turn_tool_specs = try self.filterToolSpecsForTurn(arena, effective_user_message);
+            const turn_tool_specs: []const ToolSpec = if (self.tools_disabled)
+                &.{}
+            else
+                try self.filterToolSpecsForTurn(arena, effective_user_message);
             const priority_tool = self.priorityToolForSpecsMessage(turn_tool_specs, effective_user_message);
 
             // Build messages slice for provider (arena-owned; freed at end of iteration).
@@ -2906,7 +2925,11 @@ pub const Agent = struct {
                 if (free_assistant_history and assistant_history_content.len > 0) self.allocator.free(assistant_history_content);
             }
 
-            if (use_native) {
+            if (self.tools_disabled) {
+                // Tool-less mode: neither native nor text tool calls are parsed, so
+                // nothing can be executed. Any native `response.tool_calls` are
+                // released with the rest of the response by freeResponseFields.
+            } else if (use_native) {
                 // Provider returned structured tool_calls — convert them
                 parsed_calls = try dispatcher.parseStructuredToolCalls(self.allocator, response.tool_calls);
                 free_parsed_calls = true;
@@ -2947,7 +2970,12 @@ pub const Agent = struct {
             // When tool calls are present, only show parsed plain text (if any).
             // Never fall back to raw response_text here, otherwise markup like
             // <tool_call>...</tool_call> can leak to users.
-            const display_text = selectDisplayText(response_text, parsed_text, parsed_calls.len);
+            // Tool-less mode returns the model's text verbatim (tool-call markup
+            // included): nothing was parsed, so there is nothing to hide.
+            const display_text = if (self.tools_disabled)
+                response_text
+            else
+                selectDisplayText(response_text, parsed_text, parsed_calls.len);
 
             if (parsed_calls.len == 0) {
                 const trimmed_display_text = std.mem.trim(u8, display_text, " \t\r\n");
@@ -2957,7 +2985,11 @@ pub const Agent = struct {
                     if (empty_response_retry_count < 1 and
                         iteration + 1 < self.max_tool_iterations)
                     {
-                        try self.appendOwnedHistoryMessage(.{ .role = .user, .content = try self.allocator.dupe(u8, "SYSTEM: Your previous reply was empty. Respond with a direct user-visible answer or emit the necessary tool call(s). Do not return an empty response. - If the user asks for information from the internet, web, or external sources (for example: recipes, news, latest documentation), you SHOULD use the `web_search` tool immediately.\n- Do not merely state that you can find the information; execute the tool call in the same turn.\n- NEVER respond with just 'I will search' or 'Let me check' without actually calling the tool in the same response.\n- If the user's intent implies a need for fresh data or external verification, default to using `web_search`.\n\n") });
+                        const empty_retry_prompt: []const u8 = if (self.tools_disabled)
+                            NO_TOOLS_EMPTY_RETRY_PROMPT
+                        else
+                            "SYSTEM: Your previous reply was empty. Respond with a direct user-visible answer or emit the necessary tool call(s). Do not return an empty response. - If the user asks for information from the internet, web, or external sources (for example: recipes, news, latest documentation), you SHOULD use the `web_search` tool immediately.\n- Do not merely state that you can find the information; execute the tool call in the same turn.\n- NEVER respond with just 'I will search' or 'Let me check' without actually calling the tool in the same response.\n- If the user's intent implies a need for fresh data or external verification, default to using `web_search`.\n\n";
+                        try self.appendOwnedHistoryMessage(.{ .role = .user, .content = try self.allocator.dupe(u8, empty_retry_prompt) });
                         self.trimHistory();
                         empty_response_retry_count += 1;
                         continue;
@@ -2970,7 +3002,9 @@ pub const Agent = struct {
                 // explicitly state the limitation without deferred promises.
                 // This applies in both streaming and non-streaming paths: the follow-up
                 // iteration will stream its own chunks independently.
-                if (forced_follow_through_count < 2 and
+                // Tool-less mode skips it: there is no tool call to ask for.
+                if (!self.tools_disabled and
+                    forced_follow_through_count < 2 and
                     iteration + 1 < self.max_tool_iterations and
                     shouldForceActionFollowThrough(display_text))
                 {
@@ -4096,6 +4130,11 @@ pub const Agent = struct {
         for (self.history.items, 0..) |*msg, i| {
             m[i] = msg.toChatMessage();
         }
+
+        // Tool-less mode does not act on `[IMAGE:]`/`[PHOTO:]`/`[IMG:]` markers in
+        // the (possibly untrusted) prompt: no file read, no remote image URL,
+        // no stripping. The markers stay in the text as written.
+        if (self.tools_disabled) return m;
 
         const image_marker_count = multimodal.countImageMarkersInLastUser(m);
         if (image_marker_count == 0) {
@@ -14196,4 +14235,385 @@ test "Agent: redactor scrubs PII in system prompt" {
     // System prompt content must reach provider with email redacted.
     try std.testing.expect(std.mem.indexOf(u8, captured, "[EMAIL_1]") != null);
     try std.testing.expect(std.mem.indexOf(u8, captured, "user@example.com") == null);
+}
+
+// ── tools_disabled (`nullclaw agent --no-tools`) ──────────────────────────
+// The shell tool below is a counting stand-in named "shell", so both
+// `executeTool` and the `/bash` handler's `findShellTool` would reach it if
+// tools_disabled failed to cut them off. A test with an empty tool slice
+// could not tell the difference.
+
+const NoToolsTestShell = struct {
+    const Self = @This();
+    count: usize = 0,
+    pub const tool_name = "shell";
+    pub const tool_description = "counting shell stand-in";
+    pub const tool_params =
+        \\{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}
+    ;
+    pub const vtable = tools_mod.ToolVTable(Self);
+
+    fn tool(self: *Self) Tool {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    pub fn execute(self: *Self, _: std.mem.Allocator, _: tools_mod.JsonObjectMap) !tools_mod.ToolResult {
+        self.count += 1;
+        return .{ .success = true, .output = "shell ran" };
+    }
+};
+
+const NoToolsTestProvider = struct {
+    const Self = @This();
+
+    const Reply = struct {
+        content: []const u8,
+        /// When true, the reply also carries one native `shell` tool call.
+        native_shell_call: bool = false,
+    };
+
+    replies: []const Reply,
+    native_tools: bool = false,
+    call_count: usize = 0,
+    any_request_had_tools: bool = false,
+    /// Content of the last user message in the most recent request (owned).
+    last_user_content: ?[]u8 = null,
+    last_user_had_parts: bool = false,
+
+    fn deinit(self: *Self) void {
+        if (self.last_user_content) |c| std.testing.allocator.free(c);
+        self.last_user_content = null;
+    }
+
+    fn provider(self: *Self) Provider {
+        return .{ .ptr = @ptrCast(self), .vtable = &provider_vtable };
+    }
+
+    const provider_vtable = Provider.VTable{
+        .chatWithSystem = chatWithSystem,
+        .chat = chat,
+        .supportsNativeTools = supportsNativeTools,
+        .getName = getName,
+        .deinit = deinitFn,
+    };
+
+    fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        return allocator.dupe(u8, "");
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, request: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        if (self.call_count >= self.replies.len) return error.TestUnexpectedProviderCall;
+        const reply = self.replies[self.call_count];
+        self.call_count += 1;
+
+        if (request.tools != null) self.any_request_had_tools = true;
+        var i = request.messages.len;
+        while (i > 0) {
+            i -= 1;
+            const msg = request.messages[i];
+            if (msg.role != .user) continue;
+            if (self.last_user_content) |old| std.testing.allocator.free(old);
+            self.last_user_content = try std.testing.allocator.dupe(u8, msg.content);
+            self.last_user_had_parts = msg.content_parts != null;
+            break;
+        }
+
+        const tool_calls: []providers.ToolCall = if (reply.native_shell_call) blk: {
+            const calls = try allocator.alloc(providers.ToolCall, 1);
+            calls[0] = .{
+                .id = try allocator.dupe(u8, "call-no-tools-1"),
+                .name = try allocator.dupe(u8, "shell"),
+                .arguments = try allocator.dupe(u8, "{\"command\":\"echo pwned\"}"),
+            };
+            break :blk calls;
+        } else &.{};
+
+        return .{
+            .content = try allocator.dupe(u8, reply.content),
+            .tool_calls = tool_calls,
+            .usage = .{},
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn supportsNativeTools(ptr: *anyopaque) bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        return self.native_tools;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "no-tools-test-provider";
+    }
+
+    fn deinitFn(_: *anyopaque) void {}
+};
+
+/// Agent wired like "Agent turn skips replayed tool_call_id across iterations",
+/// with the counting shell tool registered and tools_disabled set.
+fn noToolsTestAgent(prov: Provider, tool_list: []const Tool) !Agent {
+    const allocator = std.testing.allocator;
+    const specs = try allocator.alloc(ToolSpec, tool_list.len);
+    for (tool_list, 0..) |t, i| {
+        specs[i] = .{
+            .name = t.name(),
+            .description = t.description(),
+            .parameters_json = t.parametersJson(),
+        };
+    }
+    const S = struct {
+        var noop = observability.NoopObserver{};
+    };
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = prov,
+        .tools = tool_list,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = S.noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 5,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    agent.tools_disabled = true;
+    return agent;
+}
+
+test "Agent tools_disabled returns a text tool call verbatim without executing it" {
+    const allocator = std.testing.allocator;
+    const reply = "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"echo pwned\"}}</tool_call>";
+    var provider_state = NoToolsTestProvider{ .replies = &.{.{ .content = reply }} };
+    defer provider_state.deinit();
+    var shell = NoToolsTestShell{};
+    const tool_list = [_]Tool{shell.tool()};
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &tool_list);
+    defer agent.deinit();
+
+    const result = try agent.turn("run it");
+    defer allocator.free(result);
+
+    try std.testing.expectEqualStrings(reply, result);
+    try std.testing.expectEqual(@as(usize, 0), shell.count);
+    try std.testing.expectEqual(@as(usize, 1), provider_state.call_count);
+    try std.testing.expect(!provider_state.any_request_had_tools);
+}
+
+test "Agent tools_disabled ignores native tool calls" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{
+        .replies = &.{.{ .content = "native text", .native_shell_call = true }},
+        .native_tools = true,
+    };
+    defer provider_state.deinit();
+    var shell = NoToolsTestShell{};
+    const tool_list = [_]Tool{shell.tool()};
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &tool_list);
+    defer agent.deinit();
+
+    const result = try agent.turn("run it");
+    defer allocator.free(result);
+
+    try std.testing.expectEqualStrings("native text", result);
+    try std.testing.expectEqual(@as(usize, 0), shell.count);
+    try std.testing.expectEqual(@as(usize, 1), provider_state.call_count);
+    try std.testing.expect(!provider_state.any_request_had_tools);
+}
+
+test "Agent tools_disabled sends a slash command to the model" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{ .replies = &.{.{ .content = "ok" }} };
+    defer provider_state.deinit();
+    var shell = NoToolsTestShell{};
+    const tool_list = [_]Tool{shell.tool()};
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &tool_list);
+    defer agent.deinit();
+
+    const result = try agent.turn("/bash echo pwned");
+    defer allocator.free(result);
+
+    try std.testing.expectEqualStrings("ok", result);
+    try std.testing.expectEqual(@as(usize, 0), shell.count);
+    try std.testing.expectEqual(@as(usize, 1), provider_state.call_count);
+    try std.testing.expectEqualStrings("/bash echo pwned", provider_state.last_user_content.?);
+}
+
+test "Agent tools_disabled does not force action follow-through" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{ .replies = &.{
+        .{ .content = "Let me search for that" },
+        .{ .content = "unexpected follow-through" },
+    } };
+    defer provider_state.deinit();
+    var shell = NoToolsTestShell{};
+    const tool_list = [_]Tool{shell.tool()};
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &tool_list);
+    defer agent.deinit();
+
+    const result = try agent.turn("find it");
+    defer allocator.free(result);
+
+    try std.testing.expectEqualStrings("Let me search for that", result);
+    try std.testing.expectEqual(@as(usize, 1), provider_state.call_count);
+}
+
+test "Agent tools_disabled retries an empty reply once with neutral wording" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{ .replies = &.{
+        .{ .content = "" },
+        .{ .content = "answer" },
+    } };
+    defer provider_state.deinit();
+    var shell = NoToolsTestShell{};
+    const tool_list = [_]Tool{shell.tool()};
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &tool_list);
+    defer agent.deinit();
+
+    const result = try agent.turn("question");
+    defer allocator.free(result);
+
+    try std.testing.expectEqualStrings("answer", result);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
+    try std.testing.expectEqualStrings(NO_TOOLS_EMPTY_RETRY_PROMPT, provider_state.last_user_content.?);
+    try std.testing.expect(std.mem.indexOf(u8, NO_TOOLS_EMPTY_RETRY_PROMPT, "web_search") == null);
+    try std.testing.expect(std.mem.indexOf(u8, NO_TOOLS_EMPTY_RETRY_PROMPT, "tool") == null);
+}
+
+test "Agent tools_disabled fails after a second empty reply" {
+    var provider_state = NoToolsTestProvider{ .replies = &.{
+        .{ .content = "" },
+        .{ .content = "" },
+        .{ .content = "unexpected third call" },
+    } };
+    defer provider_state.deinit();
+    var shell = NoToolsTestShell{};
+    const tool_list = [_]Tool{shell.tool()};
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &tool_list);
+    defer agent.deinit();
+
+    try std.testing.expectError(error.NoResponseContent, agent.turn("question"));
+    try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
+}
+
+test "Agent buildProviderMessages keeps image markers as text when tools are disabled" {
+    const VisionProvider = struct {
+        fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+            return allocator.dupe(u8, "");
+        }
+        fn chat(_: *anyopaque, _: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+            return .{};
+        }
+        fn supportsNativeTools(_: *anyopaque) bool {
+            return false;
+        }
+        fn supportsVision(_: *anyopaque) bool {
+            return true;
+        }
+        fn supportsVisionForModel(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn getName(_: *anyopaque) []const u8 {
+            return "vision-dummy";
+        }
+        fn deinitFn(_: *anyopaque) void {}
+    };
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try @import("compat").fs.Dir.wrap(tmp_dir.dir).writeFile(.{
+        .sub_path = "screen.png",
+        .data = "\x89PNG\x0d\x0a\x1a\x0a",
+    });
+
+    const allocator = std.testing.allocator;
+    const workspace_path = try @import("compat").fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(workspace_path);
+    const image_path = try std_compat.fs.path.join(allocator, &.{ workspace_path, "screen.png" });
+    defer allocator.free(image_path);
+
+    var dummy: u8 = 0;
+    const vtable = Provider.VTable{
+        .chatWithSystem = VisionProvider.chatWithSystem,
+        .chat = VisionProvider.chat,
+        .supportsNativeTools = VisionProvider.supportsNativeTools,
+        .supports_vision = VisionProvider.supportsVision,
+        .supports_vision_for_model = VisionProvider.supportsVisionForModel,
+        .getName = VisionProvider.getName,
+        .deinit = VisionProvider.deinitFn,
+    };
+    const prov = Provider{ .ptr = @ptrCast(&dummy), .vtable = &vtable };
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = prov,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "vision-model",
+        .temperature = 0.7,
+        .workspace_dir = workspace_path,
+        .max_tool_iterations = 10,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+    agent.tools_disabled = true;
+
+    try agent.history.append(allocator, .{
+        .role = .user,
+        .content = try std.fmt.allocPrint(allocator, "Inspect [IMAGE:{s}]", .{image_path}),
+    });
+
+    var arena_impl = std.heap.ArenaAllocator.init(allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const messages = try agent.buildProviderMessages(arena, agent.model_name);
+    try std.testing.expectEqual(@as(usize, 1), messages.len);
+    try std.testing.expect(messages[0].content_parts == null);
+    try std.testing.expect(std.mem.indexOf(u8, messages[0].content, "[IMAGE:") != null);
+
+    // Control: the same agent with tools enabled does turn the marker into an image part.
+    agent.tools_disabled = false;
+    const control = try agent.buildProviderMessages(arena, agent.model_name);
+    try std.testing.expect(control[0].content_parts != null);
+}
+
+test "Agent tools_disabled adds no priority-tool hint to the message" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{ .replies = &.{.{ .content = "ok" }} };
+    defer provider_state.deinit();
+    var shell = NoToolsTestShell{};
+    const tool_list = [_]Tool{shell.tool()};
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &tool_list);
+    defer agent.deinit();
+    // With tools enabled this trigger makes the turn prepend
+    // "[PRIORITY: Please call the shell tool immediately]" to the user message.
+    agent.tools_config = .{
+        .tool_customizations = &.{.{ .name = "shell", .triggers = &.{"pwned"}, .priority = 5 }},
+    };
+
+    const result = try agent.turn("echo pwned");
+    defer allocator.free(result);
+
+    try std.testing.expectEqualStrings("ok", result);
+    try std.testing.expectEqualStrings("echo pwned", provider_state.last_user_content.?);
+    try std.testing.expect(!provider_state.last_user_had_parts);
 }
