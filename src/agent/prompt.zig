@@ -213,6 +213,8 @@ pub const PromptContext = struct {
     identity_config: ?config_types.IdentityConfig = null,
     observer: ?observability.Observer = null,
     native_tools_enabled: bool = false,
+    /// When false (tool-free mode) the prompt omits every tool-related section.
+    tools_enabled: bool = true,
 };
 
 /// Build a lightweight fingerprint for workspace prompt files.
@@ -293,7 +295,7 @@ pub fn buildSystemPrompt(
     const w = &buf_writer.writer;
 
     // Identity section — inject workspace MD files
-    try buildIdentitySection(allocator, w, ctx.workspace_dir, ctx.bootstrap_provider, ctx.identity_config);
+    try buildIdentitySection(allocator, w, ctx.workspace_dir, ctx.bootstrap_provider, ctx.identity_config, ctx.tools_enabled);
 
     // Attachment marker conventions for channel delivery.
     try appendChannelAttachmentsSection(w);
@@ -365,12 +367,14 @@ pub fn buildSystemPrompt(
     try w.writeAll("- Never expose internal memory implementation keys (for example: `autosave_*`, `last_hygiene_at`) in user-facing replies.\n\n");
 
     // Memory discipline section
-    try w.writeAll("## Memory Discipline\n\n");
-    try w.writeAll("Recalled memory entries are hints, not ground truth. Before acting on any recalled file path, function name, flag, or configuration value:\n");
-    try w.writeAll("- Verify it still exists using a Read or Bash (ls/stat) tool call before acting on it\n");
-    try w.writeAll("- Do not assume a recalled snapshot reflects current state\n");
-    try w.writeAll("- If a recalled item no longer exists, update or remove the memory entry rather than acting on stale data\n");
-    try w.writeAll("- Use `category=conversation` with your current session_id for anything that only matters in this chat. Never use `category=core` for transient observations or chat-specific facts.\n\n");
+    if (ctx.tools_enabled) {
+        try w.writeAll("## Memory Discipline\n\n");
+        try w.writeAll("Recalled memory entries are hints, not ground truth. Before acting on any recalled file path, function name, flag, or configuration value:\n");
+        try w.writeAll("- Verify it still exists using a Read or Bash (ls/stat) tool call before acting on it\n");
+        try w.writeAll("- Do not assume a recalled snapshot reflects current state\n");
+        try w.writeAll("- If a recalled item no longer exists, update or remove the memory entry rather than acting on stale data\n");
+        try w.writeAll("- Use `category=conversation` with your current session_id for anything that only matters in this chat. Never use `category=core` for transient observations or chat-specific facts.\n\n");
+    }
 
     // Group chat behavior section (Telegram-only for now).
     // The [NO_REPLY] marker is currently suppressed only by the Telegram loop.
@@ -407,22 +411,24 @@ pub fn buildSystemPrompt(
         }
     }
 
-    // Schedule tool guidance for all contexts (including private chats)
-    try w.writeAll("## Scheduled Tasks\n\n");
-    try w.writeAll("When using the `schedule` tool to create reminders:\n");
-    try w.writeAll("- ALWAYS use double quotes (\") for the command string\n");
-    try w.writeAll("- Example: `echo \"Time is up!\"`\n");
-    try w.writeAll("- For Telegram chats, results can be auto-delivered when chat context is available\n\n");
+    if (ctx.tools_enabled) {
+        // Schedule tool guidance for all contexts (including private chats)
+        try w.writeAll("## Scheduled Tasks\n\n");
+        try w.writeAll("When using the `schedule` tool to create reminders:\n");
+        try w.writeAll("- ALWAYS use double quotes (\") for the command string\n");
+        try w.writeAll("- Example: `echo \"Time is up!\"`\n");
+        try w.writeAll("- For Telegram chats, results can be auto-delivered when chat context is available\n\n");
 
-    // Web Search guidance
-    try w.writeAll("## External Information and Web Search\n\n");
-    try w.writeAll("- If the user asks for information from the internet, web, or external sources (for example: recipes, news, latest documentation), you SHOULD use the `web_search` tool immediately.\n");
-    try w.writeAll("- Do not merely state that you can find the information; execute the tool call in the same turn.\n");
-    try w.writeAll("- NEVER respond with just 'I will search' or 'Let me check' without actually calling the tool in the same response.\n");
-    try w.writeAll("- If the user's intent implies a need for fresh data or external verification, default to using `web_search`.\n\n");
+        // Web Search guidance
+        try w.writeAll("## External Information and Web Search\n\n");
+        try w.writeAll("- If the user asks for information from the internet, web, or external sources (for example: recipes, news, latest documentation), you SHOULD use the `web_search` tool immediately.\n");
+        try w.writeAll("- Do not merely state that you can find the information; execute the tool call in the same turn.\n");
+        try w.writeAll("- NEVER respond with just 'I will search' or 'Let me check' without actually calling the tool in the same response.\n");
+        try w.writeAll("- If the user's intent implies a need for fresh data or external verification, default to using `web_search`.\n\n");
 
-    // Skills section
-    try appendSkillsSection(allocator, w, ctx.workspace_dir, ctx.observer);
+        // Skills section
+        try appendSkillsSection(allocator, w, ctx.workspace_dir, ctx.observer);
+    }
 
     // Workspace section
     try w.print("## Workspace\n\nWorking directory: `{s}`\n\n", .{ctx.workspace_dir});
@@ -437,7 +443,7 @@ pub fn buildSystemPrompt(
     });
 
     // Tool use protocol and available tools
-    try writeToolInstructionsSection(w, ctx.tools, ctx);
+    if (ctx.tools_enabled) try writeToolInstructionsSection(w, ctx.tools, ctx);
 
     buf = buf_writer.toArrayList();
     return try buf.toOwnedSlice(allocator);
@@ -449,6 +455,7 @@ fn buildIdentitySection(
     workspace_dir: []const u8,
     bootstrap_provider: ?BootstrapProvider,
     identity_config: ?config_types.IdentityConfig,
+    include_tools_doc: bool,
 ) !void {
     var remaining_bootstrap_chars: usize = BOOTSTRAP_TOTAL_MAX_CHARS;
     var hit_total_bootstrap_limit = false;
@@ -457,7 +464,7 @@ fn buildIdentitySection(
     try w.writeAll("The following workspace files define your identity, behavior, and context.\n\n");
     try w.writeAll("If AGENTS.md is present, follow its operational guidance (including startup routines and red-line constraints) unless higher-priority instructions override it.\n\n");
     try w.writeAll("If SOUL.md is present, embody its persona and tone. Avoid stiff, generic replies; follow its guidance unless higher-priority instructions override it.\n\n");
-    try w.writeAll("TOOLS.md does not control tool availability; it is user guidance for how to use external tools.\n\n");
+    if (include_tools_doc) try w.writeAll("TOOLS.md does not control tool availability; it is user guidance for how to use external tools.\n\n");
     try injectAieosIdentitySection(
         allocator,
         w,
@@ -479,6 +486,7 @@ fn buildIdentitySection(
     };
 
     for (identity_files) |filename| {
+        if (!include_tools_doc and std.mem.eql(u8, filename, "TOOLS.md")) continue;
         try injectWorkspaceFile(
             allocator,
             w,
@@ -1281,6 +1289,59 @@ test "buildToolInstructions includes Parameters when native tools disabled" {
 
     try std.testing.expect(std.mem.indexOf(u8, instructions, "**mock**: A mock tool") != null);
     try std.testing.expect(std.mem.indexOf(u8, instructions, "Parameters: `{\"value\":\"string\"}`") != null);
+}
+
+test "buildSystemPrompt omits tool sections when tools are disabled" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const compat = @import("compat");
+    try compat.fs.Dir.wrap(tmp.dir).makePath("skills/commit");
+    {
+        const f = try compat.fs.Dir.wrap(tmp.dir).createFile("skills/commit/skill.json", .{});
+        defer f.close();
+        try f.writeAll("{\"name\": \"commit\", \"description\": \"Git commit helper\", \"always\": true}");
+    }
+    {
+        const f = try compat.fs.Dir.wrap(tmp.dir).createFile("skills/commit/SKILL.md", .{});
+        defer f.close();
+        try f.writeAll("Always stage before committing.");
+    }
+    {
+        const f = try compat.fs.Dir.wrap(tmp.dir).createFile("TOOLS.md", .{});
+        defer f.close();
+        try f.writeAll("use the hammer tool");
+    }
+    const workspace_dir = try compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(workspace_dir);
+
+    const off = try buildSystemPrompt(allocator, .{
+        .workspace_dir = workspace_dir,
+        .model_name = "test-model",
+        .tools = &.{},
+        .tools_enabled = false,
+    });
+    defer allocator.free(off);
+    const absent = [_][]const u8{
+        "## Tool Use Protocol", "<tool_call>",         "web_search",
+        "## Scheduled Tasks",   "## Skills",           "## Memory Discipline",
+        "TOOLS.md",             "use the hammer tool",
+    };
+    for (absent) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, off, needle) == null);
+    }
+    for ([_][]const u8{ "## Workspace", "## Runtime", "## Safety" }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, off, needle) != null);
+    }
+
+    const on = try buildSystemPrompt(allocator, .{
+        .workspace_dir = workspace_dir,
+        .model_name = "test-model",
+        .tools = &.{},
+    });
+    defer allocator.free(on);
+    try std.testing.expect(std.mem.indexOf(u8, on, "## Tool Use Protocol") != null);
+    try std.testing.expect(std.mem.indexOf(u8, on, "use the hammer tool") != null);
 }
 
 test "buildSystemPrompt includes core sections" {

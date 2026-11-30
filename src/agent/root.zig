@@ -2365,7 +2365,7 @@ pub const Agent = struct {
                 self.system_prompt_conversation_context_fingerprint != turn_conversation_context_fingerprint);
 
         if (!self.has_system_prompt or conversation_context_changed) {
-            const capabilities_section = capabilities_mod.buildPromptSection(
+            const capabilities_section: ?[]const u8 = if (self.tools_disabled) null else capabilities_mod.buildPromptSection(
                 self.allocator,
                 cfg_for_prompt_ptr,
                 self.tools,
@@ -2386,6 +2386,7 @@ pub const Agent = struct {
                 .bootstrap_provider = self.bootstrap,
                 .identity_config = if (cfg_for_prompt_ptr) |cfg| cfg.identity else null,
                 .observer = self.observer,
+                .tools_enabled = !self.tools_disabled,
                 // When tool schemas are sent via the native API, the text prompt
                 // omits the redundant `Parameters:` lines. This must mirror the
                 // actual per-turn tool-delivery mode: streaming turns disable
@@ -14279,8 +14280,12 @@ const NoToolsTestProvider = struct {
     /// Content of the last user message in the most recent request (owned).
     last_user_content: ?[]u8 = null,
     last_user_had_parts: bool = false,
+    /// Content of the system message in the most recent request (owned).
+    last_system_content: ?[]u8 = null,
 
     fn deinit(self: *Self) void {
+        if (self.last_system_content) |c| std.testing.allocator.free(c);
+        self.last_system_content = null;
         if (self.last_user_content) |c| std.testing.allocator.free(c);
         self.last_user_content = null;
     }
@@ -14308,6 +14313,12 @@ const NoToolsTestProvider = struct {
         self.call_count += 1;
 
         if (request.tools != null) self.any_request_had_tools = true;
+        for (request.messages) |msg| {
+            if (msg.role != .system) continue;
+            if (self.last_system_content) |old| std.testing.allocator.free(old);
+            self.last_system_content = try std.testing.allocator.dupe(u8, msg.content);
+            break;
+        }
         var i = request.messages.len;
         while (i > 0) {
             i -= 1;
@@ -14425,6 +14436,24 @@ test "Agent tools_disabled ignores native tool calls" {
     try std.testing.expectEqual(@as(usize, 0), shell.count);
     try std.testing.expectEqual(@as(usize, 1), provider_state.call_count);
     try std.testing.expect(!provider_state.any_request_had_tools);
+}
+
+test "Agent tools_disabled system prompt has no tool protocol" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{ .replies = &.{.{ .content = "ok" }} };
+    defer provider_state.deinit();
+    var shell = NoToolsTestShell{};
+    const tool_list = [_]Tool{shell.tool()};
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &tool_list);
+    defer agent.deinit();
+
+    const result = try agent.turn("hello");
+    defer allocator.free(result);
+
+    const system = provider_state.last_system_content orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, system, "## Tool Use Protocol") == null);
+    try std.testing.expect(std.mem.indexOf(u8, system, "web_search") == null);
 }
 
 test "Agent tools_disabled sends a slash command to the model" {
