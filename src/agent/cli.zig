@@ -39,6 +39,7 @@ const turn_persistence = @import("turn_persistence.zig");
 const commands = @import("commands.zig");
 const skill_state = @import("skill_state.zig");
 const cost_mod = @import("../cost.zig");
+const model_refs = @import("../model_refs.zig");
 
 const CliStreamCtx = struct {
     sink: streaming.Sink,
@@ -458,6 +459,76 @@ fn noToolsArgConflict(parsed: ParsedAgentArgs) ?[]const u8 {
     return null;
 }
 
+fn isAgenticCliProvider(name: []const u8) bool {
+    return switch (providers.classifyProvider(name)) {
+        .claude_cli_provider, .codex_cli_provider, .gemini_cli_provider, .grok_cli_provider => true,
+        else => false,
+    };
+}
+
+const NoToolsChain = struct {
+    fallback_providers: []const []const u8,
+    model_routes: []const config_types.ModelRouteConfig,
+    model_fallbacks: []const config_types.ModelFallbackEntry,
+    dropped: []const []const u8,
+};
+
+/// Agentic CLI providers run their own tools outside nullclaw, so they must
+/// never serve a --no-tools turn, as primary, fallback or route target.
+fn filterNoToolsProviderChain(
+    arena: std.mem.Allocator,
+    primary: []const u8,
+    fallback_providers: []const []const u8,
+    model_routes: []const config_types.ModelRouteConfig,
+    model_fallbacks: []const config_types.ModelFallbackEntry,
+) error{ NoToolsAgenticProvider, OutOfMemory }!NoToolsChain {
+    if (isAgenticCliProvider(primary)) return error.NoToolsAgenticProvider;
+
+    var dropped: std.ArrayListUnmanaged([]const u8) = .empty;
+
+    var kept_fallbacks: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (fallback_providers) |name| {
+        if (isAgenticCliProvider(name)) {
+            try dropped.append(arena, name);
+        } else {
+            try kept_fallbacks.append(arena, name);
+        }
+    }
+
+    var kept_routes: std.ArrayListUnmanaged(config_types.ModelRouteConfig) = .empty;
+    for (model_routes) |route| {
+        if (isAgenticCliProvider(route.provider)) {
+            try dropped.append(arena, route.provider);
+        } else {
+            try kept_routes.append(arena, route);
+        }
+    }
+
+    const kept_entries = try arena.alloc(config_types.ModelFallbackEntry, model_fallbacks.len);
+    for (model_fallbacks, 0..) |entry, i| {
+        var kept_refs: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (entry.fallbacks) |ref| {
+            const agentic = if (model_refs.splitProviderModel(ref)) |split|
+                (if (split.provider) |prov| isAgenticCliProvider(prov) else false)
+            else
+                false;
+            if (agentic) {
+                try dropped.append(arena, ref);
+            } else {
+                try kept_refs.append(arena, ref);
+            }
+        }
+        kept_entries[i] = .{ .model = entry.model, .fallbacks = try kept_refs.toOwnedSlice(arena) };
+    }
+
+    return .{
+        .fallback_providers = try kept_fallbacks.toOwnedSlice(arena),
+        .model_routes = try kept_routes.toOwnedSlice(arena),
+        .model_fallbacks = kept_entries,
+        .dropped = try dropped.toOwnedSlice(arena),
+    };
+}
+
 fn applyCliIsolation(agent: *Agent) void {
     agent.mem = null;
     agent.mem_rt = null;
@@ -594,6 +665,26 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         if (parsed_args.model_override) |model| adjusted_profile.model = model;
         if (parsed_args.temperature_override) |temp| adjusted_profile.temperature = temp;
         selected_profile_storage = adjusted_profile;
+    }
+
+    if (parsed_args.no_tools) {
+        const primary = if (selected_profile_storage) |profile| profile.provider else cfg.default_provider;
+        const chain = filterNoToolsProviderChain(
+            cfg.allocator,
+            primary,
+            cfg.reliability.fallback_providers,
+            cfg.model_routes,
+            cfg.reliability.model_fallbacks,
+        ) catch |err| {
+            if (err == error.NoToolsAgenticProvider) {
+                log.err("--no-tools refuses agentic CLI provider {s}", .{primary});
+            }
+            return err;
+        };
+        cfg.reliability.fallback_providers = chain.fallback_providers;
+        cfg.model_routes = chain.model_routes;
+        cfg.reliability.model_fallbacks = chain.model_fallbacks;
+        for (chain.dropped) |name| log.warn("--no-tools: dropped agentic provider {s}", .{name});
     }
 
     var selected_workspace_dir: ?[]const u8 = null;
@@ -1661,4 +1752,62 @@ test "envValueIsTruthy parses disabled values" {
     try std.testing.expect(!envValueIsTruthy("false"));
     try std.testing.expect(!envValueIsTruthy("off"));
     try std.testing.expect(!envValueIsTruthy("no"));
+}
+
+test "isAgenticCliProvider matches the four cli providers" {
+    try std.testing.expect(isAgenticCliProvider("claude-cli"));
+    try std.testing.expect(isAgenticCliProvider("codex-cli"));
+    try std.testing.expect(isAgenticCliProvider("gemini-cli"));
+    try std.testing.expect(isAgenticCliProvider("grok-cli"));
+    try std.testing.expect(!isAgenticCliProvider("minimax"));
+    try std.testing.expect(!isAgenticCliProvider("openrouter"));
+    try std.testing.expect(!isAgenticCliProvider("anthropic-custom:https://example.com"));
+    try std.testing.expect(!isAgenticCliProvider("custom:https://example.com"));
+}
+
+test "filterNoToolsProviderChain refuses an agentic primary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.NoToolsAgenticProvider, filterNoToolsProviderChain(arena.allocator(), "codex-cli", &.{}, &.{}, &.{}));
+}
+
+test "filterNoToolsProviderChain drops agentic entries and keeps the rest" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fbs = [_][]const u8{ "grok-cli", "openrouter" };
+    const routes = [_]config_types.ModelRouteConfig{
+        .{ .hint = "fast", .provider = "codex-cli", .model = "a" },
+        .{ .hint = "x", .provider = "openrouter", .model = "b" },
+    };
+    const refs = [_][]const u8{ "gemini-cli/g", "openrouter/o" };
+    const mfs = [_]config_types.ModelFallbackEntry{.{ .model = "m", .fallbacks = &refs }};
+    const out = try filterNoToolsProviderChain(arena.allocator(), "openrouter", &fbs, &routes, &mfs);
+    try std.testing.expectEqual(@as(usize, 1), out.fallback_providers.len);
+    try std.testing.expectEqualStrings("openrouter", out.fallback_providers[0]);
+    try std.testing.expectEqual(@as(usize, 1), out.model_routes.len);
+    try std.testing.expectEqualStrings("x", out.model_routes[0].hint);
+    try std.testing.expectEqual(@as(usize, 1), out.model_fallbacks.len);
+    try std.testing.expectEqualStrings("m", out.model_fallbacks[0].model);
+    try std.testing.expectEqual(@as(usize, 1), out.model_fallbacks[0].fallbacks.len);
+    try std.testing.expectEqualStrings("openrouter/o", out.model_fallbacks[0].fallbacks[0]);
+    try std.testing.expectEqual(@as(usize, 3), out.dropped.len);
+    try std.testing.expectEqualStrings("grok-cli", out.dropped[0]);
+    try std.testing.expectEqualStrings("codex-cli", out.dropped[1]);
+    try std.testing.expectEqualStrings("gemini-cli/g", out.dropped[2]);
+}
+
+test "filterNoToolsProviderChain is a no-op without agentic entries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fbs = [_][]const u8{"openrouter"};
+    const routes = [_]config_types.ModelRouteConfig{.{ .hint = "x", .provider = "openrouter", .model = "b" }};
+    const refs = [_][]const u8{"openrouter/o"};
+    const mfs = [_]config_types.ModelFallbackEntry{.{ .model = "m", .fallbacks = &refs }};
+    const out = try filterNoToolsProviderChain(arena.allocator(), "minimax", &fbs, &routes, &mfs);
+    try std.testing.expectEqual(@as(usize, 0), out.dropped.len);
+    try std.testing.expectEqual(@as(usize, 1), out.fallback_providers.len);
+    try std.testing.expectEqualStrings("openrouter", out.fallback_providers[0]);
+    try std.testing.expectEqualStrings("x", out.model_routes[0].hint);
+    try std.testing.expectEqualStrings("openrouter", out.model_routes[0].provider);
+    try std.testing.expectEqualStrings("openrouter/o", out.model_fallbacks[0].fallbacks[0]);
 }
