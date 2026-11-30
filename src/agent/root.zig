@@ -368,8 +368,9 @@ pub const Agent = struct {
     token_limit_override: ?u64 = null,
     max_tokens: u32 = max_tokens_resolver.DEFAULT_MODEL_MAX_TOKENS,
     max_tokens_override: ?u32 = null,
-    /// Set when any provider response in the last `turn()` stopped at the output
-    /// cap. The turn still returns the text; the CLI single-message path fails on it.
+    /// Set when the final provider response of the last `turn()` (the reply it
+    /// returns, or the tool-limit summary) stopped at the output cap. The turn
+    /// still returns the text; the CLI single-message path fails on it.
     last_turn_truncated: bool = false,
     reasoning_effort: ?[]const u8 = null,
     verbose_level: VerboseLevel = .off,
@@ -2876,7 +2877,9 @@ pub const Agent = struct {
                 self.traceTiming("provider_chat_done");
             }
             self.logLlmResponse(iteration + 1, response_attempt, &response);
-            if (response.truncated) self.last_turn_truncated = true;
+            // Reflects the turn's final response: a later complete reply (empty-reply
+            // retry, tool follow-up) clears an earlier truncated one.
+            self.last_turn_truncated = response.truncated;
 
             const duration_ms: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
 
@@ -3391,6 +3394,7 @@ pub const Agent = struct {
             return fallback;
         };
         self.logLlmResponse(self.max_tool_iterations + 1, 1, &summary_response);
+        self.last_turn_truncated = summary_response.truncated;
         const summary_duration_ms: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - summary_timer_start)));
         const summary_text = summary_response.contentOrEmpty();
         var normalized_summary_usage = summary_response.usage;
@@ -14793,4 +14797,51 @@ test "Agent never caches a truncated response" {
     defer allocator.free(second);
     try std.testing.expectEqualStrings("[{\"id\":1}]", second);
     try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
+}
+
+test "Agent truncation flag follows the final response after an empty truncated retry" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{ .replies = &.{
+        .{ .content = "", .truncated = true },
+        .{ .content = "answer" },
+    } };
+    defer provider_state.deinit();
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &.{});
+    defer agent.deinit();
+
+    const result = try agent.turn("question");
+    defer allocator.free(result);
+
+    try std.testing.expectEqualStrings("answer", result);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
+    try std.testing.expect(!agent.last_turn_truncated);
+}
+
+test "Agent exhausted-iterations summary records truncation" {
+    const allocator = std.testing.allocator;
+    var provider_state = NoToolsTestProvider{
+        .replies = &.{
+            .{ .content = "", .native_shell_call = true },
+            .{ .content = "partial summary", .truncated = true },
+        },
+        .native_tools = true,
+    };
+    defer provider_state.deinit();
+    var shell = NoToolsTestShell{};
+    const tool_list = [_]Tool{shell.tool()};
+
+    var agent = try noToolsTestAgent(provider_state.provider(), &tool_list);
+    agent.tools_disabled = false;
+    agent.max_tool_iterations = 1;
+    defer agent.deinit();
+
+    const result = try agent.turn("do it");
+    defer allocator.free(result);
+
+    try std.testing.expect(std.mem.startsWith(u8, result, "[Tool iteration limit: 1/1]"));
+    try std.testing.expect(std.mem.endsWith(u8, result, "partial summary"));
+    try std.testing.expectEqual(@as(usize, 1), shell.count);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
+    try std.testing.expect(agent.last_turn_truncated);
 }

@@ -996,7 +996,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         stream_ctx.emitted_text = false;
         if (parsed_args.no_tools) {
             var ack_buf: [64]u8 = undefined;
-            var ack_w = std_compat.fs.File.stderr().writer(&ack_buf);
+            // Streaming (append) writer, like the truncation lines: a positional one
+            // would write at offset 0 of a redirected stderr file.
+            var ack_w = std_compat.fs.File.stderr().writerStreaming(&ack_buf);
             writeNoToolsAck(&ack_w.interface) catch {};
             ack_w.interface.flush() catch {};
         }

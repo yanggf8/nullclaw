@@ -254,7 +254,8 @@ pub const SseLineResult = union(enum) {
     done: void,
     /// Token usage from a stream chunk.
     usage: root.TokenUsage,
-    /// Mid-stream error chunk (top-level `error`, no content): its message (owned, caller frees).
+    /// Mid-stream error chunk (non-null top-level `error`, with or without content):
+    /// its message (owned, caller frees).
     stream_error: []const u8,
     /// Line should be skipped (empty, comment, or no content).
     skip: void,
@@ -327,8 +328,14 @@ pub fn parseSseLine(allocator: std.mem.Allocator, line: []const u8) !SseLineResu
 
     if (std.mem.eql(u8, data, "[DONE]")) return .done;
 
-    const content = try extractDeltaContent(allocator, data) orelse {
+    // A top-level `error` wins even when the chunk also carries delta content.
+    // The substring check only skips the second parse for ordinary chunks; the
+    // parse decides (an escaped `\"error\"` in text or a nested key does not count).
+    if (std.mem.indexOf(u8, data, "\"error\"") != null) {
         if (try extractStreamErrorMessage(allocator, data, true)) |msg| return .{ .stream_error = msg };
+    }
+
+    const content = try extractDeltaContent(allocator, data) orelse {
         // No content delta — check for usage data (sent in the final chunk).
         if (extractStreamUsage(data)) |u| return .{ .usage = u };
         return .skip;
@@ -338,7 +345,7 @@ pub fn parseSseLine(allocator: std.mem.Allocator, line: []const u8) !SseLineResu
 
 /// True when an OpenAI-compatible SSE line reports `choices[0].finish_reason == "length"`
 /// (the output cap). A chunk carrying content and the finish reason together counts.
-pub fn sseLineFinishedByLength(line: []const u8) bool {
+pub fn sseLineFinishedByLength(allocator: std.mem.Allocator, line: []const u8) !bool {
     if (std.mem.indexOf(u8, line, "\"length\"") == null) return false;
 
     const trimmed = std_compat.mem.trimRight(u8, line, "\r");
@@ -349,10 +356,12 @@ pub fn sseLineFinishedByLength(line: []const u8) bool {
     else
         trimmed[prefix.len..];
 
-    // Same stack budget as extractStreamUsage; only lines naming "length" get here.
-    var buf: [32 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), data, .{}) catch return false;
+    // Heap-backed parse so a large final chunk is still read; only lines naming
+    // "length" get here. Malformed JSON is "not truncated"; OOM propagates.
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return false;
+    };
     defer parsed.deinit();
 
     if (parsed.value != .object) return false;
@@ -678,7 +687,7 @@ pub fn curlStream(
                 if (log_enabled) {
                     debug_log.info("parsing SSE line: len={d}", .{line_buf.items.len});
                 }
-                if (sseLineFinishedByLength(line_buf.items)) truncated = true;
+                if (try sseLineFinishedByLength(allocator, line_buf.items)) truncated = true;
                 const result = parseSseLine(allocator, line_buf.items) catch {
                     line_buf.clearRetainingCapacity();
                     continue;
@@ -715,7 +724,7 @@ pub fn curlStream(
 
     // Parse a trailing line when the stream ends without a final '\n'.
     if (!saw_done and stream_error == null and line_buf.items.len > 0) {
-        if (sseLineFinishedByLength(line_buf.items)) truncated = true;
+        if (try sseLineFinishedByLength(allocator, line_buf.items)) truncated = true;
         const trailing = parseSseLine(allocator, line_buf.items) catch null;
         line_buf.clearRetainingCapacity();
         if (trailing) |result| {
@@ -904,6 +913,8 @@ pub const AnthropicStream = struct {
     truncated: bool = false,
     /// Message of an `event: error` (owned); `finish` turns it into an error.
     error_message: ?[]const u8 = null,
+    /// Bytes of the current, not yet terminated line (`feedBytes`).
+    line_buf: std.ArrayListUnmanaged(u8) = .empty,
 
     /// Feed one SSE line (without its trailing '\n'). Returns true when the caller
     /// should stop reading: `message_stop` or an `error` event.
@@ -955,7 +966,43 @@ pub const AnthropicStream = struct {
         return finalizeStreamResult(allocator, self.accumulated.items, self.usage, self.truncated);
     }
 
+    /// Split raw SSE bytes into lines and feed each complete one; a partial
+    /// last line stays buffered for the next call or `feedEof`. Returns true
+    /// when the caller should stop reading.
+    pub fn feedBytes(
+        self: *AnthropicStream,
+        allocator: std.mem.Allocator,
+        bytes: []const u8,
+        callback: root.StreamCallback,
+        ctx: *anyopaque,
+    ) !bool {
+        for (bytes) |byte| {
+            if (byte == '\n') {
+                const stop = try self.feedLine(allocator, self.line_buf.items, callback, ctx);
+                self.line_buf.clearRetainingCapacity();
+                if (stop) return true;
+            } else {
+                try self.line_buf.append(allocator, byte);
+            }
+        }
+        return false;
+    }
+
+    /// End of input: feed a last line that arrived without its '\n' (a trailing
+    /// `error` or `message_delta` must not be lost), unless reading already stopped.
+    pub fn feedEof(
+        self: *AnthropicStream,
+        allocator: std.mem.Allocator,
+        callback: root.StreamCallback,
+        ctx: *anyopaque,
+    ) !void {
+        defer self.line_buf.clearRetainingCapacity();
+        if (self.saw_done or self.error_message != null or self.line_buf.items.len == 0) return;
+        _ = try self.feedLine(allocator, self.line_buf.items, callback, ctx);
+    }
+
     pub fn deinit(self: *AnthropicStream, allocator: std.mem.Allocator) void {
+        self.line_buf.deinit(allocator);
         self.accumulated.deinit(allocator);
         if (self.current_event) |ev| allocator.free(ev);
         if (self.error_message) |msg| allocator.free(msg);
@@ -1084,26 +1131,16 @@ pub fn curlStreamAnthropic(
     var stream = AnthropicStream{};
     defer stream.deinit(allocator);
 
-    var line_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer line_buf.deinit(allocator);
-
     const file = child.stdout.?;
     var read_buf: [4096]u8 = undefined;
 
-    outer: while (true) {
+    while (true) {
         const n = file.read(&read_buf) catch break;
         if (n == 0) break;
-
-        for (read_buf[0..n]) |byte| {
-            if (byte == '\n') {
-                const stop = try stream.feedLine(allocator, line_buf.items, callback, ctx);
-                line_buf.clearRetainingCapacity();
-                if (stop) break :outer;
-            } else {
-                try line_buf.append(allocator, byte);
-            }
-        }
+        if (try stream.feedBytes(allocator, read_buf[0..n], callback, ctx)) break;
     }
+    // A last line without its '\n' (e.g. a trailing error event) still counts.
+    try stream.feedEof(allocator, callback, ctx);
 
     // Drain remaining stdout to prevent deadlock on wait()
     while (true) {
@@ -1639,6 +1676,116 @@ test "finalizeStreamResult separates think blocks into reasoning content" {
     try std.testing.expectEqualStrings("private trace", result.reasoning_content.?);
 }
 
+test "AnthropicStream flushes an unterminated trailing error line at EOF" {
+    const allocator = std.testing.allocator;
+    root.clearLastApiErrorDetail();
+    defer root.clearLastApiErrorDetail();
+    var rec = RecordingStreamCtx{};
+    defer rec.deinit();
+    var stream = AnthropicStream{};
+    defer stream.deinit(allocator);
+
+    // No final '\n': the error data line is still buffered when the body ends.
+    const body = "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"AI\"}}\n" ++
+        "\n" ++
+        "event: error\n" ++
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream timeout\"}}";
+
+    try std.testing.expect(!try stream.feedBytes(allocator, body, RecordingStreamCtx.onChunk, @ptrCast(&rec)));
+    try stream.feedEof(allocator, RecordingStreamCtx.onChunk, @ptrCast(&rec));
+    try std.testing.expectEqualStrings("AI", rec.text.items);
+    try std.testing.expectError(error.ProviderStreamError, stream.finish(allocator));
+
+    const detail = (try root.snapshotLastApiErrorDetail(allocator)).?;
+    defer allocator.free(detail);
+    try std.testing.expectEqualStrings("anthropic: upstream timeout", detail);
+}
+
+test "AnthropicStream flushes an unterminated trailing max_tokens stop at EOF" {
+    const allocator = std.testing.allocator;
+    var rec = RecordingStreamCtx{};
+    defer rec.deinit();
+    var stream = AnthropicStream{};
+    defer stream.deinit(allocator);
+
+    const body = "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"[\"}}\n" ++
+        "\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":8192}}";
+
+    try std.testing.expect(!try stream.feedBytes(allocator, body, RecordingStreamCtx.onChunk, @ptrCast(&rec)));
+    try stream.feedEof(allocator, RecordingStreamCtx.onChunk, @ptrCast(&rec));
+    const result = try stream.finish(allocator);
+    defer freeStreamResult(result);
+    try std.testing.expectEqualStrings("[", result.content.?);
+    try std.testing.expect(result.truncated);
+    try std.testing.expectEqual(@as(u32, 8192), result.usage.completion_tokens);
+}
+
+test "AnthropicStream feedBytes stops at message_stop and ignores the rest" {
+    const allocator = std.testing.allocator;
+    var rec = RecordingStreamCtx{};
+    defer rec.deinit();
+    var stream = AnthropicStream{};
+    defer stream.deinit(allocator);
+
+    const body = comptime anthropicStubSse("end_turn") ++ "\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"late\"}}";
+    try std.testing.expect(try stream.feedBytes(allocator, body, RecordingStreamCtx.onChunk, @ptrCast(&rec)));
+    try stream.feedEof(allocator, RecordingStreamCtx.onChunk, @ptrCast(&rec));
+    const result = try stream.finish(allocator);
+    defer freeStreamResult(result);
+    try std.testing.expectEqualStrings("[", result.content.?);
+    try std.testing.expect(!result.truncated);
+}
+
+test "parseSseLine error chunk wins over delta content" {
+    const allocator = std.testing.allocator;
+    const line = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}],\"error\":{\"message\":\"content_filter\"}}";
+    switch (try parseSseLine(allocator, line)) {
+        .stream_error => |msg| {
+            defer allocator.free(msg);
+            try std.testing.expectEqualStrings("content_filter", msg);
+        },
+        .delta => |d| {
+            d.deinit(allocator);
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "parseSseLine keeps a delta whose text mentions error" {
+    const allocator = std.testing.allocator;
+    const line = "data: {\"choices\":[{\"delta\":{\"content\":\"the \\\"error\\\" key\"},\"logprobs\":{\"error\":null}}]}";
+    switch (try parseSseLine(allocator, line)) {
+        .delta => |d| {
+            defer d.deinit(allocator);
+            try std.testing.expectEqualStrings("the \"error\" key", d.text);
+        },
+        .stream_error => |msg| {
+            allocator.free(msg);
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "sseLineFinishedByLength detects length on a chunk larger than 32 KB" {
+    const allocator = std.testing.allocator;
+    const filler = try allocator.alloc(u8, 40 * 1024);
+    defer allocator.free(filler);
+    @memset(filler, 'x');
+    const line = try std.fmt.allocPrint(
+        allocator,
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}},\"finish_reason\":\"length\"}}]}}",
+        .{filler},
+    );
+    defer allocator.free(line);
+    try std.testing.expect(try sseLineFinishedByLength(allocator, line));
+}
+
 test "finalizeStreamResult carries truncated" {
     const truncated = try finalizeStreamResult(std.testing.allocator, "partial", .{}, true);
     defer freeStreamResult(truncated);
@@ -1651,10 +1798,10 @@ test "finalizeStreamResult carries truncated" {
 }
 
 test "sseLineFinishedByLength detects finish_reason length" {
-    try std.testing.expect(sseLineFinishedByLength("data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"length\"}]}"));
-    try std.testing.expect(!sseLineFinishedByLength("data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}"));
-    try std.testing.expect(!sseLineFinishedByLength("data: [DONE]"));
-    try std.testing.expect(!sseLineFinishedByLength("data: {\"choices\":[{\"delta\":{\"content\":\"length\"},\"finish_reason\":null}]}"));
+    try std.testing.expect(try sseLineFinishedByLength(std.testing.allocator, "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"length\"}]}"));
+    try std.testing.expect(!try sseLineFinishedByLength(std.testing.allocator, "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}"));
+    try std.testing.expect(!try sseLineFinishedByLength(std.testing.allocator, "data: [DONE]"));
+    try std.testing.expect(!try sseLineFinishedByLength(std.testing.allocator, "data: {\"choices\":[{\"delta\":{\"content\":\"length\"},\"finish_reason\":null}]}"));
 }
 
 test "parseSseLine returns stream_error for an error chunk" {
