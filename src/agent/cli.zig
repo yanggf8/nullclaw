@@ -379,6 +379,7 @@ const ParsedAgentArgs = struct {
     skill_state: bool = false,
     verbose: bool = false,
     isolated: bool = false,
+    no_tools: bool = false,
 };
 
 const AgentArgParseResult = union(enum) {
@@ -431,6 +432,8 @@ fn parseAgentArgs(args: []const []const u8) AgentArgParseResult {
             parsed.verbose = true;
         } else if (std.mem.eql(u8, arg, "--isolated") or std.mem.eql(u8, arg, "--no-history")) {
             parsed.isolated = true;
+        } else if (std.mem.eql(u8, arg, "--no-tools")) {
+            parsed.no_tools = true;
         }
     }
     return .{ .ok = parsed };
@@ -442,6 +445,15 @@ fn agentArgConflict(parsed: ParsedAgentArgs) ?[]const u8 {
     }
     if (parsed.skill_state and (parsed.skill_name == null or parsed.session_id == null or parsed.isolated)) {
         return "--skill-state requires --skill and --session, and cannot use --isolated";
+    }
+    return null;
+}
+
+fn noToolsArgConflict(parsed: ParsedAgentArgs) ?[]const u8 {
+    if (!parsed.no_tools) return null;
+    if (parsed.message_arg == null) return "--no-tools requires -m/--message";
+    if (parsed.skill_name != null or parsed.skill_state) {
+        return "--no-tools cannot be combined with --skill or --skill-state";
     }
     return null;
 }
@@ -545,6 +557,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (agentArgConflict(parsed_args)) |message| {
         log.err("{s}", .{message});
         return;
+    }
+    if (noToolsArgConflict(parsed_args)) |message| {
+        log.err("{s}", .{message});
+        return error.InvalidAgentArgs;
     }
     if (parsed_args.provider_override) |provider| {
         if (parsed_args.agent_name == null) {
@@ -1326,6 +1342,35 @@ test "parseAgentArgs parses isolated aliases" {
         else => unreachable,
     };
     try std.testing.expect(no_history.isolated);
+}
+
+test "parseAgentArgs parses no-tools flag" {
+    const args = [_][]const u8{ "-m", "hi", "--no-tools" };
+    const parsed = parseAgentArgs(&args).ok;
+    try std.testing.expect(parsed.no_tools);
+    try std.testing.expectEqualStrings("hi", parsed.message_arg.?);
+}
+
+test "parseAgentArgs keeps --no-tools inside the message value" {
+    const args = [_][]const u8{ "-m", "--no-tools" };
+    const parsed = parseAgentArgs(&args).ok;
+    try std.testing.expect(!parsed.no_tools);
+    try std.testing.expectEqualStrings("--no-tools", parsed.message_arg.?);
+}
+
+test "noToolsArgConflict requires a message" {
+    try std.testing.expectEqualStrings("--no-tools requires -m/--message", noToolsArgConflict(.{ .no_tools = true }).?);
+}
+
+test "noToolsArgConflict rejects skill flags" {
+    const msg = "--no-tools cannot be combined with --skill or --skill-state";
+    try std.testing.expectEqualStrings(msg, noToolsArgConflict(.{ .no_tools = true, .message_arg = "hi", .skill_name = "x" }).?);
+    try std.testing.expectEqualStrings(msg, noToolsArgConflict(.{ .no_tools = true, .message_arg = "hi", .skill_state = true }).?);
+}
+
+test "noToolsArgConflict allows an isolated single message" {
+    try std.testing.expect(noToolsArgConflict(.{ .no_tools = true, .message_arg = "hi", .isolated = true }) == null);
+    try std.testing.expect(noToolsArgConflict(.{}) == null);
 }
 
 test "agentArgConflict rejects isolated session" {

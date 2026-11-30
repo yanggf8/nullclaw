@@ -91,7 +91,7 @@ const TOP_LEVEL_USAGE = std.fmt.comptimePrint(
     \\
     \\OPTIONS:
     \\  onboard [--interactive] [--api-key KEY] [--provider PROV] [--model MODEL] [--memory MEM]
-    \\  agent [-m MESSAGE] [-s SESSION] [--isolated] [--provider PROVIDER] [--model MODEL] [--temperature TEMP] [--workspace PATH] [--skill SKILL]
+    \\  agent [-m MESSAGE] [-s SESSION] [--isolated] [--no-tools] [--provider PROVIDER] [--model MODEL] [--temperature TEMP] [--workspace PATH] [--skill SKILL]
     \\  acp [--provider PROVIDER] [--model MODEL] [--temperature TEMP] [--agent NAME] [--skill NAME]
     \\  gateway [--port PORT] [--host HOST] [--workspace PATH]
     \\  status [--json]
@@ -402,6 +402,7 @@ fn printAgentUsage() void {
         \\  -m, --message MESSAGE        Run a single message (non-interactive)
         \\  -s, --session SESSION         Resume a specific session
         \\  --isolated, --no-history      Run without memory, session history, autosave, or response cache
+        \\  --no-tools                    Single message only: no tools, no slash commands, no agentic CLI providers
         \\  --provider PROVIDER           Override default provider
         \\  --model MODEL                 Override default model
         \\  --temperature TEMP            Override sampling temperature
