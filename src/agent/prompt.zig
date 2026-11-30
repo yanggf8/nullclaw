@@ -395,19 +395,21 @@ pub fn buildSystemPrompt(
             try w.writeAll("- General chit-chat between other members -> `[NO_REPLY]`\n\n");
 
             // Add schedule tool guidance for Telegram group chats.
-            try w.writeAll("## Scheduled Tasks in Groups\n\n");
-            try w.writeAll("When using the `schedule` tool to create reminders in this group:\n");
-            try w.writeAll("1. Use SIMPLE command like: `echo \"Time is up!\"` or `date`\n");
-            try w.writeAll("2. ALWAYS use double quotes (\") for the command string, not single quotes\n");
-            try w.writeAll("3. The system will AUTOMATICALLY send the result to this group\n");
-            try w.writeAll("4. DO NOT use curl, say, or other methods to send messages manually\n");
-            try w.writeAll("5. DO NOT add any extra commands - just the basic echo\n\n");
-            if (cc.group_id) |gid| {
-                try w.print("Current group ID: `{s}`\n\n", .{gid});
+            if (ctx.tools_enabled) {
+                try w.writeAll("## Scheduled Tasks in Groups\n\n");
+                try w.writeAll("When using the `schedule` tool to create reminders in this group:\n");
+                try w.writeAll("1. Use SIMPLE command like: `echo \"Time is up!\"` or `date`\n");
+                try w.writeAll("2. ALWAYS use double quotes (\") for the command string, not single quotes\n");
+                try w.writeAll("3. The system will AUTOMATICALLY send the result to this group\n");
+                try w.writeAll("4. DO NOT use curl, say, or other methods to send messages manually\n");
+                try w.writeAll("5. DO NOT add any extra commands - just the basic echo\n\n");
+                if (cc.group_id) |gid| {
+                    try w.print("Current group ID: `{s}`\n\n", .{gid});
+                }
+                try w.writeAll("Good example (simple, double quotes):\n");
+                try w.writeAll("```\nschedule action=once delay=30m command=\"echo \\\"Time is up!\\\"\"\n```\n\n");
+                try w.writeAll("The command output will be automatically delivered to this chat.\n\n");
             }
-            try w.writeAll("Good example (simple, double quotes):\n");
-            try w.writeAll("```\nschedule action=once delay=30m command=\"echo \\\"Time is up!\\\"\"\n```\n\n");
-            try w.writeAll("The command output will be automatically delivered to this chat.\n\n");
         }
     }
 
@@ -472,6 +474,7 @@ fn buildIdentitySection(
         identity_config,
         &remaining_bootstrap_chars,
         &hit_total_bootstrap_limit,
+        include_tools_doc,
     );
 
     const identity_files = [_][]const u8{
@@ -495,6 +498,7 @@ fn buildIdentitySection(
             bootstrap_provider,
             &remaining_bootstrap_chars,
             &hit_total_bootstrap_limit,
+            include_tools_doc,
         );
     }
 
@@ -506,13 +510,18 @@ fn buildIdentitySection(
         bootstrap_provider,
         &remaining_bootstrap_chars,
         &hit_total_bootstrap_limit,
+        include_tools_doc,
     );
 
     if (hit_total_bootstrap_limit) {
-        try w.print(
-            "[... project context truncated at {d} chars total -- use `read` for full files]\n\n",
-            .{BOOTSTRAP_TOTAL_MAX_CHARS},
-        );
+        if (include_tools_doc) {
+            try w.print(
+                "[... project context truncated at {d} chars total -- use `read` for full files]\n\n",
+                .{BOOTSTRAP_TOTAL_MAX_CHARS},
+            );
+        } else {
+            try w.print("[... project context truncated at {d} chars total]\n\n", .{BOOTSTRAP_TOTAL_MAX_CHARS});
+        }
     }
 }
 
@@ -523,6 +532,7 @@ fn injectAieosIdentitySection(
     identity_config: ?config_types.IdentityConfig,
     remaining_bootstrap_chars: *usize,
     hit_total_bootstrap_limit: *bool,
+    read_hint: bool,
 ) !void {
     const cfg = identity_config orelse return;
     if (!identity_mod.isAieosConfigured(cfg.format, cfg.aieos_path, cfg.aieos_inline)) return;
@@ -549,6 +559,7 @@ fn injectAieosIdentitySection(
         prompt_text,
         remaining_bootstrap_chars,
         hit_total_bootstrap_limit,
+        read_hint,
     );
 }
 
@@ -1025,6 +1036,7 @@ fn injectWorkspaceFile(
     bootstrap_provider: ?BootstrapProvider,
     remaining_bootstrap_chars: *usize,
     hit_total_bootstrap_limit: *bool,
+    read_hint: bool,
 ) !void {
     // Try bootstrap provider first when available.
     if (bootstrap_provider) |bp| {
@@ -1037,6 +1049,7 @@ fn injectWorkspaceFile(
                 c,
                 remaining_bootstrap_chars,
                 hit_total_bootstrap_limit,
+                read_hint,
             );
             return;
         }
@@ -1059,6 +1072,7 @@ fn injectWorkspaceFile(
         &guarded.file,
         remaining_bootstrap_chars,
         hit_total_bootstrap_limit,
+        read_hint,
     );
 }
 
@@ -1069,6 +1083,7 @@ fn appendWorkspaceFileContent(
     file: *std_compat.fs.File,
     remaining_bootstrap_chars: *usize,
     hit_total_bootstrap_limit: *bool,
+    read_hint: bool,
 ) !void {
     // The caller already size-guards workspace bootstrap files to 2 MiB max.
     // Read the guarded file and let appendPromptSectionContent enforce
@@ -1085,6 +1100,7 @@ fn appendWorkspaceFileContent(
         content,
         remaining_bootstrap_chars,
         hit_total_bootstrap_limit,
+        read_hint,
     );
 }
 
@@ -1094,6 +1110,7 @@ fn appendPromptSectionContent(
     content: []const u8,
     remaining_bootstrap_chars: *usize,
     hit_total_bootstrap_limit: *bool,
+    read_hint: bool,
 ) !void {
     const trimmed = std.mem.trim(u8, content, " \t\r\n");
     if (trimmed.len == 0) return;
@@ -1117,7 +1134,11 @@ fn appendPromptSectionContent(
     const truncated_by_file = trimmed.len > BOOTSTRAP_MAX_CHARS;
     const truncated_by_total = total_limited_len < file_limited.len;
     if (truncated_by_file and !truncated_by_total) {
-        try w.print("[... truncated at {d} chars -- use `read` for full file]\n\n", .{BOOTSTRAP_MAX_CHARS});
+        if (read_hint) {
+            try w.print("[... truncated at {d} chars -- use `read` for full file]\n\n", .{BOOTSTRAP_MAX_CHARS});
+        } else {
+            try w.print("[... truncated at {d} chars]\n\n", .{BOOTSTRAP_MAX_CHARS});
+        }
     }
     if (truncated_by_total) {
         hit_total_bootstrap_limit.* = true;
@@ -1137,6 +1158,7 @@ fn injectPreferredMemoryFile(
     bootstrap_provider: ?BootstrapProvider,
     remaining_bootstrap_chars: *usize,
     hit_total_bootstrap_limit: *bool,
+    read_hint: bool,
 ) !void {
     // When bootstrap provider is available, try loading MEMORY.md through it.
     if (bootstrap_provider) |bp| {
@@ -1151,6 +1173,7 @@ fn injectPreferredMemoryFile(
                     c,
                     remaining_bootstrap_chars,
                     hit_total_bootstrap_limit,
+                    read_hint,
                 );
                 return; // Found via provider, done.
             }
@@ -1185,6 +1208,7 @@ fn injectPreferredMemoryFile(
             &guarded.file,
             remaining_bootstrap_chars,
             hit_total_bootstrap_limit,
+            read_hint,
         );
     }
 }
@@ -1342,6 +1366,48 @@ test "buildSystemPrompt omits tool sections when tools are disabled" {
     defer allocator.free(on);
     try std.testing.expect(std.mem.indexOf(u8, on, "## Tool Use Protocol") != null);
     try std.testing.expect(std.mem.indexOf(u8, on, "use the hammer tool") != null);
+}
+
+test "buildSystemPrompt omits schedule and read hints when tools are disabled" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const compat = @import("compat");
+    {
+        const big = try allocator.alloc(u8, BOOTSTRAP_MAX_CHARS + 512);
+        defer allocator.free(big);
+        @memset(big, 'x');
+        const f = try compat.fs.Dir.wrap(tmp.dir).createFile("SOUL.md", .{});
+        defer f.close();
+        try f.writeAll(big);
+    }
+    const workspace_dir = try compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(workspace_dir);
+
+    const group: ConversationContext = .{ .channel = "telegram", .is_group = true, .group_id = "g1" };
+    const off = try buildSystemPrompt(allocator, .{
+        .workspace_dir = workspace_dir,
+        .model_name = "test-model",
+        .tools = &.{},
+        .tools_enabled = false,
+        .conversation_context = group,
+    });
+    defer allocator.free(off);
+    try std.testing.expect(std.mem.indexOf(u8, off, "## Group Chat Behavior") != null);
+    try std.testing.expect(std.mem.indexOf(u8, off, "## Scheduled Tasks in Groups") == null);
+    try std.testing.expect(std.mem.indexOf(u8, off, "schedule") == null);
+    try std.testing.expect(std.mem.indexOf(u8, off, "[... truncated at 20000 chars]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, off, "use `read`") == null);
+
+    const on = try buildSystemPrompt(allocator, .{
+        .workspace_dir = workspace_dir,
+        .model_name = "test-model",
+        .tools = &.{},
+        .conversation_context = group,
+    });
+    defer allocator.free(on);
+    try std.testing.expect(std.mem.indexOf(u8, on, "## Scheduled Tasks in Groups") != null);
+    try std.testing.expect(std.mem.indexOf(u8, on, "use `read` for full file") != null);
 }
 
 test "buildSystemPrompt includes core sections" {
@@ -1781,6 +1847,7 @@ test "appendPromptSectionContent skips section when total budget is exhausted" {
         "this should not be rendered",
         &remaining_bootstrap_chars,
         &hit_total_bootstrap_limit,
+        true,
     );
 
     try std.testing.expect(hit_total_bootstrap_limit);
@@ -1811,6 +1878,7 @@ test "appendPromptSectionContent truncates at UTF-8 boundary" {
         content,
         &remaining_bootstrap_chars,
         &hit_total_bootstrap_limit,
+        true,
     );
 
     buf = buf_writer.toArrayList();
