@@ -89,10 +89,8 @@ pub const AnthropicProvider = struct {
 
         try buf.appendSlice(allocator, ",\"messages\":[{\"role\":\"user\",\"content\":");
         try root.appendJsonString(&buf, allocator, message);
-        try buf.appendSlice(allocator, "}],\"temperature\":");
-        var temp_buf: [16]u8 = undefined;
-        const temp_str = std.fmt.bufPrint(&temp_buf, "{d:.2}", .{temperature}) catch unreachable;
-        try buf.appendSlice(allocator, temp_str);
+        try buf.appendSlice(allocator, "}]");
+        try appendTemperature(&buf, allocator, model, temperature);
         try buf.append(allocator, '}');
 
         return try buf.toOwnedSlice(allocator);
@@ -524,10 +522,8 @@ fn buildChatRequestBody(
         try buf.append(allocator, '}');
     }
 
-    try buf.appendSlice(allocator, "],\"temperature\":");
-    var temp_buf: [16]u8 = undefined;
-    const temp_str = std.fmt.bufPrint(&temp_buf, "{d:.2}", .{temperature}) catch return error.AnthropicApiError;
-    try buf.appendSlice(allocator, temp_str);
+    try buf.append(allocator, ']');
+    try appendTemperature(&buf, allocator, model, temperature);
 
     if (request.tools) |tools| {
         if (tools.len > 0) {
@@ -591,10 +587,8 @@ fn buildStreamingChatRequestBody(
         try buf.append(allocator, '}');
     }
 
-    try buf.appendSlice(allocator, "],\"temperature\":");
-    var temp_buf: [16]u8 = undefined;
-    const temp_str = std.fmt.bufPrint(&temp_buf, "{d:.2}", .{temperature}) catch return error.AnthropicApiError;
-    try buf.appendSlice(allocator, temp_str);
+    try buf.append(allocator, ']');
+    try appendTemperature(&buf, allocator, model, temperature);
 
     if (request.tools) |tools| {
         if (tools.len > 0) {
@@ -606,6 +600,43 @@ fn buildStreamingChatRequestBody(
 
     try buf.appendSlice(allocator, ",\"stream\":true}");
     return try buf.toOwnedSlice(allocator);
+}
+
+/// Whether `model` still accepts the `temperature` sampling field.
+/// Anthropic rejects it with HTTP 400 ("`temperature` is deprecated for this
+/// model") from Opus 4.7 onward (measured 2026-11-30: Opus 4.7/4.8/5/5.5,
+/// Sonnet 5/5.5, Haiku 5.5, Fable 5.2 reject; Claude 3.x and the 4.0-4.6
+/// generation accept). An unknown `claude-*` id is assumed to be newer and
+/// gets no temperature. Non-Claude ids (MiniMax, GLM behind an
+/// anthropic-custom base URL) keep it.
+pub fn acceptsTemperature(model: []const u8) bool {
+    if (!std.mem.startsWith(u8, model, "claude-")) return true;
+    if (std.mem.startsWith(u8, model, "claude-3")) return true;
+    const families = [_][]const u8{ "claude-opus-4", "claude-sonnet-4", "claude-haiku-4" };
+    for (families) |fam| {
+        if (!std.mem.startsWith(u8, model, fam)) continue;
+        const rest = model[fam.len..];
+        if (rest.len == 0) return true; // claude-opus-4
+        if (rest[0] != '-') return false;
+        var it = std.mem.splitScalar(u8, rest[1..], '-');
+        const seg = it.first();
+        if (seg.len == 8) return true; // dated 4.0 snapshot, e.g. claude-opus-4-20250514
+        return seg.len == 1 and seg[0] >= '0' and seg[0] <= '6';
+    }
+    return false;
+}
+
+fn appendTemperature(
+    buf: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    model: []const u8,
+    temperature: f64,
+) !void {
+    if (!acceptsTemperature(model)) return;
+    try buf.appendSlice(allocator, ",\"temperature\":");
+    var temp_buf: [16]u8 = undefined;
+    const temp_str = std.fmt.bufPrint(&temp_buf, "{d:.2}", .{temperature}) catch return error.AnthropicApiError;
+    try buf.appendSlice(allocator, temp_str);
 }
 
 fn appendAnthropicThinkingConfig(
@@ -1210,4 +1241,54 @@ test "buildStreamingChatRequestBody with content_parts serializes correctly" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"type\":\"image\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "AAAA") != null);
+}
+
+test "acceptsTemperature splits Claude generations at Opus 4.7" {
+    const accepts = [_][]const u8{
+        "claude-3-opus",          "claude-3-5-sonnet-20241022", "claude-opus-4",
+        "claude-opus-4-20250514", "claude-opus-4-1",            "claude-sonnet-4-5-20250929",
+        "claude-haiku-4-5",       "claude-sonnet-4-6",          "claude-opus-4-6",
+        "MiniMax-M3",             "glm-5.4",
+    };
+    for (accepts) |m| try std.testing.expect(acceptsTemperature(m));
+    const rejects = [_][]const u8{
+        "claude-opus-4-7", "claude-opus-4-8",   "claude-opus-5",    "claude-opus-5-5",
+        "claude-sonnet-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2",
+    };
+    for (rejects) |m| try std.testing.expect(!acceptsTemperature(m));
+}
+
+test "request bodies omit temperature for models that reject it" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    const req = root.ChatRequest{ .messages = &msgs };
+    const bodies = [_][]const u8{
+        try buildChatRequestBody(allocator, req, "claude-opus-5-5", 0.7),
+        try buildStreamingChatRequestBody(allocator, req, "claude-opus-5-5", 0.7),
+        try AnthropicProvider.buildSimpleRequestBody(allocator, null, "hello", "claude-opus-5-5", 0.7),
+    };
+    defer for (bodies) |b| allocator.free(b);
+    for (bodies) |b| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, b, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("temperature") == null);
+    }
+}
+
+test "request bodies keep temperature for models that accept it" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    const req = root.ChatRequest{ .messages = &msgs };
+    const bodies = [_][]const u8{
+        try buildChatRequestBody(allocator, req, "MiniMax-M3", 0.7),
+        try buildStreamingChatRequestBody(allocator, req, "claude-sonnet-4-6", 0.7),
+        try AnthropicProvider.buildSimpleRequestBody(allocator, null, "hello", "claude-opus-4-6", 0.7),
+    };
+    defer for (bodies) |b| allocator.free(b);
+    for (bodies) |b| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, b, .{});
+        defer parsed.deinit();
+        const t = parsed.value.object.get("temperature").?;
+        try std.testing.expect(t == .float and t.float == 0.7);
+    }
 }
