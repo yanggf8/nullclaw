@@ -466,6 +466,15 @@ fn isAgenticCliProvider(name: []const u8) bool {
     };
 }
 
+/// Returns the agentic CLI provider a provider-prefixed turn model ref
+/// (`grok-cli/grok-3`) would route to, or null.
+fn noToolsAgenticModelProvider(model_ref: ?[]const u8) ?[]const u8 {
+    const ref = model_ref orelse return null;
+    const split = model_refs.splitProviderModel(ref) orelse return null;
+    const prov = split.provider orelse return null;
+    return if (isAgenticCliProvider(prov)) prov else null;
+}
+
 const NoToolsChain = struct {
     fallback_providers: []const []const u8,
     model_routes: []const config_types.ModelRouteConfig,
@@ -527,6 +536,18 @@ fn filterNoToolsProviderChain(
         .model_fallbacks = kept_entries,
         .dropped = try dropped.toOwnedSlice(arena),
     };
+}
+
+pub const NO_TOOLS_ACK = "nullclaw: tools disabled";
+
+fn writeNoToolsAck(w: *std.Io.Writer) !void {
+    try w.writeAll(NO_TOOLS_ACK ++ "\n");
+}
+
+fn applyCliNoTools(agent: *Agent) void {
+    agent.tools_disabled = true;
+    agent.reflect_after_turn = false;
+    agent.judge_after_turn = false;
 }
 
 fn applyCliIsolation(agent: *Agent) void {
@@ -681,6 +702,11 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             }
             return err;
         };
+        const turn_model: ?[]const u8 = if (selected_profile_storage) |profile| profile.model else cfg.default_model;
+        if (noToolsAgenticModelProvider(turn_model)) |prov| {
+            log.err("--no-tools refuses agentic CLI provider {s}", .{prov});
+            return error.NoToolsAgenticProvider;
+        }
         cfg.reliability.fallback_providers = chain.fallback_providers;
         cfg.model_routes = chain.model_routes;
         cfg.reliability.model_fallbacks = chain.model_fallbacks;
@@ -824,7 +850,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     logCliTiming(timing_enabled, cli_start_ms, "workspace_scaffolded");
 
     // Create tools (with agents config for delegate depth enforcement)
-    const tools = try tools_mod.allTools(allocator, cfg.workspace_dir, .{
+    const tools: []const tools_mod.Tool = if (parsed_args.no_tools) &.{} else try tools_mod.allTools(allocator, cfg.workspace_dir, .{
         .http_enabled = cfg.http_request.enabled,
         .http_allowed_domains = cfg.http_request.allowed_domains,
         .http_max_response_size = cfg.http_request.max_response_size,
@@ -847,7 +873,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         .sandbox_backend = cfg.security.sandbox.backend,
         .sandbox_enabled = cfg.sandboxEnabled(),
     });
-    defer tools_mod.deinitTools(allocator, tools);
+    defer if (!parsed_args.no_tools) tools_mod.deinitTools(allocator, tools);
     logCliTiming(timing_enabled, cli_start_ms, "tools_ready");
 
     // Bind memory backend once for this tool set before creating agents.
@@ -894,6 +920,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             agent.response_cache = if (mem_rt) |*rt| rt.response_cache else null;
             agent.mem_rt = if (mem_rt) |*rt| rt else null;
         }
+        if (parsed_args.no_tools) applyCliNoTools(&agent);
         if (parsed_args.provider_override != null or parsed_args.model_override != null) {
             agent.model_pinned_by_user = true;
         }
@@ -935,6 +962,12 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         }
 
         stream_ctx.emitted_text = false;
+        if (parsed_args.no_tools) {
+            var ack_buf: [64]u8 = undefined;
+            var ack_w = std_compat.fs.File.stderr().writer(&ack_buf);
+            writeNoToolsAck(&ack_w.interface) catch {};
+            ack_w.interface.flush() catch {};
+        }
         logCliTiming(timing_enabled, cli_start_ms, "turn_start");
         const response = (if (parsed_args.skill_state and !commands.planTurnInput(effective_message).invoke_local_handler)
             skill_state.turn(&agent, session_id.?, effective_message)
@@ -1471,6 +1504,34 @@ test "agentArgConflict rejects isolated session" {
         else => unreachable,
     };
     try std.testing.expectEqualStrings("--isolated cannot be combined with --session", agentArgConflict(parsed).?);
+}
+
+test "applyCliNoTools disables tools judge and reflection" {
+    var agent: Agent = undefined;
+    agent.reflect_after_turn = true;
+    agent.judge_after_turn = true;
+    agent.tools_disabled = false;
+
+    applyCliNoTools(&agent);
+
+    try std.testing.expect(agent.tools_disabled);
+    try std.testing.expect(!agent.reflect_after_turn);
+    try std.testing.expect(!agent.judge_after_turn);
+}
+
+test "writeNoToolsAck writes the fixed line" {
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeNoToolsAck(&w);
+    try std.testing.expectEqualStrings("nullclaw: tools disabled\n", w.buffered());
+}
+
+test "noToolsAgenticModelProvider flags provider-prefixed agentic refs" {
+    try std.testing.expectEqualStrings("grok-cli", noToolsAgenticModelProvider("grok-cli/grok-3").?);
+    try std.testing.expectEqualStrings("claude-cli", noToolsAgenticModelProvider("claude-cli/sonnet").?);
+    try std.testing.expect(noToolsAgenticModelProvider("openrouter/anthropic/claude-3") == null);
+    try std.testing.expect(noToolsAgenticModelProvider("gpt-4o") == null);
+    try std.testing.expect(noToolsAgenticModelProvider(null) == null);
 }
 
 test "applyCliIsolation disables CLI memory surfaces" {
