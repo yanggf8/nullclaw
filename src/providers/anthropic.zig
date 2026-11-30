@@ -606,16 +606,21 @@ fn buildStreamingChatRequestBody(
 /// Anthropic rejects it with HTTP 400 ("`temperature` is deprecated for this
 /// model") from Opus 4.7 onward (measured 2026-11-30: Opus 4.7/4.8/5/5.5,
 /// Sonnet 5/5.5, Haiku 5.5, Fable 5.2 reject; Claude 3.x and the 4.0-4.6
-/// generation accept). An unknown `claude-*` id is assumed to be newer and
-/// gets no temperature. Non-Claude ids (MiniMax, GLM behind an
-/// anthropic-custom base URL) keep it.
+/// generation accept). An unknown Claude id is assumed to be newer and gets
+/// no temperature. Non-Claude ids (MiniMax, GLM behind an anthropic-custom
+/// base URL) keep it.
 pub fn acceptsTemperature(model: []const u8) bool {
-    if (!std.mem.startsWith(u8, model, "claude-")) return true;
-    if (std.mem.startsWith(u8, model, "claude-3")) return true;
+    var buf: [128]u8 = undefined;
+    const id = canonicalClaudeId(model, &buf) orelse return true;
+    // The old naming put the generation first: claude-2.1, claude-3-5-sonnet,
+    // claude-instant-1.2.
+    const after = id["claude-".len..];
+    if (after.len > 0 and std.ascii.isDigit(after[0])) return true;
+    if (std.mem.startsWith(u8, after, "instant")) return true;
     const families = [_][]const u8{ "claude-opus-4", "claude-sonnet-4", "claude-haiku-4" };
     for (families) |fam| {
-        if (!std.mem.startsWith(u8, model, fam)) continue;
-        const rest = model[fam.len..];
+        if (!std.mem.startsWith(u8, id, fam)) continue;
+        const rest = id[fam.len..];
         if (rest.len == 0) return true; // claude-opus-4
         if (rest[0] != '-') return false;
         var it = std.mem.splitScalar(u8, rest[1..], '-');
@@ -624,6 +629,24 @@ pub fn acceptsTemperature(model: []const u8) bool {
         return seg.len == 1 and seg[0] >= '0' and seg[0] <= '6';
     }
     return false;
+}
+
+/// The first-party Claude id inside `model`, lower-cased and with version
+/// dots as dashes, or null when `model` does not name a Claude model.
+/// Gateways and clouds wrap the same id: `anthropic/claude-sonnet-4.6`,
+/// Bedrock's `us.anthropic.claude-opus-4-6-v1:0`, Vertex's `...@date`, and
+/// Claude Code's `[1m]` context suffix.
+fn canonicalClaudeId(model: []const u8, buf: *[128]u8) ?[]const u8 {
+    var s = model;
+    if (std.mem.lastIndexOfScalar(u8, s, '/')) |i| s = s[i + 1 ..];
+    if (std.mem.indexOfAny(u8, s, "[@:")) |i| s = s[0..i];
+    if (s.len > buf.len) return null;
+    for (s, 0..) |c, i| buf[i] = if (c == '.') '-' else std.ascii.toLower(c);
+    const lowered = buf[0..s.len];
+    const at = std.mem.indexOf(u8, lowered, "claude-") orelse return null;
+    // Only a cloud's own qualifier may precede the id; `myclaude-x` is not Claude.
+    if (at != 0 and !std.mem.endsWith(u8, lowered[0..at], "anthropic-")) return null;
+    return lowered[at..];
 }
 
 fn appendTemperature(
@@ -1256,6 +1279,36 @@ test "acceptsTemperature splits Claude generations at Opus 4.7" {
         "claude-sonnet-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2",
     };
     for (rejects) |m| try std.testing.expect(!acceptsTemperature(m));
+}
+
+test "acceptsTemperature sees through gateway, cloud and suffix forms of an id" {
+    const accepts = [_][]const u8{
+        "claude-sonnet-4.6",
+        "anthropic/claude-sonnet-4.6",
+        "claude-opus-4-6[1m]",
+        "claude-opus-4-6@20251101",
+        "us.anthropic.claude-opus-4-6-v1:0",
+        "anthropic.claude-3-5-sonnet-20240620-v1:0",
+        "claude-2.1",
+        "claude-instant-1.2",
+        "myclaude-opus-5",
+    };
+    for (accepts) |m| {
+        errdefer std.debug.print("should accept: {s}\n", .{m});
+        try std.testing.expect(acceptsTemperature(m));
+    }
+    const rejects = [_][]const u8{
+        "anthropic/claude-opus-5-5",
+        "us.anthropic.claude-opus-5-5-v1:0",
+        "Claude-Opus-5-5",
+        "claude-opus-5-5[1m]",
+        "claude-opus-4.7",
+        "claude-fable-5-2@20261101",
+    };
+    for (rejects) |m| {
+        errdefer std.debug.print("should reject: {s}\n", .{m});
+        try std.testing.expect(!acceptsTemperature(m));
+    }
 }
 
 test "request bodies omit temperature for models that reject it" {
