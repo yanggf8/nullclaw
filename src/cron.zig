@@ -176,7 +176,8 @@ pub const RepairPolicy = enum {
 pub const RunResult = struct {
     exit_code: u8,
     timed_out: bool,
-    /// "timeout" | "exec_error" | "content_empty" | "content_invalid" | null
+    /// "timeout" | "exec_error" | "content_empty" | "content_invalid" |
+    /// "interrupted" | null
     failure_class: ?[]const u8 = null,
     /// "retried_ok" | "retried_failed" | "alert_sent" | "paused_job" | null
     repair_action: ?[]const u8 = null,
@@ -191,6 +192,42 @@ pub fn execErrorRunResult() RunResult {
         .failure_class = "exec_error",
         .verified = 3,
     };
+}
+
+/// cron_runs.status of a run cut short by a daemon shutdown. Only history
+/// rows carry it; cron_jobs.last_status never does (dbRecordInterruptedRun).
+pub const INTERRUPTED_STATUS = "interrupted";
+
+/// Exit status a run is recorded with: the exit code, or 128+n when the
+/// child died by signal n (the shell's convention).
+pub fn termExitCode(term: std_compat.process.Child.Term) u8 {
+    return switch (term) {
+        .exited => |ec| ec,
+        .signal => |sig| @intCast(@min(128 + @as(u32, @intFromEnum(sig)), 255)),
+        else => 1,
+    };
+}
+
+/// Whether a run's end shows its child died by a signal: killed directly, or
+/// a `sh -c` wrapper reporting 128+n (143 for SIGTERM, 137 for SIGKILL).
+/// `term_code` is termExitCode. A run nullclaw killed for timing out is not
+/// one, whatever its code.
+pub fn diedBySignal(term_code: u8, timed_out: bool) bool {
+    if (timed_out) return false;
+    return term_code > 128 and term_code <= 128 + 64;
+}
+
+/// Whether a run history row shows its fc=/ra= suffix: classified rows
+/// (verified != 0) and interrupted ones, which are unverified by design.
+/// Rows from before the classification columns default to 0 and show none.
+pub fn runRowShowsClassification(verified: i64, status: []const u8) bool {
+    return verified != 0 or std.mem.eql(u8, status, INTERRUPTED_STATUS);
+}
+
+/// A run cut short by a daemon shutdown: unverified (0), so it is neither
+/// ok nor a failure.
+pub fn interruptedRunResult(exit_code: u8) RunResult {
+    return .{ .exit_code = exit_code, .timed_out = false, .failure_class = "interrupted", .verified = 0 };
 }
 
 pub fn classifyExecRun(exit_code: u8, timed_out: bool) RunResult {
@@ -1563,6 +1600,8 @@ const AgentRunResult = struct {
     output: []const u8,
     exit_code: u8,
     timed_out: bool,
+    /// termExitCode of the child's end: 128+n when it died by signal n.
+    term_code: u8,
 };
 
 pub const CronSubprocessContext = struct {
@@ -2246,7 +2285,7 @@ pub fn runAgentJob(
     };
     const success = !timed_out and exit_code == 0;
     const output = try buildAgentOutput(allocator, stdout.items, stderr.items, timeout_secs, timed_out);
-    return .{ .success = success, .output = output, .exit_code = exit_code, .timed_out = timed_out };
+    return .{ .success = success, .output = output, .exit_code = exit_code, .timed_out = timed_out, .term_code = termExitCode(term) };
 }
 
 /// Apply cron subprocess markers to a cloned env map. Used by agent, skill,
@@ -6439,7 +6478,7 @@ pub fn cliShowJob(
 
         // Observability suffix
         var suffix_buf: [128]u8 = undefined;
-        const suffix: []const u8 = if (verified == 0) "" else blk: {
+        const suffix: []const u8 = if (!runRowShowsClassification(verified, st_str)) "" else blk: {
             var written: usize = 0;
             if (c.sqlite3_column_type(rstmt, 5) != c.SQLITE_NULL) {
                 const fc_ptr = c.sqlite3_column_text(rstmt, 5);
@@ -6456,7 +6495,7 @@ pub fn cliShowJob(
             break :blk suffix_buf[0..written];
         };
 
-        log.info("  {s}  {s: <6}  exit={d}  v={d}  src={s}  trace={s}{s}", .{
+        log.info("  {s}  {s: <11}  exit={d}  v={d}  src={s}  trace={s}{s}", .{
             ts_fmt, st_str, exit_code, verified, src, tr_str, suffix,
         });
     }
@@ -6781,11 +6820,11 @@ pub fn cliListRuns(allocator: std.mem.Allocator, id: []const u8, limit: usize, j
             const src_len: usize = if (src_ptr != null) @intCast(c.sqlite3_column_bytes(stmt, 11)) else 0;
             const src_str: []const u8 = if (src_ptr != null) src_ptr[0..src_len] else if (manual_flag != 0) "manual" else "cron";
 
-            // Observability suffix — only shown when verified != 0 (hides
-            // pre-migration rows which default to 0).
+            // Observability suffix — hidden on pre-migration rows, which
+            // default to verified 0 (runRowShowsClassification).
             const verified = c.sqlite3_column_int64(stmt, 8);
             var suffix_buf: [192]u8 = undefined;
-            const suffix: []const u8 = if (verified == 0) "" else blk: {
+            const suffix: []const u8 = if (!runRowShowsClassification(verified, status_str)) "" else blk: {
                 var written: usize = 0;
                 const v_part = std.fmt.bufPrint(suffix_buf[written..], " v={d}", .{verified}) catch "";
                 written += v_part.len;
@@ -8713,11 +8752,81 @@ pub fn dbCompleteJob(
     }
 }
 
+/// Record a run cut short by a daemon shutdown as a crash would leave it: one
+/// history row (status INTERRUPTED_STATUS) and nothing else. Unlike
+/// dbCompleteJob it neither updates nor deletes cron_jobs and keeps the queue
+/// row in_progress, so the worker's resetInProgress at the next start runs
+/// the job again; a one-shot or delete_after_run job is not lost.
+pub fn dbRecordInterruptedRun(
+    db: *c.sqlite3,
+    job_id: []const u8,
+    queue_row_id: i64,
+    finished_at: i64,
+    output: ?[]const u8,
+    run_result: RunResult,
+    trace_id: ?[]const u8,
+    manual: bool,
+    source: ?[]const u8,
+) !void {
+    const started_at: i64 = blk: {
+        const sel_sql = "SELECT started_at FROM cron_run_queue WHERE id=?1";
+        var sel_stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(db, sel_sql, -1, &sel_stmt, null) == c.SQLITE_OK) {
+            defer _ = c.sqlite3_finalize(sel_stmt);
+            _ = c.sqlite3_bind_int64(sel_stmt, 1, queue_row_id);
+            if (c.sqlite3_step(sel_stmt) == c.SQLITE_ROW and
+                c.sqlite3_column_type(sel_stmt, 0) != c.SQLITE_NULL)
+            {
+                break :blk c.sqlite3_column_int64(sel_stmt, 0);
+            }
+        }
+        break :blk finished_at;
+    };
+    const ins_sql =
+        "INSERT INTO cron_runs(job_id, started_at, finished_at, status, output, " ++
+        "exit_code, failure_class, repair_action, verified, trace_id, manual, source) " ++
+        "VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,?8,?9,?10,?11)";
+    var stmt: ?*c.sqlite3_stmt = null;
+    if (c.sqlite3_prepare_v2(db, ins_sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+    defer _ = c.sqlite3_finalize(stmt);
+    _ = c.sqlite3_bind_text(stmt, 1, job_id.ptr, @intCast(job_id.len), SQLITE_STATIC);
+    _ = c.sqlite3_bind_int64(stmt, 2, started_at);
+    _ = c.sqlite3_bind_int64(stmt, 3, finished_at);
+    _ = c.sqlite3_bind_text(stmt, 4, INTERRUPTED_STATUS.ptr, INTERRUPTED_STATUS.len, SQLITE_STATIC);
+    if (output) |o| {
+        _ = c.sqlite3_bind_text(stmt, 5, o.ptr, @intCast(o.len), SQLITE_STATIC);
+    } else {
+        _ = c.sqlite3_bind_null(stmt, 5);
+    }
+    _ = c.sqlite3_bind_int(stmt, 6, run_result.exit_code);
+    if (run_result.failure_class) |fc| {
+        _ = c.sqlite3_bind_text(stmt, 7, fc.ptr, @intCast(fc.len), SQLITE_STATIC);
+    } else {
+        _ = c.sqlite3_bind_null(stmt, 7);
+    }
+    _ = c.sqlite3_bind_int(stmt, 8, run_result.verified);
+    if (trace_id) |tid| {
+        _ = c.sqlite3_bind_text(stmt, 9, tid.ptr, @intCast(tid.len), SQLITE_STATIC);
+    } else {
+        _ = c.sqlite3_bind_null(stmt, 9);
+    }
+    _ = c.sqlite3_bind_int(stmt, 10, if (manual) 1 else 0);
+    if (source) |src| {
+        _ = c.sqlite3_bind_text(stmt, 11, src.ptr, @intCast(src.len), SQLITE_STATIC);
+    } else {
+        _ = c.sqlite3_bind_null(stmt, 11);
+    }
+    if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+}
+
 /// Attach only a bounded, structured terminal diagnostic to the exact run.
 /// Raw stderr is rejected by `safeSkillRunDiagnostic` before touching the DB.
 pub fn dbSetRunDiagnostic(db: *c.sqlite3, job_id: []const u8, trace_id: []const u8, stderr: []const u8) !bool {
     const diagnostic = safeSkillRunDiagnostic(stderr, trace_id) orelse return false;
-    const sql = "UPDATE cron_runs SET diagnostic=?1 WHERE job_id=?2 AND trace_id=?3";
+    // A run cut short by a shutdown runs again on the same queue row, so an
+    // interrupted row can share the trace id: stamp only the newest other row.
+    const sql = "UPDATE cron_runs SET diagnostic=?1 WHERE id=(SELECT MAX(id) FROM cron_runs " ++
+        "WHERE job_id=?2 AND trace_id=?3 AND status<>'" ++ INTERRUPTED_STATUS ++ "')";
     var stmt: ?*c.sqlite3_stmt = null;
     if (c.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
     defer _ = c.sqlite3_finalize(stmt);
@@ -8726,6 +8835,27 @@ pub fn dbSetRunDiagnostic(db: *c.sqlite3, job_id: []const u8, trace_id: []const 
     _ = c.sqlite3_bind_text(stmt, 3, trace_id.ptr, @intCast(trace_id.len), SQLITE_STATIC);
     if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
     return c.sqlite3_changes(db) > 0;
+}
+
+test "run diagnostic skips the interrupted row a re-run shares its trace with" {
+    // A run cut short by a shutdown runs again on the same queue row, so both
+    // cron_runs rows carry the same trace id; the diagnostic belongs to the
+    // re-run.
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    var iso = try makeIsolatedTestScheduler();
+    defer iso.deinit();
+    const db = try openCronDbAtPath(iso.db_path_buf);
+    defer closeCronDb(db);
+    try ensureCronTable(db);
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_exec(db, "INSERT INTO cron_runs(id,job_id,started_at,finished_at,status,trace_id) VALUES " ++
+        "(1,'job_test',1,2,'interrupted','job_test:1'),(2,'job_test',3,4,'error','job_test:1')", null, null, null));
+    const good = "[telegram] trace=job_test:1 send failed (attempts=3 last=transport ConnectionFailed io=NetworkUnreachable total_elapsed=30.0s)";
+    try std.testing.expect(try dbSetRunDiagnostic(db, "job_test", "job_test:1", good));
+    var stmt: ?*c.sqlite3_stmt = null;
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_prepare_v2(db, "SELECT group_concat(id || ':' || COALESCE(diagnostic,'-'), '|') FROM (SELECT * FROM cron_runs ORDER BY id)", -1, &stmt, null));
+    defer _ = c.sqlite3_finalize(stmt);
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_ROW), c.sqlite3_step(stmt));
+    try std.testing.expectEqualStrings("1:-|2:" ++ good, std.mem.sliceTo(c.sqlite3_column_text(stmt, 0), 0));
 }
 
 test "run diagnostic stores only matching safe terminal summary" {
@@ -8810,8 +8940,11 @@ pub fn detectRunStreak(
     // stand on — never guess which run is being evaluated.
     if (threshold == 0 or current_trace_id.len == 0) return .{};
 
+    // Interrupted runs (daemon shutdown) are skipped like manual ones: they
+    // say nothing about the job, so they neither extend nor break a streak.
     const sql = "SELECT status, verified, trace_id FROM cron_runs " ++
-        "WHERE job_id=?1 AND manual=0 AND id<=(SELECT MAX(id) FROM cron_runs " ++
+        "WHERE job_id=?1 AND manual=0 AND status<>'" ++ INTERRUPTED_STATUS ++ "' " ++
+        "AND id<=(SELECT MAX(id) FROM cron_runs " ++
         "WHERE job_id=?1 AND trace_id=?2) " ++
         "ORDER BY id DESC LIMIT ?3";
     var stmt: ?*c.sqlite3_stmt = null;
@@ -8878,13 +9011,25 @@ pub fn detectRunStreak(
     return .{ .streak = streak, .trigger = streak == threshold };
 }
 
-/// Reset any in_progress rows back to pending on worker startup (crash recovery).
+/// Reset any in_progress rows back to pending on worker startup (crash
+/// recovery, and runs cut short by a shutdown). A scheduled job that came
+/// due again while its scheduled run was cut short has a scheduled pending
+/// row as well; that one is dropped so the job runs once, on its original
+/// row. Manual (operator) rows are never folded either way: they are runs of
+/// their own and stay out of the scheduled streak.
 pub fn dbResetInProgressJobs(db: *c.sqlite3) !void {
-    const sql = "UPDATE cron_run_queue SET status='pending', started_at=NULL WHERE status='in_progress'";
+    const sql =
+        "BEGIN;" ++
+        "DELETE FROM cron_run_queue WHERE status='pending' AND manual=0 AND job_id IN " ++
+        "(SELECT job_id FROM cron_run_queue WHERE status='in_progress' AND manual=0);" ++
+        "UPDATE cron_run_queue SET status='pending', started_at=NULL WHERE status='in_progress';" ++
+        "COMMIT;";
     var err_msg: [*c]u8 = null;
     const rc = c.sqlite3_exec(db, sql, null, null, &err_msg);
     if (rc != c.SQLITE_OK) {
         if (err_msg) |msg| c.sqlite3_free(msg);
+        // Leave the handle without an open transaction; harmless if none is.
+        _ = c.sqlite3_exec(db, "ROLLBACK", null, null, null);
         return error.ResetInProgressFailed;
     }
 }
@@ -11806,6 +11951,70 @@ test "dbCompleteJob writes result and removes queue row" {
     try std.testing.expectEqual(@as(i64, 0), c.sqlite3_column_int64(stmt, 0));
 }
 
+test "dbResetInProgressJobs keeps one row for a job claimed and queued again" {
+    // An interrupted (or crashed) run leaves its row in_progress; while the
+    // daemon was down the job came due again and the tick queued it. The
+    // job must run once at the next start, not twice.
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+
+    var iso = try makeIsolatedTestScheduler();
+    defer iso.deinit();
+    const db = try openCronDbAtPath(iso.db_path_buf);
+    defer closeCronDb(db);
+    try ensureRunQueueTable(db);
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_exec(db, "INSERT INTO cron_run_queue (id, job_id, enqueued_at, status, started_at) VALUES " ++
+        "(1,'job-a',100,'in_progress',101)," ++
+        "(2,'job-a',160,'pending',NULL)," ++
+        "(3,'job-b',170,'pending',NULL)," ++
+        "(4,'job-b',180,'pending',NULL)," ++
+        "(5,'job-c',110,'in_progress',111)", null, null, null));
+
+    try dbResetInProgressJobs(db);
+
+    var stmt: ?*c.sqlite3_stmt = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "SELECT group_concat(id || ':' || job_id || ':' || status || ':' || COALESCE(started_at,'-'), ' ') FROM (SELECT * FROM cron_run_queue ORDER BY id)", -1, &stmt, null));
+    defer _ = c.sqlite3_finalize(stmt);
+    try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    // job-a keeps its interrupted row (its queue id and origin), now pending;
+    // job-b's own backlog of pending rows is left as it was.
+    try std.testing.expectEqualStrings(
+        "1:job-a:pending:- 3:job-b:pending:- 4:job-b:pending:- 5:job-c:pending:-",
+        std.mem.sliceTo(c.sqlite3_column_text(stmt, 0), 0),
+    );
+}
+
+test "dbResetInProgressJobs never folds a manual run into a scheduled one" {
+    // An operator run and a scheduled run are different runs: a manual
+    // pending row must survive a scheduled in_progress one, and a scheduled
+    // pending row must not be replaced by a manual in_progress one (manual
+    // runs stay out of the scheduled streak).
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+
+    var iso = try makeIsolatedTestScheduler();
+    defer iso.deinit();
+    const db = try openCronDbAtPath(iso.db_path_buf);
+    defer closeCronDb(db);
+    try ensureRunQueueTable(db);
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_exec(db, "INSERT INTO cron_run_queue (id, job_id, enqueued_at, status, started_at, manual) VALUES " ++
+        "(1,'sched-then-manual',100,'in_progress',101,0)," ++
+        "(2,'sched-then-manual',160,'pending',NULL,1)," ++
+        "(3,'manual-then-sched',100,'in_progress',101,1)," ++
+        "(4,'manual-then-sched',160,'pending',NULL,0)," ++
+        "(5,'sched-twice',100,'in_progress',101,0)," ++
+        "(6,'sched-twice',160,'pending',NULL,0)", null, null, null));
+
+    try dbResetInProgressJobs(db);
+
+    var stmt: ?*c.sqlite3_stmt = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "SELECT group_concat(id || ':' || status || ':' || manual, ' ') FROM (SELECT * FROM cron_run_queue ORDER BY id)", -1, &stmt, null));
+    defer _ = c.sqlite3_finalize(stmt);
+    try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    try std.testing.expectEqualStrings(
+        "1:pending:0 2:pending:1 3:pending:1 4:pending:0 5:pending:0",
+        std.mem.sliceTo(c.sqlite3_column_text(stmt, 0), 0),
+    );
+}
+
 test "dbResetInProgressJobs resets stale rows" {
     if (!build_options.enable_sqlite) return error.SkipZigTest;
 
@@ -12365,6 +12574,60 @@ test "detectRunStreak skips interleaved manual runs entirely" {
     const info = try detectRunStreak(db, "streak-job", 3, "streak-job:6");
     try std.testing.expectEqual(@as(u32, 3), info.streak);
     try std.testing.expect(info.trigger);
+}
+
+test "detectRunStreak skips runs interrupted by a shutdown" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+
+    var iso = try makeIsolatedTestScheduler();
+    defer iso.deinit();
+    const db = try openCronDbAtPath(iso.db_path_buf);
+    defer closeCronDb(db);
+    try ensureCronTable(db);
+
+    // A run cut short by a daemon shutdown says nothing about the job: it
+    // neither extends nor breaks the streak.
+    try seedStreakRuns(db, "streak-job", &.{
+        .{ .ts = 100, .failure_class = "contract_degraded", .verified = 2 },
+        .{ .ts = 101, .status = INTERRUPTED_STATUS, .failure_class = "interrupted", .verified = 0, .trace_id = "streak-job:i1" },
+        .{ .ts = 102, .failure_class = "contract_degraded", .verified = 2 },
+        .{ .ts = 103, .failure_class = "contract_failed", .verified = 3, .trace_id = "streak-job:5" },
+    });
+
+    const info = try detectRunStreak(db, "streak-job", 3, "streak-job:5");
+    try std.testing.expectEqual(@as(u32, 3), info.streak);
+    try std.testing.expect(info.trigger);
+}
+
+test "termExitCode records a signal death as 128+n" {
+    try std.testing.expectEqual(@as(u8, 7), termExitCode(.{ .exited = 7 }));
+    try std.testing.expectEqual(@as(u8, 143), termExitCode(.{ .signal = std.posix.SIG.TERM }));
+    try std.testing.expectEqual(@as(u8, 137), termExitCode(.{ .signal = std.posix.SIG.KILL }));
+}
+
+test "diedBySignal reads 128+n, never a timeout kill" {
+    try std.testing.expect(diedBySignal(143, false));
+    try std.testing.expect(diedBySignal(137, false));
+    try std.testing.expect(!diedBySignal(143, true));
+    try std.testing.expect(!diedBySignal(0, false));
+    try std.testing.expect(!diedBySignal(1, false));
+    try std.testing.expect(!diedBySignal(128, false));
+    try std.testing.expect(!diedBySignal(255, false));
+}
+
+test "runRowShowsClassification shows interrupted rows" {
+    try std.testing.expect(!runRowShowsClassification(0, "ok"));
+    try std.testing.expect(runRowShowsClassification(3, "error"));
+    try std.testing.expect(runRowShowsClassification(0, INTERRUPTED_STATUS));
+}
+
+test "interruptedRunResult is unverified and keeps the exit code" {
+    const r = interruptedRunResult(143);
+    try std.testing.expectEqual(@as(u8, 143), r.exit_code);
+    try std.testing.expect(!r.timed_out);
+    try std.testing.expectEqualStrings("interrupted", r.failure_class.?);
+    try std.testing.expectEqual(@as(u8, 0), r.verified);
+    try std.testing.expect(r.repair_action == null);
 }
 
 test "detectRunStreak never triggers on a manual anchor" {

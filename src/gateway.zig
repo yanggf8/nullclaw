@@ -611,6 +611,10 @@ pub const GatewayState = struct {
     // DB-direct worker: sleep between queue polls, and so also the latest a
     // stop request is observed. Set before startRunQueue; tests shorten it.
     run_queue_poll_ns: u64 = 1 * std.time.ns_per_s,
+    // Whether the daemon is shutting down; tests substitute their own.
+    shutdown_probe: *const fn () bool = daemon.isShutdownRequested,
+    // How long to wait for the shutdown flag after a child died by a signal.
+    shutdown_signal_grace_ms: u64 = SHUTDOWN_SIGNAL_GRACE_MS,
 
     pub fn init(allocator: std.mem.Allocator) GatewayState {
         return initWithVerifyToken(allocator, "");
@@ -4139,6 +4143,71 @@ fn handleCronLoadFromSeed(ctx: *WebhookHandlerContext) void {
     ctx.response_body = "{\"status\":\"restored\"}";
 }
 
+/// systemd stops the service by signalling every process in its cgroup at
+/// once (KillMode=control-group), so a job's child can be reaped before the
+/// daemon's own SIGTERM handler has set the shutdown flag. A child that died
+/// by a signal waits this long for the flag before it counts as a failure.
+const SHUTDOWN_SIGNAL_GRACE_MS: u64 = 2000;
+
+/// A run ended because the daemon is shutting down, not because the job
+/// failed: the child died by a signal (`died_by_signal`, see
+/// cron.diedBySignal) and the shutdown flag is set, now or within `grace_ms`.
+fn interruptedByShutdown(probe: *const fn () bool, died_by_signal: bool, grace_ms: u64) bool {
+    if (!died_by_signal) return false;
+    if (probe()) return true;
+    const step_ms: u64 = 10;
+    var waited_ms: u64 = 0;
+    while (waited_ms < grace_ms) : (waited_ms += step_ms) {
+        std_compat.thread.sleep(step_ms * std.time.ns_per_ms);
+        if (probe()) return true;
+    }
+    return false;
+}
+
+/// Whether a finished run was cut short by the shutdown. `term_code` is
+/// cron.termExitCode of the child's end.
+fn runInterrupted(state: *GatewayState, run_ok: bool, term_code: u8, timed_out: bool) bool {
+    if (run_ok) return false;
+    return interruptedByShutdown(state.shutdown_probe, cron_mod.diedBySignal(term_code, timed_out), state.shutdown_signal_grace_ms);
+}
+
+/// Record a run cut short by a daemon shutdown the way a crash leaves it: one
+/// `interrupted` history row (verified 0, skipped by the streak detector) and
+/// nothing else. cron_jobs is untouched and the queue row stays in_progress,
+/// so resetInProgress runs the job again at the next start, one-shot and
+/// delete_after_run jobs included. No retry, pause, delivery or alert.
+fn recordInterruptedRun(
+    state: *GatewayState,
+    spec: anytype,
+    queue_row_id: i64,
+    output: []const u8,
+    exit_code: u8,
+    run_trace_id: []const u8,
+    manual: bool,
+    source: []const u8,
+) void {
+    log.info("[{s}] interrupted by shutdown (exit {d}); not counted as a failure, runs again at the next start", .{ spec.id, exit_code });
+    const db_path: [:0]const u8 = state.cron_db_path orelse blk: {
+        if (state.cron_db_backend) |*be| break :blk be.db_path;
+        return;
+    };
+    const db = cron_mod.openCronDbAtPath(db_path) catch |err| {
+        log.err("[{s}] recording the interrupted run failed: {s}", .{ spec.id, @errorName(err) });
+        return;
+    };
+    defer cron_mod.closeCronDb(db);
+    cron_mod.dbRecordInterruptedRun(db, spec.id, queue_row_id, std_compat.time.timestamp(), if (output.len > 0) output else null, cron_mod.interruptedRunResult(exit_code), run_trace_id, manual, source) catch |err|
+        log.err("[{s}] recording the interrupted run failed: {s}", .{ spec.id, @errorName(err) });
+}
+
+/// A spawn or I/O error while the daemon is shutting down is the shutdown's,
+/// not the job's: record the run as interrupted and report true.
+fn recordIfShuttingDown(state: *GatewayState, spec: anytype, queue_row_id: i64, run_trace_id: []const u8, manual: bool, source: []const u8) bool {
+    if (!state.shutdown_probe()) return false;
+    recordInterruptedRun(state, spec, queue_row_id, "", cron_mod.execErrorRunResult().exit_code, run_trace_id, manual, source);
+    return true;
+}
+
 /// Worker thread: dequeues job IDs from cron_run_queue (DB) and executes them one at a time.
 /// Falls back to the legacy in-memory ArrayList when cron_db_path is not set.
 fn runQueueWorker(state: *GatewayState) void {
@@ -4160,6 +4229,9 @@ fn runQueueWorker(state: *GatewayState) void {
     }
 
     while (true) {
+        // A daemon shutdown stops the worker before it sleeps or dequeues
+        // again: no new job starts while the daemon is going down.
+        if (state.shutdown_probe()) return;
         // Wait for a wake signal or stop.
         {
             state.run_queue_mutex.lock();
@@ -4182,6 +4254,7 @@ fn runQueueWorker(state: *GatewayState) void {
             }
             if (state.run_queue_stop and state.run_queue.items.len == 0) return;
         }
+        if (state.shutdown_probe()) return;
 
         if (state.cron_db_backend != null or state.cron_db_path != null) {
             // ── CronBackend path ─────────────────────────────────────────────
@@ -4342,6 +4415,7 @@ fn runQueueWorker(state: *GatewayState) void {
                     tools_mod.process_util.isolateProcessGroup(&shell_child);
                     shell_child.spawn() catch |err| {
                         log.err("[{s}] exec failed: {s}", .{ spec.id, @errorName(err) });
+                        if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_shell")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_shell");
                         maybeAlertJobStreak(state, arena, spec, .shell, cron_mod.execErrorRunResult(), run_trace_id, dr.manual);
                         continue;
@@ -4361,12 +4435,14 @@ fn runQueueWorker(state: *GatewayState) void {
                         shell_start_ns,
                     ) catch |err| {
                         log.err("[{s}] collect failed: {s}", .{ spec.id, @errorName(err) });
+                        if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_shell")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_shell");
                         maybeAlertJobStreak(state, arena, spec, .shell, cron_mod.execErrorRunResult(), run_trace_id, dr.manual);
                         continue;
                     };
                     const shell_term = shell_child.wait() catch |err| {
                         log.err("[{s}] wait failed: {s}", .{ spec.id, @errorName(err) });
+                        if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_shell")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_shell");
                         maybeAlertJobStreak(state, arena, spec, .shell, cron_mod.execErrorRunResult(), run_trace_id, dr.manual);
                         continue;
@@ -4378,8 +4454,17 @@ fn runQueueWorker(state: *GatewayState) void {
                     };
                     var current_timed_out = shell_timed_out;
                     var run_result = cron_mod.classifyExecRun(current_exit_code, current_timed_out);
+                    var last_term_code = cron_mod.termExitCode(shell_term);
+                    // Decided before any retry: a retry must not start during
+                    // the shutdown that killed this attempt.
+                    if (runInterrupted(state, run_result.verified == 1, last_term_code, current_timed_out)) {
+                        const out = if (shell_stdout.items.len > 0) shell_stdout.items else shell_stderr.items;
+                        recordInterruptedRun(state, spec, dr.queue_row_id, out, last_term_code, run_trace_id, dr.manual, "cron_scheduler_shell");
+                        continue;
+                    }
                     var retry_count: u8 = 0;
-                    while (cron_mod.shouldRetryOnce(spec, run_result, retry_count)) {
+                    var retry_aborted = false;
+                    while (cron_mod.shouldRetryOnce(spec, run_result, retry_count) and !state.shutdown_probe()) {
                         retry_count += 1;
                         const saved_failure_class = run_result.failure_class;
                         log.info("[{s}] shell retry 1 (failure_class={s})", .{ spec.id, saved_failure_class orelse "?" });
@@ -4395,6 +4480,7 @@ fn runQueueWorker(state: *GatewayState) void {
                         tools_mod.process_util.isolateProcessGroup(&retry_child);
                         retry_child.spawn() catch |err| {
                             log.err("[{s}] shell retry spawn failed: {s}", .{ spec.id, @errorName(err) });
+                            retry_aborted = true;
                             break;
                         };
                         var retry_stdout: std.ArrayList(u8) = .empty;
@@ -4410,7 +4496,11 @@ fn runQueueWorker(state: *GatewayState) void {
                             timeout,
                             retry_start_ns,
                         ) catch false;
-                        const retry_term = retry_child.wait() catch break;
+                        const retry_term = retry_child.wait() catch {
+                            retry_aborted = true;
+                            break;
+                        };
+                        last_term_code = cron_mod.termExitCode(retry_term);
                         current_exit_code = switch (retry_term) {
                             .exited => |ec| ec,
                             else => 1,
@@ -4426,6 +4516,13 @@ fn runQueueWorker(state: *GatewayState) void {
                             shell_stderr.clearAndFree(arena);
                             shell_stderr.appendSlice(arena, retry_stderr.items) catch {};
                         }
+                    }
+                    // A retry that could not run during the shutdown is the shutdown's.
+                    if (retry_aborted and recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_shell")) continue;
+                    if (retry_count > 0 and runInterrupted(state, run_result.verified == 1, last_term_code, current_timed_out)) {
+                        const out = if (shell_stdout.items.len > 0) shell_stdout.items else shell_stderr.items;
+                        recordInterruptedRun(state, spec, dr.queue_row_id, out, last_term_code, run_trace_id, dr.manual, "cron_scheduler_shell");
+                        continue;
                     }
                     if (cron_mod.shouldPauseOnHardFailure(spec, run_result)) {
                         if (pauseCronJobForRepair(state, spec.id)) {
@@ -4478,6 +4575,7 @@ fn runQueueWorker(state: *GatewayState) void {
                         .trace_id = run_trace_id,
                     }) catch |err| {
                         log.err("[{s}] agent failed: {s}", .{ spec.id, @errorName(err) });
+                        if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_agent")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_agent");
                         maybeAlertJobStreak(state, arena, spec, .agent, cron_mod.execErrorRunResult(), run_trace_id, dr.manual);
                         continue;
@@ -4486,8 +4584,14 @@ fn runQueueWorker(state: *GatewayState) void {
                     var current_exit_code = agent_result.exit_code;
                     var current_timed_out = agent_result.timed_out;
                     var run_result = cron_mod.classifyExecRun(current_exit_code, current_timed_out);
+                    var last_term_code = agent_result.term_code;
+                    if (runInterrupted(state, run_result.verified == 1, last_term_code, current_timed_out)) {
+                        recordInterruptedRun(state, spec, dr.queue_row_id, raw_agent, last_term_code, run_trace_id, dr.manual, "cron_scheduler_agent");
+                        continue;
+                    }
                     var retry_count: u8 = 0;
-                    while (cron_mod.shouldRetryOnce(spec, run_result, retry_count)) {
+                    var retry_aborted = false;
+                    while (cron_mod.shouldRetryOnce(spec, run_result, retry_count) and !state.shutdown_probe()) {
                         retry_count += 1;
                         const saved_failure_class = run_result.failure_class;
                         log.info("[{s}] agent retry 1 (failure_class={s})", .{ spec.id, saved_failure_class orelse "?" });
@@ -4496,13 +4600,21 @@ fn runQueueWorker(state: *GatewayState) void {
                             .trace_id = run_trace_id,
                         }) catch |err| {
                             log.err("[{s}] agent retry failed: {s}", .{ spec.id, @errorName(err) });
+                            retry_aborted = true;
                             break;
                         };
                         raw_agent = retry_result.output;
                         current_exit_code = retry_result.exit_code;
                         current_timed_out = retry_result.timed_out;
+                        last_term_code = retry_result.term_code;
                         run_result = cron_mod.classifyExecRun(current_exit_code, current_timed_out);
                         cron_mod.applyRetryOutcome(&run_result, saved_failure_class);
+                    }
+                    // A retry that could not run during the shutdown is the shutdown's.
+                    if (retry_aborted and recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_agent")) continue;
+                    if (retry_count > 0 and runInterrupted(state, run_result.verified == 1, last_term_code, current_timed_out)) {
+                        recordInterruptedRun(state, spec, dr.queue_row_id, raw_agent, last_term_code, run_trace_id, dr.manual, "cron_scheduler_agent");
+                        continue;
                     }
                     if (cron_mod.shouldPauseOnHardFailure(spec, run_result)) {
                         if (pauseCronJobForRepair(state, spec.id)) {
@@ -4612,6 +4724,7 @@ fn runQueueWorker(state: *GatewayState) void {
                     tools_mod.process_util.isolateProcessGroup(&skill_child);
                     skill_child.spawn() catch |err| {
                         log.err("[{s}] skill exec failed: {s}", .{ spec.id, @errorName(err) });
+                        if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_skill")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_skill");
                         if (state.event_bus) |eb| {
                             const em = std.fmt.allocPrint(arena, "[cron] skill '{s}' failed to start: {s} trace={s}", .{ spec.skill_name orelse "?", @errorName(err), run_trace_id }) catch null;
@@ -4635,6 +4748,7 @@ fn runQueueWorker(state: *GatewayState) void {
                         skill_start_ns,
                     ) catch |err| {
                         log.err("[{s}] skill collect failed: {s}", .{ spec.id, @errorName(err) });
+                        if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_skill")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_skill");
                         if (state.event_bus) |eb| {
                             const em = std.fmt.allocPrint(arena, "[cron] skill '{s}' output collection failed: {s} trace={s}", .{ spec.skill_name orelse "?", @errorName(err), run_trace_id }) catch null;
@@ -4645,6 +4759,7 @@ fn runQueueWorker(state: *GatewayState) void {
                     };
                     const skill_term = skill_child.wait() catch |err| {
                         log.err("[{s}] skill wait failed: {s}", .{ spec.id, @errorName(err) });
+                        if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_skill")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_skill");
                         if (state.event_bus) |eb| {
                             const em = std.fmt.allocPrint(arena, "[cron] skill '{s}' wait failed: {s} trace={s}", .{ spec.skill_name orelse "?", @errorName(err), run_trace_id }) catch null;
@@ -4659,8 +4774,18 @@ fn runQueueWorker(state: *GatewayState) void {
                         else => 1,
                     };
                     var run_result = cron_mod.classifySkillRun(spec, skill_stdout.items, skill_exit, skill_timed_out, run_trace_id);
+                    var last_term_code = cron_mod.termExitCode(skill_term);
+                    var last_timed_out = skill_timed_out;
+                    // Decided before any retry: a retry must not start during
+                    // the shutdown that killed this attempt.
+                    if (runInterrupted(state, run_result.verified == 1, last_term_code, last_timed_out)) {
+                        const out = if (skill_stdout.items.len > 0) skill_stdout.items else skill_stderr.items;
+                        recordInterruptedRun(state, spec, dr.queue_row_id, out, last_term_code, run_trace_id, dr.manual, "cron_scheduler_skill");
+                        continue;
+                    }
                     var retry_count: u8 = 0;
-                    while (run_result.verified != 1 and spec.repair_policy == .retry_once and retry_count == 0) {
+                    var retry_aborted = false;
+                    while (run_result.verified != 1 and spec.repair_policy == .retry_once and retry_count == 0 and !state.shutdown_probe()) {
                         retry_count += 1;
                         const saved_failure_class = run_result.failure_class;
                         log.info("[{s}] skill retry 1 (failure_class={s})", .{ spec.id, saved_failure_class orelse "?" });
@@ -4687,6 +4812,7 @@ fn runQueueWorker(state: *GatewayState) void {
                         tools_mod.process_util.isolateProcessGroup(&retry_child);
                         retry_child.spawn() catch |err| {
                             log.err("[{s}] skill retry spawn failed: {s}", .{ spec.id, @errorName(err) });
+                            retry_aborted = true;
                             break;
                         };
                         const retry_start_ns = std_compat.time.nanoTimestamp();
@@ -4698,7 +4824,12 @@ fn runQueueWorker(state: *GatewayState) void {
                             timeout,
                             retry_start_ns,
                         ) catch false;
-                        const retry_term = retry_child.wait() catch break;
+                        const retry_term = retry_child.wait() catch {
+                            retry_aborted = true;
+                            break;
+                        };
+                        last_term_code = cron_mod.termExitCode(retry_term);
+                        last_timed_out = retry_timed_out;
                         const retry_exit: u8 = switch (retry_term) {
                             .exited => |ec| ec,
                             else => 1,
@@ -4715,6 +4846,13 @@ fn runQueueWorker(state: *GatewayState) void {
                             skill_stderr.clearAndFree(arena);
                             skill_stderr.appendSlice(arena, retry_stderr.items) catch {};
                         }
+                    }
+                    // A retry that could not run during the shutdown is the shutdown's.
+                    if (retry_aborted and recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_skill")) continue;
+                    if (retry_count > 0 and runInterrupted(state, run_result.verified == 1, last_term_code, last_timed_out)) {
+                        const out = if (skill_stdout.items.len > 0) skill_stdout.items else skill_stderr.items;
+                        recordInterruptedRun(state, spec, dr.queue_row_id, out, last_term_code, run_trace_id, dr.manual, "cron_scheduler_skill");
+                        continue;
                     }
                     if (cron_mod.shouldPauseOnHardFailure(spec, run_result)) {
                         if (pauseCronJobForRepair(state, spec.id)) {
@@ -10419,6 +10557,260 @@ fn expectPostedRunRecordedManual(use_backend: bool) !void {
     try std.testing.expect(rows[2].manual);
     try std.testing.expectEqualStrings("cron_scheduler_shell", rows[2].source);
     try std.testing.expectEqual(@as(usize, 0), fx.test_bus.outboundDepth());
+}
+
+fn probeTrue() bool {
+    return true;
+}
+
+fn probeFalse() bool {
+    return false;
+}
+
+test "interruptedByShutdown needs a signal death and the shutdown flag" {
+    try std.testing.expect(interruptedByShutdown(probeTrue, true, 0));
+    try std.testing.expect(!interruptedByShutdown(probeTrue, false, 0));
+    // A signalled child waits out the grace for the flag, then counts as a failure.
+    try std.testing.expect(!interruptedByShutdown(probeFalse, true, 30));
+}
+
+var late_probe_calls: u32 = 0;
+
+/// The shutdown flag shows up on the fourth look.
+fn probeLate() bool {
+    late_probe_calls += 1;
+    return late_probe_calls > 3;
+}
+
+test "interruptedByShutdown waits for a late flag only after a signal" {
+    late_probe_calls = 0;
+    try std.testing.expect(interruptedByShutdown(probeLate, true, 1000));
+    late_probe_calls = 0;
+    try std.testing.expect(!interruptedByShutdown(probeLate, false, 1000));
+    try std.testing.expectEqual(@as(u32, 0), late_probe_calls);
+}
+
+/// Shutdown flag for the worker tests: set once this file exists.
+var test_shutdown_flag_path: []const u8 = "";
+
+fn probeFlagFile() bool {
+    std_compat.fs.accessAbsolute(test_shutdown_flag_path, .{}) catch return false;
+    return true;
+}
+
+const ShutdownJob = struct { command: []const u8, attempts: []const u8 };
+
+/// A job the way a daemon restart meets it: the script counts its attempts,
+/// raises the shutdown flag `flag_delay` seconds after it starts (in the
+/// background, so the flag can land after the child is reaped, as with
+/// systemd's cgroup-wide SIGTERM) and then runs `ending`. The worker's
+/// shutdown probe watches the flag. Returns the `sh <script>` command (the
+/// cron policy refuses redirects in the command itself).
+fn writeShutdownJob(fx: *OriginWorkerFixture, flag_delay: []const u8, ending: []const u8) !ShutdownJob {
+    const a = fx.scratch.allocator();
+    const base = try @import("compat").fs.Dir.wrap(fx.tmp.dir).realpathAlloc(a, ".");
+    const attempts = try std.fmt.allocPrint(a, "{s}/attempts", .{base});
+    test_shutdown_flag_path = try std.fmt.allocPrint(a, "{s}/shutdown", .{base});
+    fx.state.shutdown_probe = probeFlagFile;
+    const script = try std.fmt.allocPrint(a, "{s}/job.sh", .{base});
+    const f = try std_compat.fs.cwd().createFile(script, .{});
+    defer f.close();
+    try f.writeAll(try std.fmt.allocPrint(
+        a,
+        "#!/bin/sh\necho x >> {s}\n( sleep {s}; touch {s} ) >/dev/null 2>&1 &\n{s}\n",
+        .{ attempts, flag_delay, test_shutdown_flag_path, ending },
+    ));
+    return .{ .command = try std.fmt.allocPrint(a, "sh {s}", .{script}), .attempts = attempts };
+}
+
+fn updateTestJob(fx: *OriginWorkerFixture, job_id: []const u8, patch: cron_backend_mod.CronJobPatch) !void {
+    var be = try cron_db_mod.DbCronBackend.init(std.testing.allocator, fx.db_path_z);
+    defer be.deinit();
+    _ = try be.backend().update(job_id, patch);
+}
+
+/// First column of the first row of `sql` bound to `arg`, or null.
+fn queryTestDb(fx: *OriginWorkerFixture, sql: []const u8, arg: []const u8) !?[]const u8 {
+    const sq = origin_test_sqlite.c;
+    const db = try cron_mod.openCronDbAtPath(fx.db_path_z);
+    defer cron_mod.closeCronDb(db);
+    var stmt: ?*sq.sqlite3_stmt = null;
+    if (sq.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != sq.SQLITE_OK) return error.PrepareFailed;
+    defer _ = sq.sqlite3_finalize(stmt);
+    _ = sq.sqlite3_bind_text(stmt, 1, arg.ptr, @intCast(arg.len), origin_test_sqlite.SQLITE_STATIC);
+    if (sq.sqlite3_step(stmt) != sq.SQLITE_ROW) return null;
+    const ptr = sq.sqlite3_column_text(stmt, 0);
+    if (ptr == null) return null;
+    return try fx.scratch.allocator().dupe(u8, std.mem.sliceTo(ptr, 0));
+}
+
+const run_summary_sql = "SELECT status || '|' || failure_class || '|' || verified || '|' || exit_code FROM cron_runs WHERE trace_id=?1";
+const job_state_sql = "SELECT COALESCE(last_status,'-') || '|' || COALESCE(last_run_secs,'-') || '|' || next_run_secs || '|' || paused FROM cron_jobs WHERE id=?1";
+const queue_status_sql = "SELECT status FROM cron_run_queue WHERE job_id=?1";
+
+/// The job's next run after a restart: the worker's startup reset, then the
+/// dequeue it would do.
+fn expectRunsAgainAfterRestart(fx: *OriginWorkerFixture, job_id: []const u8) !void {
+    const db = try cron_mod.openCronDbAtPath(fx.db_path_z);
+    defer cron_mod.closeCronDb(db);
+    try cron_mod.dbResetInProgressJobs(db);
+    const next = (try cron_mod.dbDequeueNextJob(db, fx.scratch.allocator())) orelse return error.NothingQueued;
+    try std.testing.expectEqualStrings(job_id, next.job_id);
+}
+
+test "run-queue worker records a run cut short by shutdown as interrupted, as a crash leaves it" {
+    // A daemon restart stops the whole cgroup: the job's child dies with the
+    // daemon. With two scheduled failures on record and threshold 3, a run
+    // counted as a failure would fire the streak alert.
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var fx: OriginWorkerFixture = undefined;
+    try fx.init(true);
+    defer fx.deinit();
+    const job = try writeShutdownJob(&fx, "0", "kill -TERM $$");
+    try updateTestJob(&fx, fx.job_id, .{ .command = job.command });
+
+    try fx.scheduledFire(std_compat.time.timestamp());
+    const job_before = (try queryTestDb(&fx, job_state_sql, fx.job_id)).?;
+    try fx.drain(3);
+
+    const rows = try fx.runRows();
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
+    try std.testing.expectEqualStrings(try fx.trace(1), rows[2].trace_id);
+    try std.testing.expectEqualStrings("interrupted|interrupted|0|143", (try queryTestDb(&fx, run_summary_sql, rows[2].trace_id)).?);
+    // cron_jobs untouched, the queue row still claimed: the next start runs it.
+    try std.testing.expectEqualStrings(job_before, (try queryTestDb(&fx, job_state_sql, fx.job_id)).?);
+    try std.testing.expectEqualStrings("in_progress", (try queryTestDb(&fx, queue_status_sql, fx.job_id)).?);
+    try std.testing.expectEqual(@as(usize, 0), fx.test_bus.outboundDepth());
+    try expectRunsAgainAfterRestart(&fx, fx.job_id);
+}
+
+test "run-queue worker keeps a delete_after_run job cut short by shutdown" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var fx: OriginWorkerFixture = undefined;
+    try fx.init(true);
+    defer fx.deinit();
+    const job = try writeShutdownJob(&fx, "0", "kill -TERM $$");
+    try updateTestJob(&fx, fx.job_id, .{ .command = job.command, .delete_after_run = true });
+
+    try fx.scheduledFire(std_compat.time.timestamp());
+    try fx.drain(3);
+
+    try std.testing.expectEqualStrings("interrupted|interrupted|0|143", (try queryTestDb(&fx, run_summary_sql, try fx.trace(1))).?);
+    try std.testing.expect((try queryTestDb(&fx, job_state_sql, fx.job_id)) != null);
+    try expectRunsAgainAfterRestart(&fx, fx.job_id);
+}
+
+test "run-queue worker keeps a one-shot job cut short by shutdown queued for the next start" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var fx: OriginWorkerFixture = undefined;
+    try fx.init(true);
+    defer fx.deinit();
+    const job = try writeShutdownJob(&fx, "0", "kill -TERM $$");
+    const now = std_compat.time.timestamp();
+    const once_id = blk: {
+        var be = try cron_db_mod.DbCronBackend.init(std.testing.allocator, fx.db_path_z);
+        defer be.deinit();
+        const once = try be.backend().add(fx.scratch.allocator(), .{
+            .expression = "@once:1m",
+            .job_type = .shell,
+            .command = job.command,
+            .one_shot = true,
+            .next_run_secs_override = now - 1,
+        });
+        // Enqueueing a one-shot pauses it, so nothing but its queue row runs it.
+        try std.testing.expectEqual(@as(usize, 1), try be.backend().tick(now));
+        break :blk once.id;
+    };
+
+    try fx.state.startRunQueue();
+    var waited_ms: u64 = 0;
+    while (waited_ms < 15_000) : (waited_ms += test_worker_wait_step_ms) {
+        if ((try queryTestDb(&fx, "SELECT status FROM cron_runs WHERE job_id=?1", once_id)) != null) break;
+        std_compat.thread.sleep(test_worker_wait_step_ms * std.time.ns_per_ms);
+    }
+    fx.state.stopRunQueue();
+
+    try std.testing.expectEqualStrings("interrupted", (try queryTestDb(&fx, "SELECT status FROM cron_runs WHERE job_id=?1", once_id)).?);
+    try std.testing.expectEqualStrings("-|-|0|1", (try queryTestDb(&fx, job_state_sql, once_id)).?);
+    try std.testing.expectEqualStrings("in_progress", (try queryTestDb(&fx, queue_status_sql, once_id)).?);
+    try expectRunsAgainAfterRestart(&fx, once_id);
+}
+
+test "run-queue worker does not retry a run cut short by shutdown when the flag lands late" {
+    // The cgroup SIGTERM reaps the child before the daemon's handler sets the
+    // flag: the retry must wait for the shutdown decision, not race it.
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var fx: OriginWorkerFixture = undefined;
+    try fx.init(true);
+    defer fx.deinit();
+    const job = try writeShutdownJob(&fx, "0.3", "kill -TERM $$");
+    try updateTestJob(&fx, fx.job_id, .{ .command = job.command, .repair_policy = .retry_once });
+
+    try fx.scheduledFire(std_compat.time.timestamp());
+    try fx.drain(3);
+
+    const ran = try std_compat.fs.cwd().readFileAlloc(fx.scratch.allocator(), job.attempts, 1024);
+    try std.testing.expectEqualStrings("x\n", ran);
+    try std.testing.expectEqualStrings("interrupted|interrupted|0|143", (try queryTestDb(&fx, run_summary_sql, try fx.trace(1))).?);
+    try std.testing.expectEqual(@as(usize, 0), fx.test_bus.outboundDepth());
+}
+
+test "run-queue worker counts a plain failure during shutdown as a failure" {
+    // The job exited 1 by itself: no signal death, so not interrupted.
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var fx: OriginWorkerFixture = undefined;
+    try fx.init(true);
+    defer fx.deinit();
+    const job = try writeShutdownJob(&fx, "0", "wait\nexit 1");
+    try updateTestJob(&fx, fx.job_id, .{ .command = job.command });
+
+    try fx.scheduledFire(std_compat.time.timestamp());
+    try fx.drain(3);
+
+    try std.testing.expectEqualStrings("error|exec_error|3|1", (try queryTestDb(&fx, run_summary_sql, try fx.trace(1))).?);
+    try std.testing.expectEqual(@as(usize, 1), fx.test_bus.outboundDepth());
+    var msg = fx.test_bus.consumeOutbound().?;
+    defer msg.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, msg.content, "non-ok for 3 consecutive scheduled runs") != null);
+}
+
+test "run-queue worker starts nothing once the daemon is shutting down" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var fx: OriginWorkerFixture = undefined;
+    try fx.init(true);
+    defer fx.deinit();
+    fx.state.shutdown_probe = probeTrue;
+
+    try fx.scheduledFire(std_compat.time.timestamp());
+    try fx.state.startRunQueue();
+    std_compat.thread.sleep(300 * std.time.ns_per_ms);
+    fx.state.stopRunQueue();
+
+    try std.testing.expectEqual(@as(usize, 2), (try fx.runRows()).len);
+    try std.testing.expectEqualStrings("pending", (try queryTestDb(&fx, queue_status_sql, fx.job_id)).?);
+}
+
+test "run-queue worker still counts a failure when the daemon is not shutting down" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var fx: OriginWorkerFixture = undefined;
+    try fx.init(true);
+    defer fx.deinit();
+    fx.state.shutdown_probe = probeFalse;
+
+    try fx.scheduledFire(std_compat.time.timestamp());
+    try fx.drain(3);
+    // The third scheduled failure fires the streak alert.
+    try std.testing.expectEqual(@as(usize, 1), fx.test_bus.outboundDepth());
+    var msg = fx.test_bus.consumeOutbound().?;
+    defer msg.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, msg.content, "non-ok for 3 consecutive scheduled runs") != null);
 }
 
 test "run-queue worker records a POST /cron/run run as manual" {
