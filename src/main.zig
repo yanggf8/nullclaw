@@ -408,9 +408,11 @@ const AGENT_USAGE =
     \\  -s, --session SESSION         Resume a specific session
     \\  --isolated, --no-history      Run without memory, session history, autosave, or response cache
     \\  --no-tools                    Single message only: no tools, no slash commands, no agentic CLI providers
-    \\  --no-fallback                 No reliability fallback providers or models for this call (also implied by --provider/--model)
-    \\  --provider PROVIDER           Override default provider
-    \\  --model MODEL                 Override default model
+    \\  --no-fallback                 Stay on the configured model: no reliability fallback
+    \\                                providers or models, no automatic model routes
+    \\  --provider PROVIDER           Override default provider (disables fallbacks)
+    \\  --model MODEL                 Override default model (disables fallbacks; a PROVIDER/MODEL
+    \\                                ref may go to that configured provider)
     \\  --temperature TEMP            Override sampling temperature
     \\  --max-tokens N                Cap output tokens (thinking included) for this call
     \\  --reasoning-effort E          Thinking for this call: none (off)|minimal|low|medium|high|xhigh

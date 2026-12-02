@@ -575,8 +575,9 @@ const FallbackDisableReason = enum { explicit_model, no_fallback_flag };
 /// A caller that names the provider or model on the command line gets that
 /// model or an error, never a reliability fallback: it owns its own retries
 /// and trusts which model answered. A named profile's own provider/model from
-/// config is not a pin (daemon and channel profiles keep their fallbacks).
-/// `--no-fallback` disables them for any run, flags or profile alike.
+/// config is not a pin. `--no-fallback` disables them for any run.
+/// (The daemon and channels build their providers elsewhere and keep their
+/// fallbacks; this CLI path builds `--agent NAME` profiles without any.)
 /// Clears `fallback_providers` and `model_fallbacks` only (not `api_keys`
 /// rotation, retries or model routes); returns the reason only when the
 /// config had a fallback to clear.
@@ -594,6 +595,47 @@ fn applyFallbackPolicy(parsed: ParsedAgentArgs, reliability: *config_types.Relia
     reliability.fallback_providers = &.{};
     reliability.model_fallbacks = &.{};
     return if (had_fallback) reason else null;
+}
+
+/// The run stays on the model it starts with: no automatic model route
+/// (vision, fast/deep hints) may switch it. `--provider`/`--model` name the
+/// model; `--no-fallback` keeps the configured one.
+fn cliPinsModel(parsed: ParsedAgentArgs) bool {
+    return parsed.provider_override != null or parsed.model_override != null or parsed.no_fallback;
+}
+
+/// The stderr notice for a cleared chain. Silent for `--agent NAME`: a named
+/// profile's provider is built without reliability fallbacks in this CLI
+/// path, so nothing was actually disabled there.
+fn fallbackNotice(reason: ?FallbackDisableReason, profile_selected: bool) ?FallbackDisableReason {
+    if (profile_selected) return null;
+    return reason;
+}
+
+const RunChainPolicy = struct {
+    fallback_reason: ?FallbackDisableReason,
+    dropped: []const []const u8,
+};
+
+fn applyRunChainPolicy(
+    arena: std.mem.Allocator,
+    parsed: ParsedAgentArgs,
+    primary: []const u8,
+    reliability: *config_types.ReliabilityConfig,
+    model_routes: *[]const config_types.ModelRouteConfig,
+) error{ NoToolsAgenticProvider, OutOfMemory }!RunChainPolicy {
+    // Clear first, so --no-tools neither reports dropping a fallback that is
+    // disabled anyway nor hides that the config had one.
+    const fallback_reason = applyFallbackPolicy(parsed, reliability);
+    var dropped: []const []const u8 = &.{};
+    if (parsed.no_tools) {
+        const chain = try filterNoToolsProviderChain(arena, primary, reliability.fallback_providers, model_routes.*, reliability.model_fallbacks);
+        reliability.fallback_providers = chain.fallback_providers;
+        reliability.model_fallbacks = chain.model_fallbacks;
+        model_routes.* = chain.model_routes;
+        dropped = chain.dropped;
+    }
+    return .{ .fallback_reason = fallback_reason, .dropped = dropped };
 }
 
 fn writeFallbacksDisabledLine(w: *std.Io.Writer, reason: FallbackDisableReason) !void {
@@ -787,39 +829,22 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         selected_profile_storage = adjusted_profile;
     }
 
+    const run_primary = if (selected_profile_storage) |profile| profile.provider else cfg.default_provider;
     if (parsed_args.no_tools) {
-        const primary = if (selected_profile_storage) |profile| profile.provider else cfg.default_provider;
-        const chain = filterNoToolsProviderChain(
-            cfg.allocator,
-            primary,
-            cfg.reliability.fallback_providers,
-            cfg.model_routes,
-            cfg.reliability.model_fallbacks,
-        ) catch |err| {
-            if (err == error.NoToolsAgenticProvider) {
-                log.err("--no-tools refuses agentic CLI provider {s}", .{primary});
-            }
-            return err;
-        };
+        if (isAgenticCliProvider(run_primary)) {
+            log.err("--no-tools refuses agentic CLI provider {s}", .{run_primary});
+            return error.NoToolsAgenticProvider;
+        }
         const turn_model: ?[]const u8 = if (selected_profile_storage) |profile| profile.model else cfg.default_model;
         if (noToolsAgenticModelProvider(turn_model)) |prov| {
             log.err("--no-tools refuses agentic CLI provider {s}", .{prov});
             return error.NoToolsAgenticProvider;
         }
-        cfg.reliability.fallback_providers = chain.fallback_providers;
-        cfg.model_routes = chain.model_routes;
-        cfg.reliability.model_fallbacks = chain.model_fallbacks;
-        for (chain.dropped) |name| log.warn("--no-tools: dropped agentic provider {s}", .{name});
     }
-    // After the --no-tools filter, so both apply to the same chain.
-    if (applyFallbackPolicy(parsed_args, &cfg.reliability)) |reason| {
-        var line_buf: [128]u8 = undefined;
-        // Streaming (append) writer: a positional one would write at offset 0
-        // of a redirected stderr file.
-        var line_w = std_compat.fs.File.stderr().writerStreaming(&line_buf);
-        writeFallbacksDisabledLine(&line_w.interface, reason) catch {};
-        line_w.interface.flush() catch {};
-    }
+    const chain_policy = try applyRunChainPolicy(cfg.allocator, parsed_args, run_primary, &cfg.reliability, &cfg.model_routes);
+    for (chain_policy.dropped) |name| log.warn("--no-tools: dropped agentic provider {s}", .{name});
+    // Printed once the config validates, so a config error is not preceded by it.
+    const fallback_notice = fallbackNotice(chain_policy.fallback_reason, selected_profile_storage != null);
 
     var selected_workspace_dir: ?[]const u8 = null;
     defer if (selected_workspace_dir) |workspace_dir| allocator.free(workspace_dir);
@@ -855,6 +880,14 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         log.err("Invalid diagnostics.api_error_max_chars override: {s}", .{@errorName(err)});
         return;
     };
+    if (fallback_notice) |reason| {
+        var line_buf: [128]u8 = undefined;
+        // Streaming (append) writer: a positional one would write at offset 0
+        // of a redirected stderr file.
+        var line_w = std_compat.fs.File.stderr().writerStreaming(&line_buf);
+        writeFallbacksDisabledLine(&line_w.interface, reason) catch {};
+        line_w.interface.flush() catch {};
+    }
 
     var out_buf: [4096]u8 = undefined;
     // Streaming mode: this writer shares the stdout fd with the live streaming
@@ -1029,7 +1062,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             agent.mem_rt = if (mem_rt) |*rt| rt else null;
         }
         if (parsed_args.no_tools) applyCliNoTools(&agent);
-        if (parsed_args.provider_override != null or parsed_args.model_override != null) {
+        if (cliPinsModel(parsed_args)) {
             agent.model_pinned_by_user = true;
         }
         if (!parsed_args.isolated) {
@@ -1227,7 +1260,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         }
     }
 
-    if (parsed_args.provider_override != null or parsed_args.model_override != null) {
+    if (cliPinsModel(parsed_args)) {
         agent.model_pinned_by_user = true;
     }
     if (!parsed_args.isolated) {
@@ -2243,6 +2276,91 @@ test "writeFallbacksDisabledLine names --no-fallback" {
     var w = std.Io.Writer.fixed(&buf);
     try writeFallbacksDisabledLine(&w, .no_fallback_flag);
     try std.testing.expectEqualStrings("nullclaw: fallbacks disabled (--no-fallback)\n", w.buffered());
+}
+
+test "applyFallbackPolicy counts a model_fallbacks entry alone as a fallback" {
+    var rel = testReliability();
+    rel.fallback_providers = &.{};
+    try std.testing.expectEqual(FallbackDisableReason.explicit_model, applyFallbackPolicy(.{ .model_override = "MiniMax-M3" }, &rel).?);
+    try std.testing.expectEqual(@as(usize, 0), rel.model_fallbacks.len);
+}
+
+test "parseAgentArgs takes --no-fallback after -m as the message" {
+    const args = [_][]const u8{ "-m", "--no-fallback" };
+    const parsed = parseAgentArgs(&args).ok;
+    try std.testing.expectEqualStrings("--no-fallback", parsed.message_arg.?);
+    try std.testing.expect(!parsed.no_fallback);
+}
+
+test "cliPinsModel pins for --provider, --model and --no-fallback only" {
+    try std.testing.expect(cliPinsModel(.{ .provider_override = "minimax" }));
+    try std.testing.expect(cliPinsModel(.{ .model_override = "MiniMax-M3" }));
+    try std.testing.expect(cliPinsModel(.{ .no_fallback = true }));
+    try std.testing.expect(!cliPinsModel(.{ .message_arg = "hi" }));
+    try std.testing.expect(!cliPinsModel(.{ .agent_name = "telegram" }));
+}
+
+test "fallbackNotice is silent for a named profile, whose provider has no fallbacks" {
+    try std.testing.expect(fallbackNotice(.no_fallback_flag, true) == null);
+    try std.testing.expect(fallbackNotice(.explicit_model, true) == null);
+    try std.testing.expectEqual(FallbackDisableReason.no_fallback_flag, fallbackNotice(.no_fallback_flag, false).?);
+    try std.testing.expect(fallbackNotice(null, false) == null);
+}
+
+test "applyRunChainPolicy clears all-agentic fallbacks before --no-tools filters them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fbs = [_][]const u8{"codex-cli"};
+    const refs = [_][]const u8{"grok-cli/grok-3"};
+    const mfs = [_]config_types.ModelFallbackEntry{.{ .model = "MiniMax-M3", .fallbacks = &refs }};
+    var rel: config_types.ReliabilityConfig = .{ .fallback_providers = &fbs, .model_fallbacks = &mfs };
+    const routes = [_]config_types.ModelRouteConfig{.{ .hint = "fast", .provider = "codex-cli", .model = "a" }};
+    var model_routes: []const config_types.ModelRouteConfig = &routes;
+    const out = try applyRunChainPolicy(arena.allocator(), .{ .message_arg = "hi", .no_tools = true, .no_fallback = true }, "minimax", &rel, &model_routes);
+    try std.testing.expectEqual(FallbackDisableReason.no_fallback_flag, out.fallback_reason.?);
+    // Only the route is dropped by --no-tools; the cleared fallbacks are not reported.
+    try std.testing.expectEqual(@as(usize, 1), out.dropped.len);
+    try std.testing.expectEqualStrings("codex-cli", out.dropped[0]);
+    try std.testing.expectEqual(@as(usize, 0), model_routes.len);
+    try std.testing.expectEqual(@as(usize, 0), rel.fallback_providers.len);
+    try std.testing.expectEqual(@as(usize, 0), rel.model_fallbacks.len);
+}
+
+test "applyRunChainPolicy keeps non-agentic fallbacks for --no-tools alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rel = testReliability();
+    var model_routes: []const config_types.ModelRouteConfig = &.{};
+    const out = try applyRunChainPolicy(arena.allocator(), .{ .message_arg = "hi", .no_tools = true }, "minimax", &rel, &model_routes);
+    try std.testing.expect(out.fallback_reason == null);
+    try std.testing.expectEqual(@as(usize, 0), out.dropped.len);
+    try expectFallbacksKept(rel);
+}
+
+test "a cleared config builds a provider with no fallback holders" {
+    const providers_cfg = [_]config_types.ProviderEntry{
+        .{ .name = "openrouter", .api_key = "primary-key" },
+    };
+    var cfg = Config{
+        .workspace_dir = "/tmp",
+        .config_path = "/tmp/config.json",
+        .allocator = std.testing.allocator,
+        .default_provider = "openrouter",
+        .default_model = "MiniMax-M3",
+        .providers = &providers_cfg,
+    };
+    cfg.reliability = testReliability();
+    cfg.reliability.api_keys = &.{ "primary-key", "key-b" };
+    try std.testing.expectEqual(FallbackDisableReason.no_fallback_flag, applyFallbackPolicy(.{ .no_fallback = true }, &cfg.reliability).?);
+
+    var bundle = try providers.runtime_bundle.RuntimeProviderBundle.init(std.testing.allocator, &cfg);
+    defer bundle.deinit();
+    try std.testing.expect(bundle.model_fallbacks == null);
+    // Key rotation stays: the one extra entry is the second key, no fallback provider.
+    try std.testing.expect(bundle.reliable_entries != null);
+    try std.testing.expectEqual(@as(usize, 1), bundle.reliable_entries.?.len);
+    try std.testing.expectEqualStrings("key-b", bundle.extra_keys.?[0].?);
+    try std.testing.expectEqual(@as(usize, 1), bundle.extra_holders_initialized);
 }
 
 test "writeFallbacksDisabledLine names the reason" {
