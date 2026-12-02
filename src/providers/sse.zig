@@ -6,6 +6,7 @@ const fs_compat = @import("../fs_compat.zig");
 const http_util = @import("../http_util.zig");
 const platform = @import("../platform.zig");
 const error_classify = @import("error_classify.zig");
+const text_helpers = @import("text_helpers.zig");
 const verbose = @import("../verbose.zig");
 const log = std.log.scoped(.provider_sse);
 
@@ -82,6 +83,50 @@ fn extractStreamErrorMessage(
         else => {},
     }
     return try allocator.dupe(u8, data[0..@min(data.len, MAX_STREAM_ERROR_RAW_BYTES)]);
+}
+
+/// Longest non-SSE body kept from an Anthropic stream. Such a body is the
+/// provider's answer to a non-2xx request (curl prints it in place of SSE).
+const MAX_STREAM_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+/// Record a provider error message for the CLI (secrets scrubbed, length capped
+/// by `sanitizeApiError`).
+fn recordApiErrorDetail(allocator: std.mem.Allocator, provider_name: []const u8, text: []const u8) void {
+    const sanitized = root.sanitizeApiError(allocator, text) catch null;
+    defer if (sanitized) |s| allocator.free(s);
+    root.setLastApiErrorDetail(provider_name, sanitized orelse text);
+}
+
+/// Classification of a JSON error envelope that arrived where a stream was
+/// expected (the body of a non-2xx response), with the provider's message
+/// recorded for the CLI. Null when `body` is not a JSON error envelope.
+fn jsonErrorBodyKind(allocator: std.mem.Allocator, provider_name: []const u8, body: []const u8) !?error_classify.ApiErrorKind {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const kind = error_classify.classifyKnownApiError(parsed.value.object) orelse return null;
+
+    const message = try extractStreamErrorMessage(allocator, body, true);
+    defer if (message) |m| allocator.free(m);
+    var summary_buf: [1024]u8 = undefined;
+    const text = message orelse
+        error_classify.summarizeKnownApiError(parsed.value.object, &summary_buf) orelse
+        body;
+    recordApiErrorDetail(allocator, provider_name, text);
+    return kind;
+}
+
+/// Classification of a non-SSE body (a non-2xx response): a JSON error
+/// envelope by its fields; any other body is rate limited when its text says
+/// so, else `other` (ApiError). The provider's text is recorded for the CLI.
+fn errorBodyKind(allocator: std.mem.Allocator, provider_name: []const u8, body: []const u8) !error_classify.ApiErrorKind {
+    if (try jsonErrorBodyKind(allocator, provider_name, body)) |kind| return kind;
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    recordApiErrorDetail(allocator, provider_name, trimmed);
+    return if (text_helpers.isRateLimitedText(trimmed)) .rate_limited else .other;
 }
 
 /// Record a stream error for the CLI and fail the call. Not `CurlFailed`, so
@@ -662,23 +707,31 @@ pub fn curlStream(
             if (log_enabled) {
                 debug_log.info("Detected JSON response, not SSE", .{});
             }
-            // This is a JSON error, not SSE
-            const json_response = try allocator.dupe(u8, read_buf[0..n]);
-            defer allocator.free(json_response);
+            // This is a JSON error, not SSE: read the whole body (it may span
+            // several reads) before classifying it.
+            var json_response: std.ArrayListUnmanaged(u8) = .empty;
+            defer json_response.deinit(allocator);
+            try json_response.appendSlice(allocator, read_buf[0..n]);
+            while (json_response.items.len < MAX_STREAM_ERROR_BODY_BYTES) {
+                const more = stdout_file.read(&read_buf) catch break;
+                if (more == 0) break;
+                try json_response.appendSlice(allocator, read_buf[0..@min(more, MAX_STREAM_ERROR_BODY_BYTES - json_response.items.len)]);
+            }
+            // Drain the rest so curl can exit before wait().
+            while (true) {
+                const more = stdout_file.read(&read_buf) catch break;
+                if (more == 0) break;
+            }
 
-            // Try to classify the error
-            const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_response, .{}) catch null;
-            if (parsed) |p| {
-                defer p.deinit();
-                if (error_classify.classifyKnownApiError(p.value.object)) |kind| {
-                    _ = child.wait() catch {};
-                    return error_classify.kindToError(kind);
-                }
+            // Classify the error and keep the provider's message for the CLI.
+            if (try jsonErrorBodyKind(allocator, "stream", json_response.items)) |kind| {
+                _ = child.wait() catch {};
+                return error_classify.kindToError(kind);
             }
 
             // Return a meaningful error
             _ = child.wait() catch {};
-            debug_log.err("Server returned JSON error payload: len={d}", .{json_response.len});
+            debug_log.err("Server returned JSON error payload: len={d}", .{json_response.items.len});
             return error.ServerError;
         }
 
@@ -902,6 +955,14 @@ fn extractAnthropicMessageDelta(allocator: std.mem.Allocator, json_str: []const 
     return result;
 }
 
+/// A line of SSE framing: a comment or one of the SSE fields.
+fn isSseFieldLine(line: []const u8) bool {
+    if (line[0] == ':') return true;
+    const fields = [_][]const u8{ "event:", "data:", "id:", "retry:" };
+    for (fields) |field| if (std.mem.startsWith(u8, line, field)) return true;
+    return false;
+}
+
 /// Stateful Anthropic SSE accumulator, fed one line at a time (curl output or a test stub).
 pub const AnthropicStream = struct {
     accumulated: std.ArrayListUnmanaged(u8) = .empty,
@@ -913,6 +974,12 @@ pub const AnthropicStream = struct {
     truncated: bool = false,
     /// Message of an `event: error` (owned); `finish` turns it into an error.
     error_message: ?[]const u8 = null,
+    /// An SSE line (`event:`, `data:`, comment, ...) has been seen.
+    saw_sse: bool = false,
+    /// Non-SSE lines received before any SSE line: the body of a non-2xx
+    /// response, e.g. `{"type":"error","error":{...}}`. `finish` turns it into
+    /// an error; capped at MAX_STREAM_ERROR_BODY_BYTES.
+    error_body: std.ArrayListUnmanaged(u8) = .empty,
     /// Bytes of the current, not yet terminated line (`feedBytes`).
     line_buf: std.ArrayListUnmanaged(u8) = .empty,
 
@@ -925,6 +992,17 @@ pub const AnthropicStream = struct {
         callback: root.StreamCallback,
         ctx: *anyopaque,
     ) !bool {
+        if (!self.saw_sse) {
+            const trimmed = std_compat.mem.trimRight(u8, line, "\r");
+            if (trimmed.len == 0) return false;
+            if (!isSseFieldLine(trimmed)) {
+                // A response body, not a stream: keep it for `finish`.
+                if (self.error_body.items.len > 0) try self.appendErrorBody(allocator, "\n");
+                try self.appendErrorBody(allocator, trimmed);
+                return false;
+            }
+            self.saw_sse = true;
+        }
         const result = parseAnthropicSseLine(allocator, line, self.current_event orelse "") catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return false; // unparseable data line: skip it, as before
@@ -963,7 +1041,23 @@ pub const AnthropicStream = struct {
     /// `error.ProviderStreamError` (detail kept for the CLI) instead of the partial text.
     pub fn finish(self: *AnthropicStream, allocator: std.mem.Allocator) !root.StreamChatResult {
         if (self.error_message) |msg| return failStream("anthropic", msg);
+        if (self.hasErrorBody()) return error_classify.kindToError(try errorBodyKind(allocator, "anthropic", self.error_body.items));
         return finalizeStreamResult(allocator, self.accumulated.items, self.usage, self.truncated);
+    }
+
+    /// The input so far is a failure: an `error` event, or a non-SSE response
+    /// body (non-2xx). `finish` returns the error; check before curl's exit code.
+    pub fn failed(self: *const AnthropicStream) bool {
+        return self.error_message != null or self.hasErrorBody();
+    }
+
+    fn hasErrorBody(self: *const AnthropicStream) bool {
+        return !self.saw_sse and self.error_body.items.len > 0;
+    }
+
+    fn appendErrorBody(self: *AnthropicStream, allocator: std.mem.Allocator, bytes: []const u8) !void {
+        const room = MAX_STREAM_ERROR_BODY_BYTES -| self.error_body.items.len;
+        try self.error_body.appendSlice(allocator, bytes[0..@min(bytes.len, room)]);
     }
 
     /// Split raw SSE bytes into lines and feed each complete one; a partial
@@ -1004,6 +1098,7 @@ pub const AnthropicStream = struct {
     pub fn deinit(self: *AnthropicStream, allocator: std.mem.Allocator) void {
         self.line_buf.deinit(allocator);
         self.accumulated.deinit(allocator);
+        self.error_body.deinit(allocator);
         if (self.current_event) |ev| allocator.free(ev);
         if (self.error_message) |msg| allocator.free(msg);
         self.* = .{};
@@ -1074,6 +1169,10 @@ pub fn curlStreamAnthropic(
     argv_buf[argc] = "-s";
     argc += 1;
     argv_buf[argc] = "--no-buffer";
+    argc += 1;
+    // A non-2xx response exits non-zero; with --fail-with-body its body still
+    // arrives on stdout and `AnthropicStream` classifies it.
+    argv_buf[argc] = curlFailFastArg(allocator);
     argc += 1;
     argv_buf[argc] = "-X";
     argc += 1;
@@ -1149,10 +1248,11 @@ pub fn curlStreamAnthropic(
     }
 
     // Every return below goes through `stream.finish`, so `.truncated` survives,
-    // and a recorded error event fails the call whatever curl's exit code.
+    // and a recorded error event or error body fails the call whatever curl's
+    // exit code.
     const term = child.wait() catch |err| {
         log.err("curlStreamAnthropic child.wait failed: {}", .{err});
-        if (stream.error_message != null) return stream.finish(allocator);
+        if (stream.failed()) return stream.finish(allocator);
         if (root.shouldRecoverPartialStream(stream.accumulated.items.len, stream.saw_done)) {
             log.warn("curlStreamAnthropic proceeding despite wait failure after partial stream output", .{});
             callback(ctx, root.StreamChunk.finalChunk());
@@ -1160,7 +1260,7 @@ pub fn curlStreamAnthropic(
         }
         return error.CurlWaitError;
     };
-    if (stream.error_message != null) return stream.finish(allocator);
+    if (stream.failed()) return stream.finish(allocator);
     switch (term) {
         .exited => |code| if (code != 0) {
             if (root.shouldRecoverPartialStream(stream.accumulated.items.len, stream.saw_done)) {
@@ -1858,4 +1958,119 @@ test "extractStreamUsage returns null for null usage field" {
         \\{"id":"chatcmpl-abc","choices":[{"delta":{"content":"Hi"}}],"usage":null}
     ;
     try std.testing.expect(extractStreamUsage(json) == null);
+}
+
+/// bigmodel (open.bigmodel.cn Anthropic-compatible endpoint) HTTP 429 body,
+/// as received 2026-12-01 (elided parts as recorded). curl prints it in place
+/// of an SSE stream.
+const bigmodel_quota_body =
+    \\{"type":"error","error":{"type":"rate_limit_error","code":"1310","message":"[1310][您已达到每周/每月使用上限，您的限额将在 2026-12-01 21:27:34 重置。][...]"},"request_id":"..."}
+;
+
+/// Feeds a whole non-SSE HTTP body (no trailing newline, as curl prints it),
+/// then asserts that `finish` fails with `expected` and records `expected_detail`.
+fn expectAnthropicBodyError(body: []const u8, expected: anyerror, expected_detail: []const u8) !void {
+    const allocator = std.testing.allocator;
+    root.clearLastApiErrorDetail();
+    defer root.clearLastApiErrorDetail();
+    var rec = RecordingStreamCtx{};
+    defer rec.deinit();
+    var stream = AnthropicStream{};
+    defer stream.deinit(allocator);
+
+    try std.testing.expect(!try stream.feedBytes(allocator, body, RecordingStreamCtx.onChunk, @ptrCast(&rec)));
+    try stream.feedEof(allocator, RecordingStreamCtx.onChunk, @ptrCast(&rec));
+    try std.testing.expect(stream.failed());
+    try std.testing.expectError(expected, stream.finish(allocator));
+    try std.testing.expectEqualStrings("", rec.text.items);
+
+    const detail = (try root.snapshotLastApiErrorDetail(allocator)).?;
+    defer allocator.free(detail);
+    try std.testing.expectEqualStrings(expected_detail, detail);
+}
+
+test "AnthropicStream turns the bigmodel 429 body into RateLimited with the provider message" {
+    try expectAnthropicBodyError(
+        bigmodel_quota_body,
+        error.RateLimited,
+        "anthropic: [1310][您已达到每周/每月使用上限，您的限额将在 2026-12-01 21:27:34 重置。][...]",
+    );
+}
+
+test "AnthropicStream turns an OpenAI-shape 429 body into RateLimited" {
+    try expectAnthropicBodyError(
+        "{\"error\":{\"message\":\"Rate limit reached for requests\",\"type\":\"requests\",\"param\":null,\"code\":\"rate_limit_exceeded\"}}\n",
+        error.RateLimited,
+        "anthropic: Rate limit reached for requests",
+    );
+}
+
+test "AnthropicStream turns a 401 body into ApiError, not RateLimited" {
+    try expectAnthropicBodyError(
+        "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid api key\"},\"request_id\":\"req_1\"}",
+        error.ApiError,
+        "anthropic: invalid api key",
+    );
+}
+
+test "AnthropicStream turns a non-JSON error body into an error by its text" {
+    try expectAnthropicBodyError(
+        "<html>\n<head><title>429 Too Many Requests</title></head>\n</html>\n",
+        error.RateLimited,
+        "anthropic: <html>\n<head><title>429 Too Many Requests</title></head>\n</html>",
+    );
+    try expectAnthropicBodyError(
+        "<html><body>502 Bad Gateway</body></html>",
+        error.ApiError,
+        "anthropic: <html><body>502 Bad Gateway</body></html>",
+    );
+}
+
+test "AnthropicStream with a normal stream is not failed" {
+    const allocator = std.testing.allocator;
+    var rec = RecordingStreamCtx{};
+    defer rec.deinit();
+    var stream = AnthropicStream{};
+    defer stream.deinit(allocator);
+
+    try std.testing.expect(try stream.feedBytes(allocator, anthropicStubSse("end_turn"), RecordingStreamCtx.onChunk, @ptrCast(&rec)));
+    try std.testing.expect(!stream.failed());
+    const result = try stream.finish(allocator);
+    defer freeStreamResult(result);
+    try std.testing.expectEqualStrings("[", result.content.?);
+}
+
+test "jsonErrorBodyKind classifies an OpenAI-shape 429 body and keeps its message" {
+    const allocator = std.testing.allocator;
+    root.clearLastApiErrorDetail();
+    defer root.clearLastApiErrorDetail();
+
+    const body = "{\"error\":{\"message\":\"Rate limit reached for gpt-4o\",\"type\":\"requests\",\"param\":null,\"code\":\"rate_limit_exceeded\"}}";
+    try std.testing.expectEqual(@as(?error_classify.ApiErrorKind, .rate_limited), try jsonErrorBodyKind(allocator, "stream", body));
+    const detail = (try root.snapshotLastApiErrorDetail(allocator)).?;
+    defer allocator.free(detail);
+    try std.testing.expectEqualStrings("stream: Rate limit reached for gpt-4o", detail);
+}
+
+test "jsonErrorBodyKind classifies the bigmodel body as rate limited and a 401 as other" {
+    const allocator = std.testing.allocator;
+    root.clearLastApiErrorDetail();
+    defer root.clearLastApiErrorDetail();
+
+    try std.testing.expectEqual(@as(?error_classify.ApiErrorKind, .rate_limited), try jsonErrorBodyKind(allocator, "stream", bigmodel_quota_body));
+    try std.testing.expectEqual(
+        @as(?error_classify.ApiErrorKind, .other),
+        try jsonErrorBodyKind(allocator, "stream", "{\"error\":{\"message\":\"Incorrect API key provided.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}"),
+    );
+    const detail = (try root.snapshotLastApiErrorDetail(allocator)).?;
+    defer allocator.free(detail);
+    try std.testing.expectEqualStrings("stream: Incorrect API key provided.", detail);
+}
+
+test "jsonErrorBodyKind leaves a non-error JSON body unclassified" {
+    root.clearLastApiErrorDetail();
+    defer root.clearLastApiErrorDetail();
+    try std.testing.expectEqual(@as(?error_classify.ApiErrorKind, null), try jsonErrorBodyKind(std.testing.allocator, "stream", "{\"id\":\"x\",\"choices\":[]}"));
+    try std.testing.expectEqual(@as(?error_classify.ApiErrorKind, null), try jsonErrorBodyKind(std.testing.allocator, "stream", "not json"));
+    try std.testing.expect((try root.snapshotLastApiErrorDetail(std.testing.allocator)) == null);
 }

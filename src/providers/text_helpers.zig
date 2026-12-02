@@ -20,15 +20,23 @@ pub fn containsAsciiFold(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Returns true if `text` indicates a rate-limit error.
+/// Returns true if `text` indicates a rate-limit or usage-quota error.
+/// Chinese providers (e.g. bigmodel) say it only in Chinese: 使用上限 (usage
+/// cap), 限额/限額 (quota), 频率/頻率 (request frequency), 速率 (rate).
 pub fn isRateLimitedText(text: []const u8) bool {
     if (text.len == 0) return false;
     if (containsAsciiFold(text, "ratelimited") or
-        containsAsciiFold(text, "rate limited") or
+        containsAsciiFold(text, "rate limit") or
         containsAsciiFold(text, "rate_limit") or
         containsAsciiFold(text, "too many requests") or
         containsAsciiFold(text, "throttle") or
-        containsAsciiFold(text, "quota exceeded"))
+        containsAsciiFold(text, "quota") or
+        std.mem.indexOf(u8, text, "使用上限") != null or
+        std.mem.indexOf(u8, text, "限额") != null or
+        std.mem.indexOf(u8, text, "限額") != null or
+        std.mem.indexOf(u8, text, "频率") != null or
+        std.mem.indexOf(u8, text, "頻率") != null or
+        std.mem.indexOf(u8, text, "速率") != null)
     {
         return true;
     }

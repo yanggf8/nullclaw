@@ -583,6 +583,16 @@ fn writeProviderStreamError(w: *std.Io.Writer, detail: []const u8) !void {
     try w.print("nullclaw: provider stream error: {s}\n", .{detail});
 }
 
+/// One line naming a failed provider call with the provider's own message
+/// (`<provider>: <message>`, already scrubbed and capped when recorded).
+fn writeProviderFailureLine(w: *std.Io.Writer, err: anyerror, detail: []const u8) !void {
+    if (err == error.RateLimited) {
+        try w.print("nullclaw: provider rate limited: {s}\n", .{detail});
+    } else {
+        try w.print("nullclaw: provider error: {s}\n", .{detail});
+    }
+}
+
 fn applyCliNoTools(agent: *Agent) void {
     agent.tools_disabled = true;
     agent.reflect_after_turn = false;
@@ -1032,6 +1042,19 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
                 try w.print("Error: The current provider does not support image input. Switch to a vision-capable provider or remove [IMAGE:] attachments.\n", .{});
                 try w.flush();
                 return;
+            }
+            // The provider's own message on stderr, so a rate limit or a quota
+            // cap is not reported as a bare error name. Stream errors have their
+            // own line below.
+            if (err != error.ProviderStreamError) {
+                const detail = providers.snapshotLastApiErrorDetail(allocator) catch null;
+                defer if (detail) |d| allocator.free(d);
+                if (detail) |d| {
+                    var fail_buf: [1024]u8 = undefined;
+                    var fail_w = std_compat.fs.File.stderr().writerStreaming(&fail_buf);
+                    writeProviderFailureLine(&fail_w.interface, err, d) catch {};
+                    fail_w.interface.flush() catch {};
+                }
             }
             if (err == error.RateLimited) {
                 try w.print("Error: {}\n", .{err});
@@ -1636,6 +1659,51 @@ test "writeTruncatedLine writes the fixed line" {
     var w = std.Io.Writer.fixed(&buf);
     try writeTruncatedLine(&w);
     try std.testing.expectEqualStrings("nullclaw: response truncated (stop_reason=max_tokens)\n", w.buffered());
+}
+
+test "writeProviderFailureLine labels rate limits and other provider errors" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeProviderFailureLine(&w, error.RateLimited, "anthropic: slow down");
+    try writeProviderFailureLine(&w, error.ApiError, "anthropic: invalid api key");
+    try writeProviderFailureLine(&w, error.AllProvidersFailed, "openrouter: no endpoints");
+    try std.testing.expectEqualStrings(
+        "nullclaw: provider rate limited: anthropic: slow down\n" ++
+            "nullclaw: provider error: anthropic: invalid api key\n" ++
+            "nullclaw: provider error: openrouter: no endpoints\n",
+        w.buffered(),
+    );
+}
+
+test "the bigmodel 429 body reaches the CLI as a rate-limited line with the provider message" {
+    const allocator = std.testing.allocator;
+    providers.clearLastApiErrorDetail();
+    defer providers.clearLastApiErrorDetail();
+
+    // What curl prints for bigmodel's HTTP 429 (2026-12-01, elided parts as recorded).
+    const body =
+        \\{"type":"error","error":{"type":"rate_limit_error","code":"1310","message":"[1310][您已达到每周/每月使用上限，您的限额将在 2026-12-01 21:27:34 重置。][...]"},"request_id":"..."}
+    ;
+    const Noop = struct {
+        fn cb(_: *anyopaque, _: providers.StreamChunk) void {}
+    };
+    var dummy: u8 = 0;
+    var stream = providers.sse.AnthropicStream{};
+    defer stream.deinit(allocator);
+    _ = try stream.feedBytes(allocator, body, Noop.cb, &dummy);
+    try stream.feedEof(allocator, Noop.cb, &dummy);
+    const err = if (stream.finish(allocator)) |_| return error.TestUnexpectedResult else |e| e;
+    try std.testing.expectEqual(error.RateLimited, err);
+
+    const detail = (try providers.snapshotLastApiErrorDetail(allocator)).?;
+    defer allocator.free(detail);
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeProviderFailureLine(&w, err, detail);
+    try std.testing.expectEqualStrings(
+        "nullclaw: provider rate limited: anthropic: [1310][您已达到每周/每月使用上限，您的限额将在 2026-12-01 21:27:34 重置。][...]\n",
+        w.buffered(),
+    );
 }
 
 test "writeProviderStreamError writes the prefixed message" {

@@ -432,3 +432,72 @@ test "summarizeKnownApiError captures nested error msg field" {
     try std.testing.expect(std.mem.indexOf(u8, summary, "message=") != null);
     try std.testing.expect(std.mem.indexOf(u8, summary, "image_url") != null);
 }
+
+/// bigmodel (open.bigmodel.cn Anthropic-compatible endpoint) HTTP 429 body,
+/// as received 2026-12-01 (elided parts as recorded).
+const bigmodel_quota_body =
+    \\{"type":"error","error":{"type":"rate_limit_error","code":"1310","message":"[1310][您已达到每周/每月使用上限，您的限额将在 2026-12-01 21:27:34 重置。][...]"},"request_id":"..."}
+;
+
+test "classifyKnownApiError treats the bigmodel quota body as rate limited" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bigmodel_quota_body, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(ApiErrorKind.rate_limited, classifyKnownApiError(parsed.value.object).?);
+}
+
+test "classifyKnownApiError treats a Chinese quota message without a rate-limit type as rate limited" {
+    // Same message through an OpenAI-shape envelope: no `type`, a code that is
+    // not 429, only the Chinese text says it is a usage limit.
+    const body =
+        \\{"error":{"code":"1310","message":"[1310][您已达到每周/每月使用上限，您的限额将在 2026-12-01 21:27:34 重置。]"}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(ApiErrorKind.rate_limited, classifyKnownApiError(parsed.value.object).?);
+}
+
+test "classifyKnownApiError treats each Chinese rate or quota term as rate limited" {
+    // One term per message, so each term is covered on its own.
+    const bodies = [_][]const u8{
+        "{\"error\":{\"code\":\"1308\",\"message\":\"已达到5小时的使用上限\"}}",
+        "{\"error\":{\"code\":\"1304\",\"message\":\"该API的调用限额已用完\"}}",
+        "{\"error\":{\"code\":\"1304\",\"message\":\"該API的調用限額已用完\"}}",
+        "{\"error\":{\"code\":\"1303\",\"message\":\"您当前使用该API的频率过高\"}}",
+        "{\"error\":{\"code\":\"1303\",\"message\":\"您目前使用該API的頻率過高\"}}",
+        "{\"error\":{\"code\":\"1302\",\"message\":\"请求速率超过上限\"}}",
+    };
+    for (bodies) |body| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(ApiErrorKind.rate_limited, classifyKnownApiError(parsed.value.object).?);
+    }
+}
+
+test "classifyKnownApiError treats OpenAI-shape 429 and quota bodies as rate limited" {
+    const bodies = [_][]const u8{
+        "{\"error\":{\"message\":\"Rate limit reached for gpt-4o on requests per min (RPM): Limit 3, Used 3, Requested 1.\",\"type\":\"requests\",\"param\":null,\"code\":\"rate_limit_exceeded\"}}",
+        "{\"error\":{\"message\":\"You exceeded your current quota, please check your plan and billing details.\",\"type\":\"insufficient_quota\",\"param\":null,\"code\":\"insufficient_quota\"}}",
+        "{\"error\":{\"message\":\"Too Many Requests\",\"code\":429}}",
+        "{\"error\":{\"message\":\"Rate limit reached, retry later\"}}",
+    };
+    for (bodies) |body| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(ApiErrorKind.rate_limited, classifyKnownApiError(parsed.value.object).?);
+    }
+}
+
+test "classifyKnownApiError does not treat auth or model errors as rate limited" {
+    const bodies = [_][]const u8{
+        "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"},\"request_id\":\"req_1\"}",
+        "{\"error\":{\"code\":\"1211\",\"message\":\"模型不存在，请检查模型代码。\"}}",
+        "{\"error\":{\"message\":\"Incorrect API key provided.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}",
+    };
+    for (bodies) |body| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(ApiErrorKind.other, classifyKnownApiError(parsed.value.object).?);
+    }
+}
