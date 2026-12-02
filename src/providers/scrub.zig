@@ -49,13 +49,17 @@ fn getMaxApiErrorChars() usize {
     return readMaxApiErrorCharsFromEnv();
 }
 
-/// Characters of a secret value. Includes the base64 / URL-encoding
-/// characters `/`, `+`, `=` so such a token is redacted whole.
+/// Characters of a prefixed token or a `key=value` secret. Deliberately
+/// without `/`, `+`, `=`: tool output is full of paths, URLs and `==`.
 fn isSecretChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or switch (c) {
-        '-', '_', '.', ':', '/', '+', '=' => true,
-        else => false,
-    };
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == ':';
+}
+
+/// Characters of a credential that is known to be one (Bearer / Basic value,
+/// `key=` query value): also base64 / URL-encoding `/`, `+`, `=`, so such a
+/// value is redacted whole.
+fn isCredentialChar(c: u8) bool {
+    return isSecretChar(c) or c == '/' or c == '+' or c == '=';
 }
 
 fn tokenEnd(input: []const u8, from: usize) usize {
@@ -68,6 +72,21 @@ fn tokenEnd(input: []const u8, from: usize) usize {
         }
     }
     return end;
+}
+
+fn credentialEnd(input: []const u8, from: usize) usize {
+    var end = from;
+    while (end < input.len and isCredentialChar(input[end])) end += 1;
+    return end;
+}
+
+/// A token prefix starts a token only at the start of the text or after a
+/// character that cannot be part of a word or path (`task-runner`,
+/// `flask-admin`, `/sk-dir` are not tokens).
+fn isTokenStart(input: []const u8, pos: usize) bool {
+    if (pos == 0) return true;
+    const c = input[pos - 1];
+    return !(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '/' or c == '.');
 }
 
 /// Scrub known secret-like token prefixes from text.
@@ -142,10 +161,13 @@ pub fn scrubSecretPatterns(allocator: std.mem.Allocator, input: []const u8) ![]u
         // 3. Check prefix-based tokens
         var matched = false;
         for (prefixes) |prefix| {
-            if (i + prefix.len <= input.len and std.mem.eql(u8, input[i..][0..prefix.len], prefix)) {
+            if (i + prefix.len <= input.len and std.mem.eql(u8, input[i..][0..prefix.len], prefix) and isTokenStart(input, i)) {
                 const content_start = i + prefix.len;
                 const end = tokenEnd(input, content_start);
-                if (end > content_start) {
+                // `npm_config_registry=...` names a variable; a token is not
+                // followed by `=`.
+                const is_assigned_name = end < input.len and input[end] == '=';
+                if (end > content_start and !is_assigned_name) {
                     try result.appendSlice(allocator, redacted);
                     i = end;
                     matched = true;
@@ -211,7 +233,7 @@ fn matchBearerToken(input: []const u8, pos: usize) ?BearerMatch {
     for (bearer_variants) |prefix| {
         if (pos + prefix.len <= input.len and std.mem.eql(u8, input[pos..][0..prefix.len], prefix)) {
             const token_start = pos + prefix.len;
-            const end = tokenEnd(input, token_start);
+            const end = credentialEnd(input, token_start);
             if (end > token_start) {
                 return .{ .prefix_len = prefix.len, .end = end };
             }
@@ -233,35 +255,57 @@ fn matchBasicAuth(input: []const u8, pos: usize) ?KeyValueMatch {
     const spaces_start = j;
     while (j < input.len and input[j] == ' ') j += 1;
     if (j == spaces_start) return null;
-    const end = tokenEnd(input, j);
+    const end = credentialEnd(input, j);
     if (end == j) return null;
     return .{ .value_start = j, .value_end = end };
 }
 
-/// Match `://userinfo@` at `pos`; returns the index of the `@`, so the caller
-/// keeps `@host`.
+/// Match `://user:password@` at `pos`; returns the index of the `@`, so the
+/// caller keeps `@host`. Username-only userinfo (`ssh://git@host`) is not a
+/// secret; the scan stops at the end of the URL.
 fn matchUrlUserinfo(input: []const u8, pos: usize) ?usize {
     if (pos + 3 > input.len or !std.mem.eql(u8, input[pos..][0..3], "://")) return null;
+    var has_password = false;
     var j = pos + 3;
     while (j < input.len) : (j += 1) {
         switch (input[j]) {
-            '@' => return if (j > pos + 3) j else null,
-            '/', '?', '#', ' ', '\t', '\r', '\n', '"', '\'', '<', '>' => return null,
+            '@' => return if (j > pos + 3 and has_password) j else null,
+            ':' => has_password = true,
+            '/', '?', '#', ' ', '\t', '\r', '\n', '"', '\'', '<', '>', ',', ')', '(', ';', ']', '[' => return null,
             else => {},
         }
     }
     return null;
 }
 
-/// Match `?key=VALUE` / `&key=VALUE` at `pos` (the `?` or `&`).
+/// Shortest bare `key=` query value treated as a credential (API keys are
+/// long; `?key=PROJ-123` is an identifier).
+const MIN_QUERY_KEY_VALUE_LEN: usize = 16;
+
+const QueryKeyName = struct { name: []const u8, min_len: usize };
+
+/// Query parameters whose value is a credential. `api_key` and its spellings
+/// name one outright; a bare `key` only when the value is key-sized.
+const query_key_names = [_]QueryKeyName{
+    .{ .name = "key=", .min_len = MIN_QUERY_KEY_VALUE_LEN },
+    .{ .name = "api_key=", .min_len = 1 },
+    .{ .name = "apikey=", .min_len = 1 },
+    .{ .name = "api-key=", .min_len = 1 },
+};
+
+/// Match a credential query parameter (`?key=VALUE`, `&api_key=VALUE`, ...)
+/// at `pos` (the `?` or `&`); the value may hold base64 / URL-encoding
+/// characters.
 fn matchQueryKey(input: []const u8, pos: usize) ?KeyValueMatch {
     if (input[pos] != '?' and input[pos] != '&') return null;
-    const kw = "key=";
-    if (pos + 1 + kw.len > input.len or !eqlLowercase(input[pos + 1 ..][0..kw.len], kw)) return null;
-    const value_start = pos + 1 + kw.len;
-    const value_end = tokenEnd(input, value_start);
-    if (value_end == value_start) return null;
-    return .{ .value_start = value_start, .value_end = value_end };
+    for (query_key_names) |q| {
+        if (pos + 1 + q.name.len > input.len or !eqlLowercase(input[pos + 1 ..][0..q.name.len], q.name)) continue;
+        const value_start = pos + 1 + q.name.len;
+        const value_end = credentialEnd(input, value_start);
+        if (value_end - value_start < q.min_len) return null;
+        return .{ .value_start = value_start, .value_end = value_end };
+    }
+    return null;
 }
 
 /// Case-insensitive comparison (input can be mixed case, kw is lowercase).
@@ -551,7 +595,7 @@ test "scrubSecretPatterns redacts a key= query parameter" {
         "GET https://example.com/v1/models?key=AIzaSyA1b2C3d4E5f6G7h8 failed",
         "GET https://example.com/v1/models?key=AIza[REDACTED] failed",
     );
-    try expectScrubbed("https://example.com/x?a=1&key=s3cr3tvalue&b=2", "https://example.com/x?a=1&key=s3cr[REDACTED]&b=2");
+    try expectScrubbed("https://example.com/x?a=1&key=s3cr3tvalue0123456&b=2", "https://example.com/x?a=1&key=s3cr[REDACTED]&b=2");
 }
 
 test "scrubSecretPatterns redacts a whole base64 or URL-encoded token value" {
@@ -586,4 +630,53 @@ test "sanitizeApiError flattens line breaks and tabs to spaces" {
     const result = try sanitizeApiError(allocator, "line one\r\nline\ttwo\nthree");
     defer allocator.free(result);
     try std.testing.expectEqualStrings("line one  line two three", result);
+}
+
+// Tool output (scrubToolOutput) runs through the same scrubber: ordinary
+// paths, URLs, env assignments and comparisons must come through unchanged.
+test "scrubSecretPatterns keeps a path containing a token prefix inside a word" {
+    try expectScrubbed("/home/user/task-runner/src/main.zig", "/home/user/task-runner/src/main.zig");
+}
+
+test "scrubSecretPatterns keeps a URL containing a token prefix inside a word" {
+    const url = "https://github.com/org/flask-admin/blob/main/README.md";
+    try expectScrubbed(url, url);
+}
+
+test "scrubSecretPatterns keeps an env assignment whose name starts like a token" {
+    const line = "npm_config_registry=https://registry.npmjs.org/";
+    try expectScrubbed(line, line);
+}
+
+test "scrubSecretPatterns keeps a file path after token:" {
+    try expectScrubbed("token: /var/run/secrets/k8s/token", "token: /var/run/secrets/k8s/token");
+}
+
+test "scrubSecretPatterns keeps a file path after password:" {
+    try expectScrubbed("password: /etc/shadow", "password: /etc/shadow");
+}
+
+test "scrubSecretPatterns keeps a token == null comparison" {
+    try expectScrubbed("if (token==null)", "if (token==null)");
+}
+
+test "scrubSecretPatterns keeps a token == 0 comparison" {
+    try expectScrubbed("if (token==0)", "if (token==0)");
+}
+
+test "scrubSecretPatterns redacts a short api_key query value whole" {
+    try expectScrubbed("url ?api_key=ab/c+d=&x=1", "url ?api_key=ab/c[REDACTED]&x=1");
+}
+
+test "scrubSecretPatterns keeps a short non-secret key= query value" {
+    try expectScrubbed("https://jira.example.com/browse?key=PROJ-123", "https://jira.example.com/browse?key=PROJ-123");
+}
+
+test "scrubSecretPatterns keeps username-only userinfo" {
+    try expectScrubbed("ssh://git@github.com/org/repo", "ssh://git@github.com/org/repo");
+}
+
+test "scrubSecretPatterns ends a URL at a comma before looking for userinfo" {
+    const text = "https://a.example.com,admin:pw@host";
+    try expectScrubbed(text, text);
 }
