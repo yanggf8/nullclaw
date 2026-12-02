@@ -744,13 +744,28 @@ fn activeCliProvider(
 
 /// Run the agent in single-message or interactive REPL mode.
 /// This is the main entry point called by `nullclaw agent`.
+/// The run failed on a usage or config error whose message is already on
+/// stderr; `main` exits 1 without adding to it.
+pub const AgentUsageError = error{AgentUsageError};
+
+/// Log a usage/config error and return `error.AgentUsageError`. Tests drive
+/// these paths, and the test runner fails any test that logs at error level,
+/// so the message is only logged outside tests.
+fn usageError(comptime fmt: []const u8, args: anytype) AgentUsageError {
+    if (!builtin.is_test) log.err(fmt, args);
+    return error.AgentUsageError;
+}
+
 pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     const cli_start_ms = std_compat.time.milliTimestamp();
     var cfg = Config.load(allocator) catch {
-        log.err("No config found. Run `nullclaw onboard` first.", .{});
-        return;
+        return usageError("No config found. Run `nullclaw onboard` first.", .{});
     };
     defer cfg.deinit();
+    return runWithConfig(allocator, &cfg, args, cli_start_ms);
+}
+
+fn runWithConfig(allocator: std.mem.Allocator, cfg: *Config, args: []const [:0]const u8, cli_start_ms: i64) !void {
 
     // Our cron/subagent timing support + upstream cost tracker (Rule 1 union)
     const timing_enabled = readAgentTimingEnabled(allocator);
@@ -764,14 +779,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
     const parsed_args = switch (parseAgentArgs(args)) {
         .ok => |parsed| parsed,
-        .missing_value => |opt| {
-            log.err("Missing value for {s}", .{opt});
-            return;
-        },
-        .invalid_temperature => |value| {
-            log.err("Invalid --temperature value: {s}", .{value});
-            return;
-        },
+        .missing_value => |opt| return usageError("Missing value for {s}", .{opt}),
+        .invalid_temperature => |value| return usageError("Invalid --temperature value: {s}", .{value}),
         .invalid_max_tokens => |value| {
             log.err("Invalid --max-tokens value: {s} (expected a positive integer)", .{value});
             return error.InvalidAgentArgs;
@@ -781,10 +790,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
             return error.InvalidAgentArgs;
         },
     };
-    if (agentArgConflict(parsed_args)) |message| {
-        log.err("{s}", .{message});
-        return;
-    }
+    if (agentArgConflict(parsed_args)) |message| return usageError("{s}", .{message});
     if (noToolsArgConflict(parsed_args)) |message| {
         log.err("{s}", .{message});
         return error.InvalidAgentArgs;
@@ -818,10 +824,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
     var selected_profile_storage: ?config_types.NamedAgentConfig = null;
     if (parsed_args.agent_name) |agent_name| {
-        const found_profile = findNamedAgentProfile(cfg.agents, agent_name) orelse {
-            log.err("Unknown named agent profile: {s}", .{agent_name});
-            return;
-        };
+        const found_profile = findNamedAgentProfile(cfg.agents, agent_name) orelse
+            return usageError("Unknown named agent profile: {s}", .{agent_name});
         var adjusted_profile = found_profile;
         if (parsed_args.provider_override) |provider| adjusted_profile.provider = provider;
         if (parsed_args.model_override) |model| adjusted_profile.model = model;
@@ -868,18 +872,14 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 
     cfg.validate() catch |err| {
         Config.printValidationError(err);
-        return;
+        return error.AgentUsageError;
     };
     logCliTiming(timing_enabled, cli_start_ms, "config_validated");
 
-    http_util.setProxyOverride(cfg.http_request.proxy) catch |err| {
-        log.err("Invalid http_request.proxy override: {s}", .{@errorName(err)});
-        return;
-    };
-    providers.setApiErrorLimitOverride(cfg.diagnostics.api_error_max_chars) catch |err| {
-        log.err("Invalid diagnostics.api_error_max_chars override: {s}", .{@errorName(err)});
-        return;
-    };
+    http_util.setProxyOverride(cfg.http_request.proxy) catch |err|
+        return usageError("Invalid http_request.proxy override: {s}", .{@errorName(err)});
+    providers.setApiErrorLimitOverride(cfg.diagnostics.api_error_max_chars) catch |err|
+        return usageError("Invalid diagnostics.api_error_max_chars override: {s}", .{@errorName(err)});
     if (fallback_notice) |reason| {
         var line_buf: [128]u8 = undefined;
         // Streaming (append) writer: a positional one would write at offset 0
@@ -949,9 +949,9 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     defer if (provider_ctx) |*ctx| ctx.deinit(allocator);
 
     if (selected_profile_storage) |profile| {
-        provider_ctx = try resolveProfileProvider(allocator, &cfg, profile);
+        provider_ctx = try resolveProfileProvider(allocator, cfg, profile);
     } else {
-        runtime_provider = try providers.runtime_bundle.RuntimeProviderBundle.init(allocator, &cfg);
+        runtime_provider = try providers.runtime_bundle.RuntimeProviderBundle.init(allocator, cfg);
     }
     logCliTiming(timing_enabled, cli_start_ms, "provider_ready");
 
@@ -960,7 +960,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     else
         runtime_provider.?.primaryApiKey();
 
-    var subagent_manager = subagent_mod.SubagentManager.init(allocator, &cfg, null, .{});
+    var subagent_manager = subagent_mod.SubagentManager.init(allocator, cfg, null, .{});
     subagent_manager.observer = runtime_observer.backendObserver();
     subagent_manager.task_runner = subagent_runner.runTaskWithTools;
     defer subagent_manager.deinit();
@@ -1050,7 +1050,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         defer allocator.free(effective_message);
         logCliTiming(timing_enabled, cli_start_ms, "message_ready");
 
-        var agent = try Agent.fromConfigWithProfile(allocator, &cfg, provider_i, tools, cli_mem_opt, obs, selected_profile_storage);
+        var agent = try Agent.fromConfigWithProfile(allocator, cfg, provider_i, tools, cli_mem_opt, obs, selected_profile_storage);
         agent.timing_trace = timing_enabled;
         agent.timing_trace_start_ms = cli_start_ms;
         agent.policy = &policy;
@@ -1243,7 +1243,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         try w.flush();
     }
 
-    var agent = try Agent.fromConfigWithProfile(allocator, &cfg, provider_i, tools, cli_mem_opt, obs, selected_profile_storage);
+    var agent = try Agent.fromConfigWithProfile(allocator, cfg, provider_i, tools, cli_mem_opt, obs, selected_profile_storage);
     agent.policy = &policy;
 
     // Our --isolated support for cron subagent jobs (Rule 1) + upstream cost_tracker
@@ -2361,6 +2361,44 @@ test "a cleared config builds a provider with no fallback holders" {
     try std.testing.expectEqual(@as(usize, 1), bundle.reliable_entries.?.len);
     try std.testing.expectEqualStrings("key-b", bundle.extra_keys.?[0].?);
     try std.testing.expectEqual(@as(usize, 1), bundle.extra_holders_initialized);
+}
+
+fn expectUsageError(cfg_in: Config, args: []const [:0]const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = cfg_in;
+    cfg.allocator = arena.allocator();
+    try std.testing.expectError(error.AgentUsageError, runWithConfig(std.testing.allocator, &cfg, args, 0));
+}
+
+fn usageTestConfig() Config {
+    return .{
+        .workspace_dir = "/tmp/nullclaw-usage-test",
+        .config_path = "/tmp/nullclaw-usage-test/config.json",
+        .allocator = std.testing.allocator,
+        .default_provider = "openrouter",
+        .default_model = "test-model",
+    };
+}
+
+test "agent run: a missing flag value is a usage error" {
+    try expectUsageError(usageTestConfig(), &.{ "-m", "hi", "--model" });
+}
+
+test "agent run: a bad --temperature is a usage error" {
+    try expectUsageError(usageTestConfig(), &.{ "-m", "hi", "--temperature", "hot" });
+}
+
+test "agent run: --isolated with --session is a usage error" {
+    try expectUsageError(usageTestConfig(), &.{ "-m", "hi", "--isolated", "-s", "s1" });
+}
+
+test "agent run: an unknown --agent profile is a usage error" {
+    try expectUsageError(usageTestConfig(), &.{ "-m", "hi", "--agent", "nope" });
+}
+
+test "agent run: a config that fails validation is a usage error" {
+    try expectUsageError(usageTestConfig(), &.{ "-m", "hi", "--provider", "custom:not-a-url", "--model", "x" });
 }
 
 test "writeFallbacksDisabledLine names the reason" {

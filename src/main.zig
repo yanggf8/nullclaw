@@ -233,7 +233,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (agentHelpRequested(sub_args)) {
             printAgentUsage();
         } else {
-            try yc.agent.run(allocator, sub_args);
+            yc.agent.run(allocator, sub_args) catch |err| {
+                // The message is already on stderr; exit 1 without adding to it.
+                if (err == error.AgentUsageError) std_compat.process.exit(1);
+                return err;
+            };
         },
         .acp => try yc.acp.run(allocator, sub_args),
         .onboard => try runOnboard(allocator, sub_args),
