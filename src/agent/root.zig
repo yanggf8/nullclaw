@@ -14870,3 +14870,102 @@ test "Agent exhausted-iterations summary records truncation" {
     try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
     try std.testing.expect(agent.last_turn_truncated);
 }
+
+/// Streaming primary that fails before any chunk (a non-2xx answer).
+const PreChunkFailProvider = struct {
+    fn chatWithSystem(_: *anyopaque, _: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        return error.RateLimited;
+    }
+    fn chat(_: *anyopaque, _: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!ChatResponse {
+        return error.RateLimited;
+    }
+    fn streamChat(_: *anyopaque, _: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64, _: providers.StreamCallback, _: *anyopaque) anyerror!providers.StreamChatResult {
+        return error.RateLimited;
+    }
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return false;
+    }
+    fn supportsStreaming(_: *anyopaque) bool {
+        return true;
+    }
+    fn getName(_: *anyopaque) []const u8 {
+        return "pre-chunk-fail";
+    }
+    fn deinitFn(_: *anyopaque) void {}
+
+    const vtable = Provider.VTable{
+        .chatWithSystem = chatWithSystem,
+        .chat = chat,
+        .supportsNativeTools = supportsNativeTools,
+        .getName = getName,
+        .deinit = deinitFn,
+        .supports_streaming = supportsStreaming,
+        .stream_chat = streamChat,
+    };
+};
+
+/// Non-streaming fallback whose reply goes through a real provider's response parser.
+const ParsedReplyProvider = struct {
+    parse: *const fn (std.mem.Allocator, []const u8) anyerror!ChatResponse,
+    body: []const u8,
+
+    fn chatWithSystem(_: *anyopaque, _: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        return error.ShouldNotChatWithSystem;
+    }
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!ChatResponse {
+        const self: *ParsedReplyProvider = @ptrCast(@alignCast(ptr));
+        return self.parse(allocator, self.body);
+    }
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return false;
+    }
+    fn getName(_: *anyopaque) []const u8 {
+        return "parsed-reply";
+    }
+    fn deinitFn(_: *anyopaque) void {}
+
+    const vtable = Provider.VTable{
+        .chatWithSystem = chatWithSystem,
+        .chat = chat,
+        .supportsNativeTools = supportsNativeTools,
+        .getName = getName,
+        .deinit = deinitFn,
+    };
+};
+
+test "Agent streaming fallback keeps an OpenRouter or OpenAI length stop as truncated" {
+    // The CLI turns `last_turn_truncated` into `nullclaw: response truncated`
+    // and error.ResponseTruncated (non-zero exit).
+    const allocator = std.testing.allocator;
+    const body =
+        \\{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}],"model":"fallback-model"}
+    ;
+    const parsers = [_]*const fn (std.mem.Allocator, []const u8) anyerror!ChatResponse{
+        providers.openrouter.OpenRouterProvider.parseNativeResponse,
+        providers.openai.OpenAiProvider.parseNativeResponse,
+    };
+    for (parsers) |parse| {
+        var primary_state: u8 = 0;
+        const primary = Provider{ .ptr = @ptrCast(&primary_state), .vtable = &PreChunkFailProvider.vtable };
+        var fallback_state = ParsedReplyProvider{ .parse = parse, .body = body };
+        const extras = [_]providers.reliable.ProviderEntry{.{
+            .name = "fallback",
+            .provider = .{ .ptr = @ptrCast(&fallback_state), .vtable = &ParsedReplyProvider.vtable },
+        }};
+        var reliable = providers.reliable.ReliableProvider.initWithProvider(primary, 0, 50).withExtras(&extras);
+
+        var agent = try noToolsTestAgent(reliable.provider(), &.{});
+        defer agent.deinit();
+        const test_cb: providers.StreamCallback = struct {
+            fn cb(_: *anyopaque, _: providers.StreamChunk) void {}
+        }.cb;
+        var stream_dummy: u8 = 0;
+        agent.stream_callback = test_cb;
+        agent.stream_ctx = @ptrCast(&stream_dummy);
+
+        const result = try agent.turn("judge these");
+        defer allocator.free(result);
+        try std.testing.expectEqualStrings("partial", result);
+        try std.testing.expect(agent.last_turn_truncated);
+    }
+}

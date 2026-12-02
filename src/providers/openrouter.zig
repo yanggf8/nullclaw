@@ -211,12 +211,19 @@ pub const OpenRouterProvider = struct {
 
                 const model_str = if (root_obj.get("model")) |m| (if (m == .string) try allocator.dupe(u8, m.string) else try allocator.dupe(u8, "")) else try allocator.dupe(u8, "");
 
+                // finish_reason=length: the output cap cut the reply short.
+                const truncated = if (choices.array.items[0].object.get("finish_reason")) |fr|
+                    fr == .string and std.mem.eql(u8, fr.string, "length")
+                else
+                    false;
+
                 return .{
                     .content = content,
                     .reasoning_content = reasoning_content,
                     .tool_calls = try tool_calls_list.toOwnedSlice(allocator),
                     .usage = usage,
                     .model = model_str,
+                    .truncated = truncated,
                 };
             }
         }
@@ -1135,4 +1142,28 @@ test "parseNativeResponse tool_calls null does not crash" {
     }
     try std.testing.expectEqualStrings("pong", response.content.?);
     try std.testing.expectEqual(@as(usize, 0), response.tool_calls.len);
+}
+
+test "parseNativeResponse flags finish_reason length as truncated" {
+    const alloc = std.testing.allocator;
+    const cut = try OpenRouterProvider.parseNativeResponse(alloc,
+        \\{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}],"model":"m"}
+    );
+    defer {
+        if (cut.content) |c| alloc.free(c);
+        alloc.free(cut.tool_calls);
+        alloc.free(cut.model);
+    }
+    try std.testing.expectEqualStrings("partial", cut.content.?);
+    try std.testing.expect(cut.truncated);
+
+    const done = try OpenRouterProvider.parseNativeResponse(alloc,
+        \\{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}],"model":"m"}
+    );
+    defer {
+        if (done.content) |c| alloc.free(c);
+        alloc.free(done.tool_calls);
+        alloc.free(done.model);
+    }
+    try std.testing.expect(!done.truncated);
 }
