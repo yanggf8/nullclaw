@@ -81,12 +81,30 @@ fn credentialEnd(input: []const u8, from: usize) usize {
 }
 
 /// A token prefix starts a token only at the start of the text or after a
-/// character that cannot be part of a word or path (`task-runner`,
-/// `flask-admin`, `/sk-dir` are not tokens).
+/// character that cannot be part of a word (`task-runner`, `flask-admin` are
+/// not tokens). A `/` does start one: clone URLs (`https://ghp_...@github.com`)
+/// and URL paths (`/keys/sk-...`) carry tokens.
 fn isTokenStart(input: []const u8, pos: usize) bool {
     if (pos == 0) return true;
     const c = input[pos - 1];
-    return !(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '/' or c == '.');
+    return !(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.');
+}
+
+/// npm's environment variables without a further `_` after `npm_`.
+const npm_env_names_without_underscore = [_][]const u8{ "execpath", "command" };
+
+/// `npm_<name>=` where `<name>` is one of npm's environment variables
+/// (`npm_config_registry`, `npm_package_name`, `npm_execpath`, ...), not an
+/// npm token (`npm_` + 36 base62 characters, no `_`).
+fn isNpmEnvAssignment(prefix: []const u8, input: []const u8, content_start: usize, end: usize) bool {
+    if (!std.mem.eql(u8, prefix, "npm_")) return false;
+    if (end >= input.len or input[end] != '=') return false;
+    const name = input[content_start..end];
+    if (std.mem.indexOfScalar(u8, name, '_') != null) return true;
+    for (npm_env_names_without_underscore) |known| {
+        if (std.mem.eql(u8, name, known)) return true;
+    }
+    return false;
 }
 
 /// Scrub known secret-like token prefixes from text.
@@ -164,10 +182,7 @@ pub fn scrubSecretPatterns(allocator: std.mem.Allocator, input: []const u8) ![]u
             if (i + prefix.len <= input.len and std.mem.eql(u8, input[i..][0..prefix.len], prefix) and isTokenStart(input, i)) {
                 const content_start = i + prefix.len;
                 const end = tokenEnd(input, content_start);
-                // `npm_config_registry=...` names a variable; a token is not
-                // followed by `=`.
-                const is_assigned_name = end < input.len and input[end] == '=';
-                if (end > content_start and !is_assigned_name) {
+                if (end > content_start and !isNpmEnvAssignment(prefix, input, content_start, end)) {
                     try result.appendSlice(allocator, redacted);
                     i = end;
                     matched = true;
@@ -679,4 +694,44 @@ test "scrubSecretPatterns keeps username-only userinfo" {
 test "scrubSecretPatterns ends a URL at a comma before looking for userinfo" {
     const text = "https://a.example.com,admin:pw@host";
     try expectScrubbed(text, text);
+}
+
+// A prefixed token followed by `=` is still a token; only npm's own
+// environment variable names (`npm_config_*`, `npm_execpath`, ...) escape.
+test "scrubSecretPatterns redacts a prefixed token followed by =" {
+    try expectScrubbed("sk-1234567890=invalid", "[REDACTED]=invalid");
+    try expectScrubbed("pypi-AgEIcHlwaS5vcmc==", "[REDACTED]==");
+    try expectScrubbed("AKIAIOSFODNN7EXAMPLE=us-east-1", "[REDACTED]=us-east-1");
+    try expectScrubbed("ghp_TokenHere1234=", "[REDACTED]=");
+    try expectScrubbed("OPENAI_KEY=sk-1234567890=", "OPENAI_KEY=[REDACTED]=");
+    try expectScrubbed("npm_AbCdEf0123456789AbCdEf0123456789AbCd=", "[REDACTED]=");
+    // The `_` exemption is npm's alone: another prefix's token may hold `_`.
+    try expectScrubbed("sk-ant-api03-abc_DEF123=", "[REDACTED]=");
+}
+
+test "scrubSecretPatterns exempts an npm variable name only in an assignment" {
+    // As before this branch: outside `name=` the text is redacted.
+    try expectScrubbed("run npm_execpath now", "run [REDACTED] now");
+    try expectScrubbed("run npm_config_registry now", "run [REDACTED] now");
+}
+
+test "scrubSecretPatterns keeps npm environment variable names before =" {
+    const lines = [_][]const u8{
+        "npm_package_name=nullclaw",
+        "npm_lifecycle_event=test",
+        "npm_execpath=/usr/lib/node_modules/npm/bin/npm-cli.js",
+        "npm_node_execpath=/usr/bin/node",
+        "npm_command=run-script",
+    };
+    for (lines) |line| try expectScrubbed(line, line);
+}
+
+// A token after `/` (clone URL userinfo, a path segment) is still a token.
+test "scrubSecretPatterns redacts a prefixed token after a slash" {
+    try expectScrubbed("https://ghp_ABCDef1234567890@github.com/org/repo.git", "https://[REDACTED]@github.com/org/repo.git");
+    try expectScrubbed("https://glpat-ABCDEF123456@gitlab.com/org/repo.git", "https://[REDACTED]@gitlab.com/org/repo.git");
+    try expectScrubbed("https://gho_abc123def456@github.com/org/repo", "https://[REDACTED]@github.com/org/repo");
+    try expectScrubbed("https://ghs_abc123def456@github.com/org/repo", "https://[REDACTED]@github.com/org/repo");
+    try expectScrubbed("GET /v1/keys/sk-1234567890abcdef", "GET /v1/keys/[REDACTED]");
+    try expectScrubbed("/aws/AKIAIOSFODNN7EXAMPLE", "/aws/[REDACTED]");
 }
