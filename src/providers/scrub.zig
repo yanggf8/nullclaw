@@ -49,8 +49,13 @@ fn getMaxApiErrorChars() usize {
     return readMaxApiErrorCharsFromEnv();
 }
 
+/// Characters of a secret value. Includes the base64 / URL-encoding
+/// characters `/`, `+`, `=` so such a token is redacted whole.
 fn isSecretChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == ':';
+    return std.ascii.isAlphanumeric(c) or switch (c) {
+        '-', '_', '.', ':', '/', '+', '=' => true,
+        else => false,
+    };
 }
 
 fn tokenEnd(input: []const u8, from: usize) usize {
@@ -102,6 +107,35 @@ pub fn scrubSecretPatterns(allocator: std.mem.Allocator, input: []const u8) ![]u
             }
             try result.appendSlice(allocator, redacted);
             i = bt.end;
+            continue;
+        }
+
+        // 2b. "Authorization: Basic CREDENTIALS": the value is user:password
+        // in base64, so none of it is kept.
+        if (matchBasicAuth(input, i)) |ba| {
+            try result.appendSlice(allocator, input[i..ba.value_start]);
+            try result.appendSlice(allocator, redacted);
+            i = ba.value_end;
+            continue;
+        }
+
+        // 2c. URL userinfo: "scheme://user:pass@host" keeps "://" and "@host".
+        if (matchUrlUserinfo(input, i)) |at| {
+            try result.appendSlice(allocator, "://");
+            try result.appendSlice(allocator, redacted);
+            i = at;
+            continue;
+        }
+
+        // 2d. A `key=` query parameter (`?key=` / `&key=`, e.g. Google API keys).
+        if (matchQueryKey(input, i)) |kv| {
+            try result.appendSlice(allocator, input[i..kv.value_start]);
+            const val = input[kv.value_start..kv.value_end];
+            if (val.len > 4) {
+                try result.appendSlice(allocator, val[0..4]);
+            }
+            try result.appendSlice(allocator, redacted);
+            i = kv.value_end;
             continue;
         }
 
@@ -186,6 +220,50 @@ fn matchBearerToken(input: []const u8, pos: usize) ?BearerMatch {
     return null;
 }
 
+/// Match `authorization:` + optional spaces + `basic` + spaces + credentials
+/// (case-insensitive) at `pos`.
+fn matchBasicAuth(input: []const u8, pos: usize) ?KeyValueMatch {
+    const header = "authorization:";
+    if (pos + header.len > input.len or !eqlLowercase(input[pos..][0..header.len], header)) return null;
+    var j = pos + header.len;
+    while (j < input.len and input[j] == ' ') j += 1;
+    const scheme = "basic";
+    if (j + scheme.len > input.len or !eqlLowercase(input[j..][0..scheme.len], scheme)) return null;
+    j += scheme.len;
+    const spaces_start = j;
+    while (j < input.len and input[j] == ' ') j += 1;
+    if (j == spaces_start) return null;
+    const end = tokenEnd(input, j);
+    if (end == j) return null;
+    return .{ .value_start = j, .value_end = end };
+}
+
+/// Match `://userinfo@` at `pos`; returns the index of the `@`, so the caller
+/// keeps `@host`.
+fn matchUrlUserinfo(input: []const u8, pos: usize) ?usize {
+    if (pos + 3 > input.len or !std.mem.eql(u8, input[pos..][0..3], "://")) return null;
+    var j = pos + 3;
+    while (j < input.len) : (j += 1) {
+        switch (input[j]) {
+            '@' => return if (j > pos + 3) j else null,
+            '/', '?', '#', ' ', '\t', '\r', '\n', '"', '\'', '<', '>' => return null,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Match `?key=VALUE` / `&key=VALUE` at `pos` (the `?` or `&`).
+fn matchQueryKey(input: []const u8, pos: usize) ?KeyValueMatch {
+    if (input[pos] != '?' and input[pos] != '&') return null;
+    const kw = "key=";
+    if (pos + 1 + kw.len > input.len or !eqlLowercase(input[pos + 1 ..][0..kw.len], kw)) return null;
+    const value_start = pos + 1 + kw.len;
+    const value_end = tokenEnd(input, value_start);
+    if (value_end == value_start) return null;
+    return .{ .value_start = value_start, .value_end = value_end };
+}
+
 /// Case-insensitive comparison (input can be mixed case, kw is lowercase).
 fn eqlLowercase(input: []const u8, kw: []const u8) bool {
     if (input.len != kw.len) return false;
@@ -218,9 +296,13 @@ pub fn scrubToolOutput(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return scrubSecretPatterns(allocator, truncated);
 }
 
-/// Sanitize API error text by scrubbing secrets and truncating length.
+/// Sanitize API error text by scrubbing secrets, flattening it to one line
+/// (CR, LF and tab become spaces) and truncating length.
 pub fn sanitizeApiError(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     const scrubbed = try scrubSecretPatterns(allocator, input);
+    for (scrubbed) |*c| {
+        if (c.* == '\r' or c.* == '\n' or c.* == '\t') c.* = ' ';
+    }
 
     const max_chars = getMaxApiErrorChars();
     if (scrubbed.len <= max_chars) {
@@ -456,4 +538,52 @@ test "eqlLowercase matches case-insensitively" {
     try std.testing.expect(eqlLowercase("api_key", "api_key"));
     try std.testing.expect(eqlLowercase("Api_Key", "api_key"));
     try std.testing.expect(!eqlLowercase("api_keys", "api_key")); // different length — won't match
+}
+
+fn expectScrubbed(input: []const u8, expected: []const u8) !void {
+    const result = try scrubSecretPatterns(std.testing.allocator, input);
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings(expected, result);
+}
+
+test "scrubSecretPatterns redacts a key= query parameter" {
+    try expectScrubbed(
+        "GET https://example.com/v1/models?key=AIzaSyA1b2C3d4E5f6G7h8 failed",
+        "GET https://example.com/v1/models?key=AIza[REDACTED] failed",
+    );
+    try expectScrubbed("https://example.com/x?a=1&key=s3cr3tvalue&b=2", "https://example.com/x?a=1&key=s3cr[REDACTED]&b=2");
+}
+
+test "scrubSecretPatterns redacts a whole base64 or URL-encoded token value" {
+    try expectScrubbed("url ?api_key=abcd/efgh+ijkl==&x=1", "url ?api_key=abcd[REDACTED]&x=1");
+    try expectScrubbed("Authorization: Bearer abcd/efgh+ijkl==", "Authorization: Bearer abcd[REDACTED]");
+}
+
+test "scrubSecretPatterns redacts Authorization Basic credentials" {
+    try expectScrubbed("Authorization: Basic dXNlcjpwYXNzd29yZA== rejected", "Authorization: Basic [REDACTED] rejected");
+    try expectScrubbed("authorization:basic dXNlcjpwYXNzd29yZA==", "authorization:basic [REDACTED]");
+}
+
+test "scrubSecretPatterns redacts URL userinfo" {
+    try expectScrubbed(
+        "proxy https://alice:s3cr3t@proxy.example.com:8080 refused",
+        "proxy https://[REDACTED]@proxy.example.com:8080 refused",
+    );
+}
+
+test "scrubSecretPatterns leaves look-alikes of the new shapes alone" {
+    const clean = [_][]const u8{
+        "monkey=5 donkey: 7",
+        "Basic usage of the API is free",
+        "see https://example.com/a:b/c and mail user@example.com",
+        "path /v1/key=value is not a query",
+    };
+    for (clean) |text| try expectScrubbed(text, text);
+}
+
+test "sanitizeApiError flattens line breaks and tabs to spaces" {
+    const allocator = std.testing.allocator;
+    const result = try sanitizeApiError(allocator, "line one\r\nline\ttwo\nthree");
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings("line one  line two three", result);
 }

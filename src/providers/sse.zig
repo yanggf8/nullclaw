@@ -56,8 +56,9 @@ fn finalizeStreamResult(
 const MAX_STREAM_ERROR_RAW_BYTES: usize = 512;
 
 /// Owned message of a mid-stream provider error: the payload's `error.message`
-/// (Anthropic `{"type":"error","error":{…,"message":…}}`, OpenAI-compatible
-/// `{"error":{"message":…}}`) or `error` when it is a string; otherwise the raw
+/// or `error.msg` (Anthropic `{"type":"error","error":{…,"message":…}}`,
+/// OpenAI-compatible `{"error":{"message":…}}`, bigmodel-style `msg`) or `error`
+/// when it is a string; otherwise the raw
 /// payload cut to MAX_STREAM_ERROR_RAW_BYTES. With `require_error_key`, a payload
 /// without a non-null top-level `error` returns null instead.
 fn extractStreamErrorMessage(
@@ -77,8 +78,10 @@ fn extractStreamErrorMessage(
         if (require_error_key) return null;
     } else switch (err_val.?) {
         .string => |msg| if (msg.len > 0) return try allocator.dupe(u8, msg),
-        .object => |obj| if (obj.get("message")) |msg| {
-            if (msg == .string and msg.string.len > 0) return try allocator.dupe(u8, msg.string);
+        .object => |obj| for ([_][]const u8{ "message", "msg" }) |key| {
+            if (obj.get(key)) |msg| {
+                if (msg == .string and msg.string.len > 0) return try allocator.dupe(u8, msg.string);
+            }
         },
         else => {},
     }
@@ -89,12 +92,15 @@ fn extractStreamErrorMessage(
 /// provider's answer to a non-2xx request (curl prints it in place of SSE).
 const MAX_STREAM_ERROR_BODY_BYTES: usize = 16 * 1024;
 
-/// Record a provider error message for the CLI (secrets scrubbed, length capped
-/// by `sanitizeApiError`).
+/// Recorded in place of a provider message that could not be sanitized.
+const API_ERROR_DETAIL_UNAVAILABLE = "provider error message unavailable (out of memory)";
+
+/// Record a provider error message for the CLI (secrets scrubbed, one line,
+/// length capped by `sanitizeApiError`). Unsanitized text is never stored.
 fn recordApiErrorDetail(allocator: std.mem.Allocator, provider_name: []const u8, text: []const u8) void {
     const sanitized = root.sanitizeApiError(allocator, text) catch null;
     defer if (sanitized) |s| allocator.free(s);
-    root.setLastApiErrorDetail(provider_name, sanitized orelse text);
+    root.setLastApiErrorDetail(provider_name, sanitized orelse API_ERROR_DETAIL_UNAVAILABLE);
 }
 
 /// Classification of a JSON error envelope that arrived where a stream was
@@ -995,7 +1001,9 @@ pub const AnthropicStream = struct {
         if (!self.saw_sse) {
             const trimmed = std_compat.mem.trimRight(u8, line, "\r");
             if (trimmed.len == 0) return false;
-            if (!isSseFieldLine(trimmed)) {
+            // Once a non-SSE line was seen, the rest is that body too (an HTML
+            // page can have a `:root {` or `data:` line).
+            if (self.error_body.items.len > 0 or !isSseFieldLine(trimmed)) {
                 // A response body, not a stream: keep it for `finish`.
                 if (self.error_body.items.len > 0) try self.appendErrorBody(allocator, "\n");
                 try self.appendErrorBody(allocator, trimmed);
@@ -2017,7 +2025,7 @@ test "AnthropicStream turns a non-JSON error body into an error by its text" {
     try expectAnthropicBodyError(
         "<html>\n<head><title>429 Too Many Requests</title></head>\n</html>\n",
         error.RateLimited,
-        "anthropic: <html>\n<head><title>429 Too Many Requests</title></head>\n</html>",
+        "anthropic: <html> <head><title>429 Too Many Requests</title></head> </html>",
     );
     try expectAnthropicBodyError(
         "<html><body>502 Bad Gateway</body></html>",
@@ -2073,4 +2081,37 @@ test "jsonErrorBodyKind leaves a non-error JSON body unclassified" {
     try std.testing.expectEqual(@as(?error_classify.ApiErrorKind, null), try jsonErrorBodyKind(std.testing.allocator, "stream", "{\"id\":\"x\",\"choices\":[]}"));
     try std.testing.expectEqual(@as(?error_classify.ApiErrorKind, null), try jsonErrorBodyKind(std.testing.allocator, "stream", "not json"));
     try std.testing.expect((try root.snapshotLastApiErrorDetail(std.testing.allocator)) == null);
+}
+
+test "AnthropicStream keeps an HTML error page whose later lines look like SSE" {
+    // Inline CSS starts a line with ':' and page text can start with 'data:';
+    // after a non-SSE first line the whole response is an error body.
+    try expectAnthropicBodyError(
+        "<!DOCTYPE html>\n<html><head><style>\n:root { color: #000; }\n</style></head>\n<body>\ndata: see the status page\n<h1>429 Too Many Requests</h1>\n</body></html>\n",
+        error.RateLimited,
+        "anthropic: <!DOCTYPE html> <html><head><style> :root { color: #000; } </style></head> <body> data: see the status page <h1>429 Too Many Requests</h1> </body></html>",
+    );
+}
+
+test "jsonErrorBodyKind keeps an error.msg message" {
+    const allocator = std.testing.allocator;
+    root.clearLastApiErrorDetail();
+    defer root.clearLastApiErrorDetail();
+
+    const body = "{\"error\":{\"code\":10007,\"msg\":\"Bad Request: image format is not supported\"}}";
+    try std.testing.expectEqual(@as(?error_classify.ApiErrorKind, .other), try jsonErrorBodyKind(allocator, "stream", body));
+    const detail = (try root.snapshotLastApiErrorDetail(allocator)).?;
+    defer allocator.free(detail);
+    try std.testing.expectEqualStrings("stream: Bad Request: image format is not supported", detail);
+}
+
+test "recordApiErrorDetail stores a placeholder, never the raw text, when sanitizing fails" {
+    root.clearLastApiErrorDetail();
+    defer root.clearLastApiErrorDetail();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    recordApiErrorDetail(failing.allocator(), "anthropic", "Bearer abcdefghijklmnop leaked");
+    const detail = (try root.snapshotLastApiErrorDetail(std.testing.allocator)).?;
+    defer std.testing.allocator.free(detail);
+    try std.testing.expectEqualStrings("anthropic: " ++ API_ERROR_DETAIL_UNAVAILABLE, detail);
 }
