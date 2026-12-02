@@ -4463,6 +4463,7 @@ fn runQueueWorker(state: *GatewayState) void {
                         continue;
                     }
                     var retry_count: u8 = 0;
+                    var retry_aborted = false;
                     while (cron_mod.shouldRetryOnce(spec, run_result, retry_count) and !state.shutdown_probe()) {
                         retry_count += 1;
                         const saved_failure_class = run_result.failure_class;
@@ -4479,6 +4480,7 @@ fn runQueueWorker(state: *GatewayState) void {
                         tools_mod.process_util.isolateProcessGroup(&retry_child);
                         retry_child.spawn() catch |err| {
                             log.err("[{s}] shell retry spawn failed: {s}", .{ spec.id, @errorName(err) });
+                            retry_aborted = true;
                             break;
                         };
                         var retry_stdout: std.ArrayList(u8) = .empty;
@@ -4494,7 +4496,10 @@ fn runQueueWorker(state: *GatewayState) void {
                             timeout,
                             retry_start_ns,
                         ) catch false;
-                        const retry_term = retry_child.wait() catch break;
+                        const retry_term = retry_child.wait() catch {
+                            retry_aborted = true;
+                            break;
+                        };
                         last_term_code = cron_mod.termExitCode(retry_term);
                         current_exit_code = switch (retry_term) {
                             .exited => |ec| ec,
@@ -4512,6 +4517,8 @@ fn runQueueWorker(state: *GatewayState) void {
                             shell_stderr.appendSlice(arena, retry_stderr.items) catch {};
                         }
                     }
+                    // A retry that could not run during the shutdown is the shutdown's.
+                    if (retry_aborted and recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_shell")) continue;
                     if (retry_count > 0 and runInterrupted(state, run_result.verified == 1, last_term_code, current_timed_out)) {
                         const out = if (shell_stdout.items.len > 0) shell_stdout.items else shell_stderr.items;
                         recordInterruptedRun(state, spec, dr.queue_row_id, out, last_term_code, run_trace_id, dr.manual, "cron_scheduler_shell");
@@ -4583,6 +4590,7 @@ fn runQueueWorker(state: *GatewayState) void {
                         continue;
                     }
                     var retry_count: u8 = 0;
+                    var retry_aborted = false;
                     while (cron_mod.shouldRetryOnce(spec, run_result, retry_count) and !state.shutdown_probe()) {
                         retry_count += 1;
                         const saved_failure_class = run_result.failure_class;
@@ -4592,6 +4600,7 @@ fn runQueueWorker(state: *GatewayState) void {
                             .trace_id = run_trace_id,
                         }) catch |err| {
                             log.err("[{s}] agent retry failed: {s}", .{ spec.id, @errorName(err) });
+                            retry_aborted = true;
                             break;
                         };
                         raw_agent = retry_result.output;
@@ -4601,6 +4610,8 @@ fn runQueueWorker(state: *GatewayState) void {
                         run_result = cron_mod.classifyExecRun(current_exit_code, current_timed_out);
                         cron_mod.applyRetryOutcome(&run_result, saved_failure_class);
                     }
+                    // A retry that could not run during the shutdown is the shutdown's.
+                    if (retry_aborted and recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_agent")) continue;
                     if (retry_count > 0 and runInterrupted(state, run_result.verified == 1, last_term_code, current_timed_out)) {
                         recordInterruptedRun(state, spec, dr.queue_row_id, raw_agent, last_term_code, run_trace_id, dr.manual, "cron_scheduler_agent");
                         continue;
@@ -4773,6 +4784,7 @@ fn runQueueWorker(state: *GatewayState) void {
                         continue;
                     }
                     var retry_count: u8 = 0;
+                    var retry_aborted = false;
                     while (run_result.verified != 1 and spec.repair_policy == .retry_once and retry_count == 0 and !state.shutdown_probe()) {
                         retry_count += 1;
                         const saved_failure_class = run_result.failure_class;
@@ -4800,6 +4812,7 @@ fn runQueueWorker(state: *GatewayState) void {
                         tools_mod.process_util.isolateProcessGroup(&retry_child);
                         retry_child.spawn() catch |err| {
                             log.err("[{s}] skill retry spawn failed: {s}", .{ spec.id, @errorName(err) });
+                            retry_aborted = true;
                             break;
                         };
                         const retry_start_ns = std_compat.time.nanoTimestamp();
@@ -4811,7 +4824,10 @@ fn runQueueWorker(state: *GatewayState) void {
                             timeout,
                             retry_start_ns,
                         ) catch false;
-                        const retry_term = retry_child.wait() catch break;
+                        const retry_term = retry_child.wait() catch {
+                            retry_aborted = true;
+                            break;
+                        };
                         last_term_code = cron_mod.termExitCode(retry_term);
                         last_timed_out = retry_timed_out;
                         const retry_exit: u8 = switch (retry_term) {
@@ -4831,6 +4847,8 @@ fn runQueueWorker(state: *GatewayState) void {
                             skill_stderr.appendSlice(arena, retry_stderr.items) catch {};
                         }
                     }
+                    // A retry that could not run during the shutdown is the shutdown's.
+                    if (retry_aborted and recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_skill")) continue;
                     if (retry_count > 0 and runInterrupted(state, run_result.verified == 1, last_term_code, last_timed_out)) {
                         const out = if (skill_stdout.items.len > 0) skill_stdout.items else skill_stderr.items;
                         recordInterruptedRun(state, spec, dr.queue_row_id, out, last_term_code, run_trace_id, dr.manual, "cron_scheduler_skill");

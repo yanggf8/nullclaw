@@ -8823,7 +8823,10 @@ pub fn dbRecordInterruptedRun(
 /// Raw stderr is rejected by `safeSkillRunDiagnostic` before touching the DB.
 pub fn dbSetRunDiagnostic(db: *c.sqlite3, job_id: []const u8, trace_id: []const u8, stderr: []const u8) !bool {
     const diagnostic = safeSkillRunDiagnostic(stderr, trace_id) orelse return false;
-    const sql = "UPDATE cron_runs SET diagnostic=?1 WHERE job_id=?2 AND trace_id=?3";
+    // A run cut short by a shutdown runs again on the same queue row, so an
+    // interrupted row can share the trace id: stamp only the newest other row.
+    const sql = "UPDATE cron_runs SET diagnostic=?1 WHERE id=(SELECT MAX(id) FROM cron_runs " ++
+        "WHERE job_id=?2 AND trace_id=?3 AND status<>'" ++ INTERRUPTED_STATUS ++ "')";
     var stmt: ?*c.sqlite3_stmt = null;
     if (c.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
     defer _ = c.sqlite3_finalize(stmt);
@@ -8832,6 +8835,27 @@ pub fn dbSetRunDiagnostic(db: *c.sqlite3, job_id: []const u8, trace_id: []const 
     _ = c.sqlite3_bind_text(stmt, 3, trace_id.ptr, @intCast(trace_id.len), SQLITE_STATIC);
     if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
     return c.sqlite3_changes(db) > 0;
+}
+
+test "run diagnostic skips the interrupted row a re-run shares its trace with" {
+    // A run cut short by a shutdown runs again on the same queue row, so both
+    // cron_runs rows carry the same trace id; the diagnostic belongs to the
+    // re-run.
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    var iso = try makeIsolatedTestScheduler();
+    defer iso.deinit();
+    const db = try openCronDbAtPath(iso.db_path_buf);
+    defer closeCronDb(db);
+    try ensureCronTable(db);
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_exec(db, "INSERT INTO cron_runs(id,job_id,started_at,finished_at,status,trace_id) VALUES " ++
+        "(1,'job_test',1,2,'interrupted','job_test:1'),(2,'job_test',3,4,'error','job_test:1')", null, null, null));
+    const good = "[telegram] trace=job_test:1 send failed (attempts=3 last=transport ConnectionFailed io=NetworkUnreachable total_elapsed=30.0s)";
+    try std.testing.expect(try dbSetRunDiagnostic(db, "job_test", "job_test:1", good));
+    var stmt: ?*c.sqlite3_stmt = null;
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_prepare_v2(db, "SELECT group_concat(id || ':' || COALESCE(diagnostic,'-'), '|') FROM (SELECT * FROM cron_runs ORDER BY id)", -1, &stmt, null));
+    defer _ = c.sqlite3_finalize(stmt);
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_ROW), c.sqlite3_step(stmt));
+    try std.testing.expectEqualStrings("1:-|2:" ++ good, std.mem.sliceTo(c.sqlite3_column_text(stmt, 0), 0));
 }
 
 test "run diagnostic stores only matching safe terminal summary" {
@@ -8988,20 +9012,24 @@ pub fn detectRunStreak(
 }
 
 /// Reset any in_progress rows back to pending on worker startup (crash
-/// recovery, and runs cut short by a shutdown). A job that came due again
-/// while its run was cut short has a pending row as well; that one is
-/// dropped so the job runs once, on its original row.
+/// recovery, and runs cut short by a shutdown). A scheduled job that came
+/// due again while its scheduled run was cut short has a scheduled pending
+/// row as well; that one is dropped so the job runs once, on its original
+/// row. Manual (operator) rows are never folded either way: they are runs of
+/// their own and stay out of the scheduled streak.
 pub fn dbResetInProgressJobs(db: *c.sqlite3) !void {
     const sql =
         "BEGIN;" ++
-        "DELETE FROM cron_run_queue WHERE status='pending' AND job_id IN " ++
-        "(SELECT job_id FROM cron_run_queue WHERE status='in_progress');" ++
+        "DELETE FROM cron_run_queue WHERE status='pending' AND manual=0 AND job_id IN " ++
+        "(SELECT job_id FROM cron_run_queue WHERE status='in_progress' AND manual=0);" ++
         "UPDATE cron_run_queue SET status='pending', started_at=NULL WHERE status='in_progress';" ++
         "COMMIT;";
     var err_msg: [*c]u8 = null;
     const rc = c.sqlite3_exec(db, sql, null, null, &err_msg);
     if (rc != c.SQLITE_OK) {
         if (err_msg) |msg| c.sqlite3_free(msg);
+        // Leave the handle without an open transaction; harmless if none is.
+        _ = c.sqlite3_exec(db, "ROLLBACK", null, null, null);
         return error.ResetInProgressFailed;
     }
 }
@@ -11951,6 +11979,38 @@ test "dbResetInProgressJobs keeps one row for a job claimed and queued again" {
     // job-b's own backlog of pending rows is left as it was.
     try std.testing.expectEqualStrings(
         "1:job-a:pending:- 3:job-b:pending:- 4:job-b:pending:- 5:job-c:pending:-",
+        std.mem.sliceTo(c.sqlite3_column_text(stmt, 0), 0),
+    );
+}
+
+test "dbResetInProgressJobs never folds a manual run into a scheduled one" {
+    // An operator run and a scheduled run are different runs: a manual
+    // pending row must survive a scheduled in_progress one, and a scheduled
+    // pending row must not be replaced by a manual in_progress one (manual
+    // runs stay out of the scheduled streak).
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+
+    var iso = try makeIsolatedTestScheduler();
+    defer iso.deinit();
+    const db = try openCronDbAtPath(iso.db_path_buf);
+    defer closeCronDb(db);
+    try ensureRunQueueTable(db);
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_exec(db, "INSERT INTO cron_run_queue (id, job_id, enqueued_at, status, started_at, manual) VALUES " ++
+        "(1,'sched-then-manual',100,'in_progress',101,0)," ++
+        "(2,'sched-then-manual',160,'pending',NULL,1)," ++
+        "(3,'manual-then-sched',100,'in_progress',101,1)," ++
+        "(4,'manual-then-sched',160,'pending',NULL,0)," ++
+        "(5,'sched-twice',100,'in_progress',101,0)," ++
+        "(6,'sched-twice',160,'pending',NULL,0)", null, null, null));
+
+    try dbResetInProgressJobs(db);
+
+    var stmt: ?*c.sqlite3_stmt = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "SELECT group_concat(id || ':' || status || ':' || manual, ' ') FROM (SELECT * FROM cron_run_queue ORDER BY id)", -1, &stmt, null));
+    defer _ = c.sqlite3_finalize(stmt);
+    try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    try std.testing.expectEqualStrings(
+        "1:pending:0 2:pending:1 3:pending:1 4:pending:0 5:pending:0",
         std.mem.sliceTo(c.sqlite3_column_text(stmt, 0), 0),
     );
 }
