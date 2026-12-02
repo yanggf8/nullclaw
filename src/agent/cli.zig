@@ -383,6 +383,7 @@ const ParsedAgentArgs = struct {
     verbose: bool = false,
     isolated: bool = false,
     no_tools: bool = false,
+    no_fallback: bool = false,
 };
 
 const AgentArgParseResult = union(enum) {
@@ -464,6 +465,8 @@ fn parseAgentArgs(args: []const []const u8) AgentArgParseResult {
             parsed.isolated = true;
         } else if (std.mem.eql(u8, arg, "--no-tools")) {
             parsed.no_tools = true;
+        } else if (std.mem.eql(u8, arg, "--no-fallback")) {
+            parsed.no_fallback = true;
         }
     }
     return .{ .ok = parsed };
@@ -567,30 +570,36 @@ fn filterNoToolsProviderChain(
     };
 }
 
-const FallbackDisableReason = enum { explicit_model };
+const FallbackDisableReason = enum { explicit_model, no_fallback_flag };
 
 /// A caller that names the provider or model on the command line gets that
 /// model or an error, never a reliability fallback: it owns its own retries
 /// and trusts which model answered. A named profile's own provider/model from
 /// config is not a pin (daemon and channel profiles keep their fallbacks).
+/// `--no-fallback` disables them for any run, flags or profile alike.
 /// Clears `fallback_providers` and `model_fallbacks` only (not `api_keys`
 /// rotation, retries or model routes); returns the reason only when the
 /// config had a fallback to clear.
 fn applyFallbackPolicy(parsed: ParsedAgentArgs, reliability: *config_types.ReliabilityConfig) ?FallbackDisableReason {
-    const explicit = parsed.provider_override != null or parsed.model_override != null;
-    if (!explicit) return null;
+    const reason: FallbackDisableReason = if (parsed.no_fallback)
+        .no_fallback_flag
+    else if (parsed.provider_override != null or parsed.model_override != null)
+        .explicit_model
+    else
+        return null;
     var had_fallback = reliability.fallback_providers.len > 0;
     for (reliability.model_fallbacks) |entry| {
         if (entry.fallbacks.len > 0) had_fallback = true;
     }
     reliability.fallback_providers = &.{};
     reliability.model_fallbacks = &.{};
-    return if (had_fallback) .explicit_model else null;
+    return if (had_fallback) reason else null;
 }
 
 fn writeFallbacksDisabledLine(w: *std.Io.Writer, reason: FallbackDisableReason) !void {
     switch (reason) {
         .explicit_model => try w.writeAll("nullclaw: fallbacks disabled (explicit --provider/--model)\n"),
+        .no_fallback_flag => try w.writeAll("nullclaw: fallbacks disabled (--no-fallback)\n"),
     }
 }
 
@@ -2184,6 +2193,56 @@ test "no-tools chain filter then explicit --model clears what the filter kept" {
     const parsed: ParsedAgentArgs = .{ .message_arg = "hi", .no_tools = true, .model_override = "MiniMax-M3" };
     try std.testing.expectEqual(FallbackDisableReason.explicit_model, applyFallbackPolicy(parsed, &rel).?);
     try expectFallbacksCleared(rel);
+}
+
+test "parseAgentArgs parses --no-fallback" {
+    const args = [_][]const u8{ "-m", "hi", "--no-fallback" };
+    try std.testing.expect(parseAgentArgs(&args).ok.no_fallback);
+    const plain = [_][]const u8{ "-m", "hi" };
+    try std.testing.expect(!parseAgentArgs(&plain).ok.no_fallback);
+}
+
+test "applyFallbackPolicy clears fallbacks for --no-fallback alone" {
+    var rel = testReliability();
+    try std.testing.expectEqual(FallbackDisableReason.no_fallback_flag, applyFallbackPolicy(.{ .message_arg = "hi", .no_fallback = true }, &rel).?);
+    try expectFallbacksCleared(rel);
+}
+
+test "applyFallbackPolicy clears a named profile's fallbacks for --no-fallback" {
+    var rel = testReliability();
+    try std.testing.expectEqual(FallbackDisableReason.no_fallback_flag, applyFallbackPolicy(.{ .agent_name = "telegram", .no_fallback = true }, &rel).?);
+    try expectFallbacksCleared(rel);
+}
+
+test "applyFallbackPolicy names --no-fallback when an explicit --model is also given" {
+    var rel = testReliability();
+    try std.testing.expectEqual(FallbackDisableReason.no_fallback_flag, applyFallbackPolicy(.{ .model_override = "MiniMax-M3", .no_fallback = true }, &rel).?);
+    try expectFallbacksCleared(rel);
+}
+
+test "applyFallbackPolicy reports nothing for --no-fallback without fallbacks" {
+    var rel: config_types.ReliabilityConfig = .{};
+    try std.testing.expect(applyFallbackPolicy(.{ .no_fallback = true }, &rel) == null);
+}
+
+test "no-tools chain filter then --no-fallback clears what the filter kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rel = testReliability();
+    const chain = try filterNoToolsProviderChain(arena.allocator(), "minimax", rel.fallback_providers, &.{}, rel.model_fallbacks);
+    rel.fallback_providers = chain.fallback_providers;
+    rel.model_fallbacks = chain.model_fallbacks;
+    try std.testing.expectEqual(@as(usize, 1), rel.fallback_providers.len);
+    const parsed: ParsedAgentArgs = .{ .message_arg = "hi", .no_tools = true, .no_fallback = true };
+    try std.testing.expectEqual(FallbackDisableReason.no_fallback_flag, applyFallbackPolicy(parsed, &rel).?);
+    try expectFallbacksCleared(rel);
+}
+
+test "writeFallbacksDisabledLine names --no-fallback" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeFallbacksDisabledLine(&w, .no_fallback_flag);
+    try std.testing.expectEqualStrings("nullclaw: fallbacks disabled (--no-fallback)\n", w.buffered());
 }
 
 test "writeFallbacksDisabledLine names the reason" {

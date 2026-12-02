@@ -91,7 +91,7 @@ const TOP_LEVEL_USAGE = std.fmt.comptimePrint(
     \\
     \\OPTIONS:
     \\  onboard [--interactive] [--api-key KEY] [--provider PROV] [--model MODEL] [--memory MEM]
-    \\  agent [-m MESSAGE] [-s SESSION] [--isolated] [--no-tools] [--provider PROVIDER] [--model MODEL] [--temperature TEMP] [--max-tokens N] [--reasoning-effort E] [--workspace PATH] [--skill SKILL]
+    \\  agent [-m MESSAGE] [-s SESSION] [--isolated] [--no-tools] [--no-fallback] [--provider PROVIDER] [--model MODEL] [--temperature TEMP] [--max-tokens N] [--reasoning-effort E] [--workspace PATH] [--skill SKILL]
     \\  acp [--provider PROVIDER] [--model MODEL] [--temperature TEMP] [--agent NAME] [--skill NAME]
     \\  gateway [--port PORT] [--host HOST] [--workspace PATH]
     \\  status [--json]
@@ -386,37 +386,40 @@ fn printGatewayUsage() void {
 }
 
 fn printAgentUsage() void {
-    std.debug.print(
-        \\Usage: nullclaw agent [options]
-        \\
-        \\Start the AI agent loop.
-        \\
-        \\OPTIONS:
-        \\  invoke --message MESSAGE [--session SESSION] [--workspace PATH] [--skill SKILL] [--json]
-        \\                               Run one machine-readable agent turn
-        \\  sessions list [--json]       List persisted agent sessions
-        \\  sessions get <session> [--json]
-        \\                               Show persisted session metadata
-        \\  sessions terminate <session> [--json]
-        \\                               Clear persisted session state
-        \\
-        \\INTERACTIVE / SINGLE-TURN MODE:
-        \\  -m, --message MESSAGE        Run a single message (non-interactive)
-        \\  -s, --session SESSION         Resume a specific session
-        \\  --isolated, --no-history      Run without memory, session history, autosave, or response cache
-        \\  --no-tools                    Single message only: no tools, no slash commands, no agentic CLI providers
-        \\  --provider PROVIDER           Override default provider
-        \\  --model MODEL                 Override default model
-        \\  --temperature TEMP            Override sampling temperature
-        \\  --max-tokens N                Cap output tokens (thinking included) for this call
-        \\  --reasoning-effort E          Thinking for this call: none (off)|minimal|low|medium|high|xhigh
-        \\  --workspace PATH              Override workspace directory
-        \\  --skill SKILL                 Activate a named skill at startup
-        \\  --verbose, -v                 Enable verbose logging
-        \\  --help, -h                    Show this help
-        \\
-    , .{});
+    std.debug.print("{s}", .{AGENT_USAGE});
 }
+
+const AGENT_USAGE =
+    \\Usage: nullclaw agent [options]
+    \\
+    \\Start the AI agent loop.
+    \\
+    \\OPTIONS:
+    \\  invoke --message MESSAGE [--session SESSION] [--workspace PATH] [--skill SKILL] [--json]
+    \\                               Run one machine-readable agent turn
+    \\  sessions list [--json]       List persisted agent sessions
+    \\  sessions get <session> [--json]
+    \\                               Show persisted session metadata
+    \\  sessions terminate <session> [--json]
+    \\                               Clear persisted session state
+    \\
+    \\INTERACTIVE / SINGLE-TURN MODE:
+    \\  -m, --message MESSAGE        Run a single message (non-interactive)
+    \\  -s, --session SESSION         Resume a specific session
+    \\  --isolated, --no-history      Run without memory, session history, autosave, or response cache
+    \\  --no-tools                    Single message only: no tools, no slash commands, no agentic CLI providers
+    \\  --no-fallback                 No reliability fallback providers or models for this call (also implied by --provider/--model)
+    \\  --provider PROVIDER           Override default provider
+    \\  --model MODEL                 Override default model
+    \\  --temperature TEMP            Override sampling temperature
+    \\  --max-tokens N                Cap output tokens (thinking included) for this call
+    \\  --reasoning-effort E          Thinking for this call: none (off)|minimal|low|medium|high|xhigh
+    \\  --workspace PATH              Override workspace directory
+    \\  --skill SKILL                 Activate a named skill at startup
+    \\  --verbose, -v                 Enable verbose logging
+    \\  --help, -h                    Show this help
+    \\
+;
 
 const HistoryStoreContext = struct {
     cfg: yc.config.Config,
@@ -7121,6 +7124,11 @@ test "parse known commands" {
     try std.testing.expectEqual(.canary, parseCommand("canary").?);
     try std.testing.expect(parseCommand("daemon") == null);
     try std.testing.expect(parseCommand("unknown") == null);
+}
+
+test "agent usage lists --no-fallback" {
+    try std.testing.expect(std.mem.indexOf(u8, AGENT_USAGE, "\n  --no-fallback ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, TOP_LEVEL_USAGE, "[--no-fallback]") != null);
 }
 
 test "top level usage stays aligned with current subcommand synopses" {
