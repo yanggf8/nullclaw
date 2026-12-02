@@ -699,18 +699,32 @@ pub const ReliableProvider = struct {
             return result;
         } else |err| {
             if (guard.emitted or !streamErrorAllowsFallback(err)) return err;
-            if (!try self.chainHasFallback(allocator, model)) return err;
+            // No eligible attempt left: keep the stream's error and its recorded
+            // provider message (chatChain would clear it and report nothing).
+            if (!try self.chainHasFallback(allocator, model, hasImageParts(request))) return err;
             var response = try self.chatChain(allocator, request, model, true);
             return root.emitChatResponseAsStream(allocator, &response, callback, callback_ctx);
         }
     }
 
-    /// Whether the chain for `model` has an attempt after the first one.
-    fn chainHasFallback(self: *const ReliableProvider, allocator: std.mem.Allocator, model: []const u8) !bool {
+    /// Whether `chatChain(.., skip_first = true)` would make any attempt: the
+    /// same targets it walks, with the same vision filter.
+    fn chainHasFallback(self: *const ReliableProvider, allocator: std.mem.Allocator, model: []const u8, needs_vision: bool) !bool {
         const models = try self.modelChain(allocator, model);
         defer allocator.free(models);
-        if (models.len > 1) return true;
-        return !self.resolveProviderTarget(model).explicit and self.extras.len > 0;
+        for (models, 0..) |current_model, model_index| {
+            const target = self.resolveProviderTarget(current_model);
+            if (target.explicit) {
+                if (model_index == 0) continue;
+                if (!needs_vision or target.provider.supportsVisionForModel(target.model)) return true;
+                continue;
+            }
+            if (model_index > 0 and (!needs_vision or self.inner.supportsVisionForModel(current_model))) return true;
+            for (self.extras) |entry| {
+                if (!needs_vision or entry.provider.supportsVisionForModel(current_model)) return true;
+            }
+        }
+        return false;
     }
 
     /// Errors another provider cannot fix, or that the caller handles itself.
@@ -1703,11 +1717,14 @@ const PartialStreamFailMock = struct {
     call_count: u32 = 0,
     partial: []const u8 = "",
     fail_error: anyerror = error.ApiError,
+    /// Provider message recorded before failing, as a real provider does.
+    detail: []const u8 = "",
 
     const vtable = Provider.VTable{
         .chatWithSystem = chatWithSystem,
         .chat = chat,
         .supportsNativeTools = supportsNativeTools,
+        .supports_vision = supportsVision,
         .supports_streaming = supportsStreaming,
         .stream_chat = streamChat,
         .getName = getName,
@@ -1742,11 +1759,16 @@ const PartialStreamFailMock = struct {
         const self: *PartialStreamFailMock = @ptrCast(@alignCast(ptr));
         self.call_count += 1;
         if (self.partial.len > 0) callback(callback_ctx, root.StreamChunk.textDelta(self.partial));
+        if (self.detail.len > 0) root.setLastApiErrorDetail("primary", self.detail);
         return self.fail_error;
     }
 
     fn supportsNativeTools(_: *anyopaque) bool {
         return false;
+    }
+
+    fn supportsVision(_: *anyopaque) bool {
+        return true;
     }
 
     fn supportsStreaming(_: *anyopaque) bool {
@@ -1849,4 +1871,32 @@ test "streamChat does not fall back on a vision error" {
         prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "model", 0.7, StreamRecorder.onChunk, @ptrCast(&rec)),
     );
     try std.testing.expectEqual(@as(u32, 0), fallback.call_count);
+}
+
+test "streamChat with no eligible fallback returns the stream error and keeps its detail" {
+    root.clearLastApiErrorDetail();
+    defer root.clearLastApiErrorDetail();
+
+    // The request needs vision; the only extra cannot see images, so nothing
+    // in the chain can take over from the failed primary stream.
+    var primary = PartialStreamFailMock{ .fail_error = error.RateLimited, .detail = "[1310] weekly cap" };
+    var blind = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .supports_vision = false };
+    const extras = [_]ProviderEntry{.{ .name = "blind", .provider = blind.toProvider() }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50).withExtras(&extras);
+    const prov = reliable.provider();
+
+    const parts = [_]root.ContentPart{.{ .image_url = .{ .url = "https://example.com/img.png" } }};
+    const msgs = [_]root.ChatMessage{.{ .role = .user, .content = "", .content_parts = &parts }};
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    try std.testing.expectError(
+        error.RateLimited,
+        prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "model", 0.7, StreamRecorder.onChunk, @ptrCast(&rec)),
+    );
+    try std.testing.expectEqual(@as(u32, 1), primary.call_count);
+    try std.testing.expectEqual(@as(u32, 0), blind.call_count);
+
+    const detail = (try root.snapshotLastApiErrorDetail(std.testing.allocator)).?;
+    defer std.testing.allocator.free(detail);
+    try std.testing.expectEqualStrings("primary: [1310] weekly cap", detail);
 }
