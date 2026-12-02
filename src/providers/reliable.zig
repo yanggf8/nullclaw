@@ -110,6 +110,19 @@ pub fn parseRetryAfterMs(err_msg: []const u8) ?u64 {
     return null;
 }
 
+/// Forwards stream chunks and notes whether any reached the caller.
+const StreamEmitGuard = struct {
+    callback: root.StreamCallback,
+    ctx: *anyopaque,
+    emitted: bool = false,
+
+    fn onChunk(ptr: *anyopaque, chunk: root.StreamChunk) void {
+        const self: *StreamEmitGuard = @ptrCast(@alignCast(ptr));
+        self.emitted = true;
+        self.callback(self.ctx, chunk);
+    }
+};
+
 /// A named provider entry for the fallback chain.
 pub const ProviderEntry = struct {
     name: []const u8,
@@ -539,17 +552,32 @@ pub const ReliableProvider = struct {
     ) anyerror!ChatResponse {
         const self: *ReliableProvider = @ptrCast(@alignCast(ptr));
         _ = temperature;
+        return self.chatChain(allocator, request, model, false);
+    }
+
+    /// The provider/model fallback chain behind `chat`. With `skip_first`, the
+    /// first attempt (the explicit target or the primary for the first model)
+    /// is left out: a failed stream already made it.
+    fn chatChain(
+        self: *ReliableProvider,
+        allocator: std.mem.Allocator,
+        request: ChatRequest,
+        model: []const u8,
+        skip_first: bool,
+    ) anyerror!ChatResponse {
         root.clearLastApiErrorDetail();
 
         const needs_vision = hasImageParts(request);
-        var attempted_vision_provider = false;
+        var attempted_vision_provider = skip_first and needs_vision;
         const models = try self.modelChain(allocator, model);
         defer allocator.free(models);
 
-        for (models) |current_model| {
+        for (models, 0..) |current_model, model_index| {
             const target = self.resolveProviderTarget(current_model);
+            const skip_this = skip_first and model_index == 0;
 
             if (target.explicit) {
+                if (skip_this) continue;
                 if (!needs_vision or target.provider.supportsVisionForModel(target.model)) {
                     if (needs_vision) attempted_vision_provider = true;
                     if (self.tryChatProvider(
@@ -565,7 +593,7 @@ pub const ReliableProvider = struct {
             }
 
             // Try primary provider (skip if it lacks vision and request needs it)
-            if (!needs_vision or self.inner.supportsVisionForModel(current_model)) {
+            if (!skip_this and (!needs_vision or self.inner.supportsVisionForModel(current_model))) {
                 if (needs_vision) attempted_vision_provider = true;
                 if (self.tryChatProvider(
                     self.inner,
@@ -631,16 +659,16 @@ pub const ReliableProvider = struct {
             }
             var resolved_request = request;
             resolved_request.model = target.model;
-            return target.provider.streamChat(allocator, resolved_request, target.model, temperature, callback, callback_ctx);
+            return self.streamWithFallback(target.provider, allocator, request, resolved_request, target.model, model, temperature, callback, callback_ctx);
         }
 
         // Streaming cannot recover mid-stream (doing so would require buffering the
         // entire response, defeating the purpose of streaming). Provider selection is
         // therefore proactive: pick the first vision-capable provider before starting.
-        // Note: model-chain fallback is not supported in the streaming path — this is
-        // a pre-existing limitation and is not regressed by this change.
+        // A stream that fails before emitting anything (e.g. a non-2xx answer:
+        // rate limit, quota, bad key) falls back to the rest of the chain.
         if (!needs_vision or self.inner.supportsVisionForModel(model)) {
-            return self.inner.streamChat(allocator, request, model, temperature, callback, callback_ctx);
+            return self.streamWithFallback(self.inner, allocator, request, request, model, model, temperature, callback, callback_ctx);
         }
         for (self.extras) |entry| {
             if (entry.provider.supportsVisionForModel(model)) {
@@ -648,6 +676,48 @@ pub const ReliableProvider = struct {
             }
         }
         return error.ProviderDoesNotSupportVision;
+    }
+
+    /// Stream from `prov`; when that fails before any chunk reached the caller,
+    /// run the rest of the fallback chain (with its usual retries, key rotation
+    /// and extras) non-streaming and emit its answer as one chunk. Without a
+    /// fallback, or once text was streamed, the stream's error is returned as is.
+    fn streamWithFallback(
+        self: *ReliableProvider,
+        prov: Provider,
+        allocator: std.mem.Allocator,
+        request: root.ChatRequest,
+        prov_request: root.ChatRequest,
+        prov_model: []const u8,
+        model: []const u8,
+        temperature: f64,
+        callback: root.StreamCallback,
+        callback_ctx: *anyopaque,
+    ) anyerror!root.StreamChatResult {
+        var guard = StreamEmitGuard{ .callback = callback, .ctx = callback_ctx };
+        if (prov.streamChat(allocator, prov_request, prov_model, temperature, StreamEmitGuard.onChunk, @ptrCast(&guard))) |result| {
+            return result;
+        } else |err| {
+            if (guard.emitted or !streamErrorAllowsFallback(err)) return err;
+            if (!try self.chainHasFallback(allocator, model)) return err;
+            var response = try self.chatChain(allocator, request, model, true);
+            return root.emitChatResponseAsStream(allocator, &response, callback, callback_ctx);
+        }
+    }
+
+    /// Whether the chain for `model` has an attempt after the first one.
+    fn chainHasFallback(self: *const ReliableProvider, allocator: std.mem.Allocator, model: []const u8) !bool {
+        const models = try self.modelChain(allocator, model);
+        defer allocator.free(models);
+        if (models.len > 1) return true;
+        return !self.resolveProviderTarget(model).explicit and self.extras.len > 0;
+    }
+
+    /// Errors another provider cannot fix, or that the caller handles itself.
+    fn streamErrorAllowsFallback(err: anyerror) bool {
+        return err != error.OutOfMemory and
+            err != error.CurlInterrupted and
+            err != error.ProviderDoesNotSupportVision;
     }
 
     fn supportsNativeToolsImpl(ptr: *anyopaque) bool {
@@ -1597,4 +1667,186 @@ test "streamChatImpl returns ProviderDoesNotSupportVision when all providers lac
         prov.streamChat(std.testing.allocator, request, "codex", 0.7, NoopCtx.cb, &dummy),
     );
     try std.testing.expect(inner.call_count == 0);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Streaming fallback tests
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Records streamed text and whether the final chunk arrived.
+const StreamRecorder = struct {
+    text: std.ArrayListUnmanaged(u8) = .empty,
+    finals: u32 = 0,
+
+    fn onChunk(ptr: *anyopaque, chunk: root.StreamChunk) void {
+        const self: *StreamRecorder = @ptrCast(@alignCast(ptr));
+        if (chunk.is_final) {
+            self.finals += 1;
+            return;
+        }
+        self.text.appendSlice(std.testing.allocator, chunk.delta) catch {};
+    }
+
+    fn deinit(self: *StreamRecorder) void {
+        self.text.deinit(std.testing.allocator);
+    }
+};
+
+fn freeStreamTestResult(result: root.StreamChatResult) void {
+    if (result.content) |c| std.testing.allocator.free(c);
+    if (result.reasoning_content) |r| std.testing.allocator.free(r);
+    if (result.model.len > 0) std.testing.allocator.free(result.model);
+}
+
+/// Streaming provider that emits `partial` (when non-empty) and then fails.
+const PartialStreamFailMock = struct {
+    call_count: u32 = 0,
+    partial: []const u8 = "",
+    fail_error: anyerror = error.ApiError,
+
+    const vtable = Provider.VTable{
+        .chatWithSystem = chatWithSystem,
+        .chat = chat,
+        .supportsNativeTools = supportsNativeTools,
+        .supports_streaming = supportsStreaming,
+        .stream_chat = streamChat,
+        .getName = getName,
+        .deinit = deinit,
+    };
+
+    fn toProvider(self: *PartialStreamFailMock) Provider {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn chatWithSystem(ptr: *anyopaque, _: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        const self: *PartialStreamFailMock = @ptrCast(@alignCast(ptr));
+        self.call_count += 1;
+        return self.fail_error;
+    }
+
+    fn chat(ptr: *anyopaque, _: std.mem.Allocator, _: ChatRequest, _: []const u8, _: f64) anyerror!ChatResponse {
+        const self: *PartialStreamFailMock = @ptrCast(@alignCast(ptr));
+        self.call_count += 1;
+        return self.fail_error;
+    }
+
+    fn streamChat(
+        ptr: *anyopaque,
+        _: std.mem.Allocator,
+        _: ChatRequest,
+        _: []const u8,
+        _: f64,
+        callback: root.StreamCallback,
+        callback_ctx: *anyopaque,
+    ) anyerror!root.StreamChatResult {
+        const self: *PartialStreamFailMock = @ptrCast(@alignCast(ptr));
+        self.call_count += 1;
+        if (self.partial.len > 0) callback(callback_ctx, root.StreamChunk.textDelta(self.partial));
+        return self.fail_error;
+    }
+
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return false;
+    }
+
+    fn supportsStreaming(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "PartialStreamFailMock";
+    }
+
+    fn deinit(_: *anyopaque) void {}
+};
+
+test "streamChat falls back to an extra provider when the primary fails before streaming" {
+    var primary = PartialStreamFailMock{ .fail_error = error.ApiError };
+    var fallback = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false };
+    const extras = [_]ProviderEntry{.{ .name = "fallback", .provider = fallback.toProvider() }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50).withExtras(&extras);
+    const prov = reliable.provider();
+
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    const result = try prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "model", 0.7, StreamRecorder.onChunk, @ptrCast(&rec));
+    defer freeStreamTestResult(result);
+
+    try std.testing.expectEqualStrings("mock chat", result.content.?);
+    try std.testing.expectEqualStrings("mock chat", rec.text.items);
+    try std.testing.expectEqual(@as(u32, 1), rec.finals);
+    // The primary's failed stream is its attempt: it is not re-sent.
+    try std.testing.expectEqual(@as(u32, 1), primary.call_count);
+    try std.testing.expectEqual(@as(u32, 1), fallback.call_count);
+}
+
+test "streamChat falls back to the model chain when the primary is rate limited before streaming" {
+    const fail_models = [_][]const u8{"model-a"};
+    var mock = ModelAwareMock.initWithFailModels(&fail_models, "ok from model-b");
+    const fb = [_]ModelFallbackEntry{.{ .model = "model-a", .fallbacks = &.{"model-b"} }};
+    var reliable = ReliableProvider.initWithProvider(mock.toProvider(), 0, 50).withModelFallbacks(&fb);
+    const prov = reliable.provider();
+
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    const result = try prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "model-a", 0.7, StreamRecorder.onChunk, @ptrCast(&rec));
+    defer freeStreamTestResult(result);
+
+    try std.testing.expectEqualStrings("ok from model-b", result.content.?);
+    const seen = mock.modelsSeen();
+    try std.testing.expectEqual(@as(usize, 2), seen.len);
+    try std.testing.expectEqualStrings("model-a", seen[0]);
+    try std.testing.expectEqualStrings("model-b", seen[1]);
+}
+
+test "streamChat without a fallback returns the primary error unchanged" {
+    var primary = PartialStreamFailMock{ .fail_error = error.RateLimited };
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 2, 50);
+    const prov = reliable.provider();
+
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    try std.testing.expectError(
+        error.RateLimited,
+        prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "model", 0.7, StreamRecorder.onChunk, @ptrCast(&rec)),
+    );
+    try std.testing.expectEqual(@as(u32, 1), primary.call_count);
+}
+
+test "streamChat does not fall back once the primary has streamed text" {
+    var primary = PartialStreamFailMock{ .partial = "half an answer", .fail_error = error.ProviderStreamError };
+    var fallback = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false };
+    const extras = [_]ProviderEntry{.{ .name = "fallback", .provider = fallback.toProvider() }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50).withExtras(&extras);
+    const prov = reliable.provider();
+
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    try std.testing.expectError(
+        error.ProviderStreamError,
+        prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "model", 0.7, StreamRecorder.onChunk, @ptrCast(&rec)),
+    );
+    try std.testing.expectEqualStrings("half an answer", rec.text.items);
+    try std.testing.expectEqual(@as(u32, 0), fallback.call_count);
+}
+
+test "streamChat does not fall back on a vision error" {
+    var primary = PartialStreamFailMock{ .fail_error = error.ProviderDoesNotSupportVision };
+    var fallback = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false };
+    const extras = [_]ProviderEntry{.{ .name = "fallback", .provider = fallback.toProvider() }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50).withExtras(&extras);
+    const prov = reliable.provider();
+
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    try std.testing.expectError(
+        error.ProviderDoesNotSupportVision,
+        prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "model", 0.7, StreamRecorder.onChunk, @ptrCast(&rec)),
+    );
+    try std.testing.expectEqual(@as(u32, 0), fallback.call_count);
 }
