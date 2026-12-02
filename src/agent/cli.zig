@@ -742,8 +742,6 @@ fn activeCliProvider(
     return if (provider_ctx) |ctx| ctx.holder.provider() else runtime_provider.?.provider();
 }
 
-/// Run the agent in single-message or interactive REPL mode.
-/// This is the main entry point called by `nullclaw agent`.
 /// The run failed on a usage or config error whose message is already on
 /// stderr; `main` exits 1 without adding to it.
 pub const AgentUsageError = error{AgentUsageError};
@@ -756,6 +754,8 @@ fn usageError(comptime fmt: []const u8, args: anytype) AgentUsageError {
     return error.AgentUsageError;
 }
 
+/// Run the agent in single-message or interactive REPL mode.
+/// This is the main entry point called by `nullclaw agent`.
 pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     const cli_start_ms = std_compat.time.milliTimestamp();
     var cfg = Config.load(allocator) catch {
@@ -765,8 +765,11 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
     return runWithConfig(allocator, &cfg, args, cli_start_ms);
 }
 
-fn runWithConfig(allocator: std.mem.Allocator, cfg: *Config, args: []const [:0]const u8, cli_start_ms: i64) !void {
+fn writeVisionUnsupported(w: *std.Io.Writer) !void {
+    try w.writeAll("Error: The current provider does not support image input. Switch to a vision-capable provider or remove [IMAGE:] attachments.\n");
+}
 
+fn runWithConfig(allocator: std.mem.Allocator, cfg: *Config, args: []const [:0]const u8, cli_start_ms: i64) !void {
     // Our cron/subagent timing support + upstream cost tracker (Rule 1 union)
     const timing_enabled = readAgentTimingEnabled(allocator);
     logCliTiming(timing_enabled, cli_start_ms, "config_loaded");
@@ -1117,9 +1120,12 @@ fn runWithConfig(allocator: std.mem.Allocator, cfg: *Config, args: []const [:0]c
         else
             agent.turn(effective_message)) catch |err| {
             if (err == error.ProviderDoesNotSupportVision) {
-                try w.print("Error: The current provider does not support image input. Switch to a vision-capable provider or remove [IMAGE:] attachments.\n", .{});
-                try w.flush();
-                return;
+                // An error, so it goes to stderr and the run exits non-zero.
+                var vision_buf: [256]u8 = undefined;
+                var vision_w = std_compat.fs.File.stderr().writerStreaming(&vision_buf);
+                writeVisionUnsupported(&vision_w.interface) catch {};
+                vision_w.interface.flush() catch {};
+                return err;
             }
             // The provider's own message on stderr, so a rate limit or a quota
             // cap is not reported as a bare error name. Stream errors have their
@@ -1700,6 +1706,13 @@ test "writeNoToolsAck writes the fixed line" {
     var w = std.Io.Writer.fixed(&buf);
     try writeNoToolsAck(&w);
     try std.testing.expectEqualStrings("nullclaw: tools disabled\n", w.buffered());
+}
+
+test "writeVisionUnsupported keeps the CLI message" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeVisionUnsupported(&w);
+    try std.testing.expectEqualStrings("Error: The current provider does not support image input. Switch to a vision-capable provider or remove [IMAGE:] attachments.\n", w.buffered());
 }
 
 test "parseAgentArgs parses --max-tokens" {
