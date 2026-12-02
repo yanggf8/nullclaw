@@ -193,6 +193,15 @@ pub fn execErrorRunResult() RunResult {
     };
 }
 
+/// cron_runs.status of a run cut short by a daemon shutdown.
+pub const INTERRUPTED_STATUS = "interrupted";
+
+/// A run cut short by a daemon shutdown: unverified (0), so it is neither
+/// ok nor a failure.
+pub fn interruptedRunResult(exit_code: u8) RunResult {
+    return .{ .exit_code = exit_code, .timed_out = false, .failure_class = "interrupted", .verified = 0 };
+}
+
 pub fn classifyExecRun(exit_code: u8, timed_out: bool) RunResult {
     if (timed_out) return .{ .exit_code = exit_code, .timed_out = true, .failure_class = "timeout", .verified = 3 };
     if (exit_code != 0) return .{ .exit_code = exit_code, .timed_out = false, .failure_class = "exec_error", .verified = 3 };
@@ -8810,8 +8819,11 @@ pub fn detectRunStreak(
     // stand on — never guess which run is being evaluated.
     if (threshold == 0 or current_trace_id.len == 0) return .{};
 
+    // Interrupted runs (daemon shutdown) are skipped like manual ones: they
+    // say nothing about the job, so they neither extend nor break a streak.
     const sql = "SELECT status, verified, trace_id FROM cron_runs " ++
-        "WHERE job_id=?1 AND manual=0 AND id<=(SELECT MAX(id) FROM cron_runs " ++
+        "WHERE job_id=?1 AND manual=0 AND status<>'" ++ INTERRUPTED_STATUS ++ "' " ++
+        "AND id<=(SELECT MAX(id) FROM cron_runs " ++
         "WHERE job_id=?1 AND trace_id=?2) " ++
         "ORDER BY id DESC LIMIT ?3";
     var stmt: ?*c.sqlite3_stmt = null;
@@ -12365,6 +12377,38 @@ test "detectRunStreak skips interleaved manual runs entirely" {
     const info = try detectRunStreak(db, "streak-job", 3, "streak-job:6");
     try std.testing.expectEqual(@as(u32, 3), info.streak);
     try std.testing.expect(info.trigger);
+}
+
+test "detectRunStreak skips runs interrupted by a shutdown" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+
+    var iso = try makeIsolatedTestScheduler();
+    defer iso.deinit();
+    const db = try openCronDbAtPath(iso.db_path_buf);
+    defer closeCronDb(db);
+    try ensureCronTable(db);
+
+    // A run cut short by a daemon shutdown says nothing about the job: it
+    // neither extends nor breaks the streak.
+    try seedStreakRuns(db, "streak-job", &.{
+        .{ .ts = 100, .failure_class = "contract_degraded", .verified = 2 },
+        .{ .ts = 101, .status = INTERRUPTED_STATUS, .failure_class = "interrupted", .verified = 0, .trace_id = "streak-job:i1" },
+        .{ .ts = 102, .failure_class = "contract_degraded", .verified = 2 },
+        .{ .ts = 103, .failure_class = "contract_failed", .verified = 3, .trace_id = "streak-job:5" },
+    });
+
+    const info = try detectRunStreak(db, "streak-job", 3, "streak-job:5");
+    try std.testing.expectEqual(@as(u32, 3), info.streak);
+    try std.testing.expect(info.trigger);
+}
+
+test "interruptedRunResult is unverified and keeps the exit code" {
+    const r = interruptedRunResult(143);
+    try std.testing.expectEqual(@as(u8, 143), r.exit_code);
+    try std.testing.expect(!r.timed_out);
+    try std.testing.expectEqualStrings("interrupted", r.failure_class.?);
+    try std.testing.expectEqual(@as(u8, 0), r.verified);
+    try std.testing.expect(r.repair_action == null);
 }
 
 test "detectRunStreak never triggers on a manual anchor" {
