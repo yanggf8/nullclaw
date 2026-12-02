@@ -564,13 +564,14 @@ pub const OpenRouterProvider = struct {
 /// OpenRouter models like Kimi K2.5 use {"reasoning":{"effort":"high"}} to include
 /// the reasoning trace in the response, regardless of whether they recognize
 /// the top-level reasoning_effort field that appendGenerationFields emits for o-series models.
+/// An explicit "none" is sent as {"reasoning":{"effort":"none"}}, which OpenRouter
+/// documents as disabling reasoning entirely; unset (null) leaves the model default.
 fn appendOpenRouterReasoning(
     buf: *std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
     reasoning_effort: ?[]const u8,
 ) !void {
     const effort = root.normalizeOpenAiReasoningEffort(reasoning_effort) orelse return;
-    if (std.mem.eql(u8, effort, "none")) return;
     try buf.appendSlice(allocator, ",\"reasoning\":{\"effort\":");
     try root.appendJsonString(buf, allocator, effort);
     try buf.append(allocator, '}');
@@ -848,6 +849,63 @@ test "buildChatRequestBody escapes OpenRouter reasoning effort value" {
     const reasoning = parsed.value.object.get("reasoning").?.object;
     try std.testing.expectEqualStrings("high\"},\"pwned\":true,\"x\":\"", reasoning.get("effort").?.string);
     try std.testing.expect(parsed.value.object.get("pwned") == null);
+}
+
+test "reasoning_effort none disables OpenRouter reasoning in both request builders" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]ChatMessage{
+        .{ .role = .user, .content = "hello" },
+    };
+    const req = ChatRequest{ .messages = &msgs, .reasoning_effort = "none" };
+
+    const body = try OpenRouterProvider.buildChatRequestBody(allocator, req, "z-ai/glm-5.3", 0.7, null);
+    defer allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, ",\"reasoning\":{\"effort\":\"none\"}") != null);
+
+    const sbody = try OpenRouterProvider.buildStreamingChatRequestBody(allocator, req, "z-ai/glm-5.3", 0.7, null);
+    defer allocator.free(sbody);
+    try std.testing.expect(std.mem.indexOf(u8, sbody, ",\"reasoning\":{\"effort\":\"none\"}") != null);
+}
+
+test "unset reasoning_effort emits no OpenRouter reasoning key in either request builder" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]ChatMessage{
+        .{ .role = .user, .content = "hello" },
+    };
+    const req = ChatRequest{ .messages = &msgs };
+
+    const body = try OpenRouterProvider.buildChatRequestBody(allocator, req, "z-ai/glm-5.3", 0.7, null);
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings(
+        "{\"model\":\"z-ai/glm-5.3\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"temperature\":0.70}",
+        body,
+    );
+
+    const sbody = try OpenRouterProvider.buildStreamingChatRequestBody(allocator, req, "z-ai/glm-5.3", 0.7, null);
+    defer allocator.free(sbody);
+    try std.testing.expectEqualStrings(
+        "{\"model\":\"z-ai/glm-5.3\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"temperature\":0.70,\"stream\":true}",
+        sbody,
+    );
+}
+
+test "reasoning_effort high still emits OpenRouter reasoning effort high" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]ChatMessage{
+        .{ .role = .user, .content = "hello" },
+    };
+    const req = ChatRequest{ .messages = &msgs, .reasoning_effort = "high" };
+
+    const body = try OpenRouterProvider.buildChatRequestBody(allocator, req, "z-ai/glm-5.3", 0.7, null);
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings(
+        "{\"model\":\"z-ai/glm-5.3\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"temperature\":0.70,\"reasoning\":{\"effort\":\"high\"}}",
+        body,
+    );
+
+    const sbody = try OpenRouterProvider.buildStreamingChatRequestBody(allocator, req, "z-ai/glm-5.3", 0.7, null);
+    defer allocator.free(sbody);
+    try std.testing.expect(std.mem.indexOf(u8, sbody, ",\"reasoning\":{\"effort\":\"high\"}") != null);
 }
 
 test "buildChatRequestBody includes session_id and include_reasoning" {
