@@ -567,6 +567,33 @@ fn filterNoToolsProviderChain(
     };
 }
 
+const FallbackDisableReason = enum { explicit_model };
+
+/// A caller that names the provider or model on the command line gets that
+/// model or an error, never a reliability fallback: it owns its own retries
+/// and trusts which model answered. A named profile's own provider/model from
+/// config is not a pin (daemon and channel profiles keep their fallbacks).
+/// Clears `fallback_providers` and `model_fallbacks` only (not `api_keys`
+/// rotation, retries or model routes); returns the reason only when the
+/// config had a fallback to clear.
+fn applyFallbackPolicy(parsed: ParsedAgentArgs, reliability: *config_types.ReliabilityConfig) ?FallbackDisableReason {
+    const explicit = parsed.provider_override != null or parsed.model_override != null;
+    if (!explicit) return null;
+    var had_fallback = reliability.fallback_providers.len > 0;
+    for (reliability.model_fallbacks) |entry| {
+        if (entry.fallbacks.len > 0) had_fallback = true;
+    }
+    reliability.fallback_providers = &.{};
+    reliability.model_fallbacks = &.{};
+    return if (had_fallback) .explicit_model else null;
+}
+
+fn writeFallbacksDisabledLine(w: *std.Io.Writer, reason: FallbackDisableReason) !void {
+    switch (reason) {
+        .explicit_model => try w.writeAll("nullclaw: fallbacks disabled (explicit --provider/--model)\n"),
+    }
+}
+
 pub const NO_TOOLS_ACK = "nullclaw: tools disabled";
 
 fn writeNoToolsAck(w: *std.Io.Writer) !void {
@@ -774,6 +801,15 @@ pub fn run(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
         cfg.model_routes = chain.model_routes;
         cfg.reliability.model_fallbacks = chain.model_fallbacks;
         for (chain.dropped) |name| log.warn("--no-tools: dropped agentic provider {s}", .{name});
+    }
+    // After the --no-tools filter, so both apply to the same chain.
+    if (applyFallbackPolicy(parsed_args, &cfg.reliability)) |reason| {
+        var line_buf: [128]u8 = undefined;
+        // Streaming (append) writer: a positional one would write at offset 0
+        // of a redirected stderr file.
+        var line_w = std_compat.fs.File.stderr().writerStreaming(&line_buf);
+        writeFallbacksDisabledLine(&line_w.interface, reason) catch {};
+        line_w.interface.flush() catch {};
     }
 
     var selected_workspace_dir: ?[]const u8 = null;
@@ -2058,6 +2094,103 @@ test "filterNoToolsProviderChain is a no-op without agentic entries" {
     try std.testing.expectEqualStrings("x", out.model_routes[0].hint);
     try std.testing.expectEqualStrings("openrouter", out.model_routes[0].provider);
     try std.testing.expectEqualStrings("openrouter/o", out.model_fallbacks[0].fallbacks[0]);
+}
+
+fn testReliability() config_types.ReliabilityConfig {
+    const S = struct {
+        const fbs = [_][]const u8{"openrouter"};
+        const keys = [_][]const u8{"rk_second"};
+        const refs = [_][]const u8{"openrouter/nvidia/nemotron-3.5-super-vl:free"};
+        const mfs = [_]config_types.ModelFallbackEntry{.{ .model = "MiniMax-M3", .fallbacks = &refs }};
+    };
+    return .{ .provider_retries = 3, .fallback_providers = &S.fbs, .api_keys = &S.keys, .model_fallbacks = &S.mfs };
+}
+
+fn expectFallbacksCleared(rel: config_types.ReliabilityConfig) !void {
+    try std.testing.expectEqual(@as(usize, 0), rel.fallback_providers.len);
+    try std.testing.expectEqual(@as(usize, 0), rel.model_fallbacks.len);
+    // Same-provider retries and key rotation stay.
+    try std.testing.expectEqual(@as(u32, 3), rel.provider_retries);
+    try std.testing.expectEqual(@as(usize, 1), rel.api_keys.len);
+    try std.testing.expectEqualStrings("rk_second", rel.api_keys[0]);
+}
+
+fn expectFallbacksKept(rel: config_types.ReliabilityConfig) !void {
+    try std.testing.expectEqual(@as(usize, 1), rel.fallback_providers.len);
+    try std.testing.expectEqualStrings("openrouter", rel.fallback_providers[0]);
+    try std.testing.expectEqual(@as(usize, 1), rel.model_fallbacks.len);
+    try std.testing.expectEqualStrings("MiniMax-M3", rel.model_fallbacks[0].model);
+    try std.testing.expectEqual(@as(usize, 1), rel.model_fallbacks[0].fallbacks.len);
+}
+
+test "applyFallbackPolicy clears fallbacks for an explicit --model" {
+    var rel = testReliability();
+    try std.testing.expectEqual(FallbackDisableReason.explicit_model, applyFallbackPolicy(.{ .model_override = "MiniMax-M3" }, &rel).?);
+    try expectFallbacksCleared(rel);
+}
+
+test "applyFallbackPolicy clears fallbacks for an explicit --provider" {
+    var rel = testReliability();
+    try std.testing.expectEqual(FallbackDisableReason.explicit_model, applyFallbackPolicy(.{ .provider_override = "anthropic-custom:https://api.minimax.io/anthropic" }, &rel).?);
+    try expectFallbacksCleared(rel);
+}
+
+test "applyFallbackPolicy clears fallbacks for --provider with --model" {
+    var rel = testReliability();
+    try std.testing.expectEqual(FallbackDisableReason.explicit_model, applyFallbackPolicy(.{
+        .provider_override = "anthropic-custom:https://api.minimax.io/anthropic",
+        .model_override = "MiniMax-M3",
+    }, &rel).?);
+    try expectFallbacksCleared(rel);
+}
+
+test "applyFallbackPolicy clears fallbacks for --agent with an explicit --model" {
+    var rel = testReliability();
+    try std.testing.expectEqual(FallbackDisableReason.explicit_model, applyFallbackPolicy(.{ .agent_name = "writer", .model_override = "GLM-5.3" }, &rel).?);
+    try expectFallbacksCleared(rel);
+}
+
+test "applyFallbackPolicy keeps fallbacks for a named profile's own model" {
+    var rel = testReliability();
+    try std.testing.expect(applyFallbackPolicy(.{ .agent_name = "telegram" }, &rel) == null);
+    try expectFallbacksKept(rel);
+}
+
+test "applyFallbackPolicy keeps fallbacks without flags" {
+    var rel = testReliability();
+    try std.testing.expect(applyFallbackPolicy(.{ .message_arg = "hi" }, &rel) == null);
+    try expectFallbacksKept(rel);
+}
+
+test "applyFallbackPolicy reports nothing when no fallback is configured" {
+    var rel: config_types.ReliabilityConfig = .{};
+    try std.testing.expect(applyFallbackPolicy(.{ .model_override = "MiniMax-M3" }, &rel) == null);
+    // A model_fallbacks entry with no fallback refs is not a fallback either.
+    const empty_entries = [_]config_types.ModelFallbackEntry{.{ .model = "MiniMax-M3", .fallbacks = &.{} }};
+    rel.model_fallbacks = &empty_entries;
+    try std.testing.expect(applyFallbackPolicy(.{ .model_override = "MiniMax-M3" }, &rel) == null);
+}
+
+test "no-tools chain filter then explicit --model clears what the filter kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rel = testReliability();
+    const fbs = [_][]const u8{ "codex-cli", "openrouter" };
+    rel.fallback_providers = &fbs;
+    const chain = try filterNoToolsProviderChain(arena.allocator(), "anthropic-custom:https://api.minimax.io/anthropic", rel.fallback_providers, &.{}, rel.model_fallbacks);
+    rel.fallback_providers = chain.fallback_providers;
+    rel.model_fallbacks = chain.model_fallbacks;
+    try std.testing.expectEqual(@as(usize, 1), rel.fallback_providers.len);
+    const parsed: ParsedAgentArgs = .{ .message_arg = "hi", .no_tools = true, .model_override = "MiniMax-M3" };
+    try std.testing.expectEqual(FallbackDisableReason.explicit_model, applyFallbackPolicy(parsed, &rel).?);
+    try expectFallbacksCleared(rel);
+}
+
+test "writeFallbacksDisabledLine names the reason" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeFallbacksDisabledLine(&w, .explicit_model);
+    try std.testing.expectEqualStrings("nullclaw: fallbacks disabled (explicit --provider/--model)\n", w.buffered());
 }
 
 test "parseAgentArgs parses --reasoning-effort case-insensitively" {
