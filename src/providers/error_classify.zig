@@ -467,6 +467,12 @@ test "classifyKnownApiError treats each Chinese rate or quota term as rate limit
         "{\"error\":{\"code\":\"1303\",\"message\":\"您当前使用该API的频率过高\"}}",
         "{\"error\":{\"code\":\"1303\",\"message\":\"您目前使用該API的頻率過高\"}}",
         "{\"error\":{\"code\":\"1302\",\"message\":\"请求速率超过上限\"}}",
+        "{\"error\":{\"message\":\"请求频率超出限制\"}}",
+        "{\"error\":{\"message\":\"触发频率限制\"}}",
+        "{\"error\":{\"message\":\"請求頻率超出限制\"}}",
+        "{\"error\":{\"message\":\"觸發頻率限制\"}}",
+        "{\"error\":{\"message\":\"触发速率限制\"}}",
+        "{\"error\":{\"message\":\"已达速率上限\"}}",
     };
     for (bodies) |body| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
@@ -500,4 +506,49 @@ test "classifyKnownApiError does not treat auth or model errors as rate limited"
         defer parsed.deinit();
         try std.testing.expectEqual(ApiErrorKind.other, classifyKnownApiError(parsed.value.object).?);
     }
+}
+
+test "classifyKnownApiError does not treat frequency or rate nouns without a limit as rate limited" {
+    const bodies = [_][]const u8{
+        // frequency_penalty validation: 频率 is the parameter name, not a limit.
+        "{\"error\":{\"code\":\"1214\",\"message\":\"参数 frequency_penalty(频率惩罚) 必须在 [-2.0, 2.0] 之间\"}}",
+        "{\"error\":{\"code\":\"1214\",\"message\":\"音频采样速率不受支持\"}}",
+        "{\"error\":{\"message\":\"Invalid value for quota_project_id\",\"type\":\"invalid_request_error\"}}",
+    };
+    for (bodies) |body| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(ApiErrorKind.other, classifyKnownApiError(parsed.value.object).?);
+    }
+}
+
+test "classifyKnownApiError lets a context error that mentions quota stay a context error" {
+    const body =
+        \\{"error":{"message":"This model's maximum context length is 8192 tokens; see the quota docs","type":"invalid_request_error"}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(ApiErrorKind.context_exhausted, classifyKnownApiError(parsed.value.object).?);
+}
+
+test "classifyKnownApiError counts a bare quota or rate limit mention only with status 429 or a rate_limit type" {
+    const limited = [_][]const u8{
+        "{\"error\":{\"message\":\"quota\",\"code\":429}}",
+        "{\"error\":{\"message\":\"see rate limit docs\",\"type\":\"rate_limit_error\"}}",
+    };
+    for (limited) |body| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(ApiErrorKind.rate_limited, classifyKnownApiError(parsed.value.object).?);
+    }
+}
+
+test "isRateLimitedText needs a limit qualifier for quota and rate limit" {
+    try std.testing.expect(!text_helpers.isRateLimitedText("403 Forbidden. See Rate Limit Docs and quota settings."));
+    try std.testing.expect(text_helpers.isRateLimitedText("Rate limit exceeded for this key"));
+    try std.testing.expect(text_helpers.isRateLimitedText("You exceeded your current quota"));
+    try std.testing.expect(text_helpers.isRateLimitedText("insufficient_quota"));
+    try std.testing.expect(text_helpers.isRateLimitedText("Quota exhausted for project"));
+    try std.testing.expect(text_helpers.isRateLimitedText("Your quota is depleted"));
+    try std.testing.expect(text_helpers.isRateLimitedText("Project is out of quota"));
 }

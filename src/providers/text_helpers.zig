@@ -20,25 +20,54 @@ pub fn containsAsciiFold(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// Phrases that say a limit was hit, for the generic words "quota" and
+/// "rate limit" (alone they also appear in docs links, parameter names and
+/// settings pages).
+const limit_hit_qualifiers = [_][]const u8{ "exceed", "insufficient", "exhaust", "reached", "deplet", "out of" };
+
+/// Chinese usage-limit phrases (bigmodel and others say it only in Chinese,
+/// with codes like 1310 that are not 429). Bare 频率/速率 (frequency, rate)
+/// are not enough: they also name parameters such as frequency_penalty.
+const chinese_limit_phrases = [_][]const u8{
+    "使用上限",
+    "限额",
+    "限額",
+    "频率过高",
+    "频率超",
+    "频率限制",
+    "頻率過高",
+    "頻率超",
+    "頻率限制",
+    "速率超",
+    "速率限制",
+    "速率上限",
+};
+
+fn containsLimitHitQualifier(text: []const u8) bool {
+    for (limit_hit_qualifiers) |q| if (containsAsciiFold(text, q)) return true;
+    return false;
+}
+
 /// Returns true if `text` indicates a rate-limit or usage-quota error.
-/// Chinese providers (e.g. bigmodel) say it only in Chinese: 使用上限 (usage
-/// cap), 限额/限額 (quota), 频率/頻率 (request frequency), 速率 (rate).
+/// "quota" and "rate limit" count only with a limit-hit qualifier; a status
+/// 429 or an error type `rate_limit_error` is classified by the caller.
 pub fn isRateLimitedText(text: []const u8) bool {
     if (text.len == 0) return false;
     if (containsAsciiFold(text, "ratelimited") or
-        containsAsciiFold(text, "rate limit") or
+        containsAsciiFold(text, "rate limited") or
         containsAsciiFold(text, "rate_limit") or
         containsAsciiFold(text, "too many requests") or
-        containsAsciiFold(text, "throttle") or
-        containsAsciiFold(text, "quota") or
-        std.mem.indexOf(u8, text, "使用上限") != null or
-        std.mem.indexOf(u8, text, "限额") != null or
-        std.mem.indexOf(u8, text, "限額") != null or
-        std.mem.indexOf(u8, text, "频率") != null or
-        std.mem.indexOf(u8, text, "頻率") != null or
-        std.mem.indexOf(u8, text, "速率") != null)
+        containsAsciiFold(text, "throttle"))
     {
         return true;
+    }
+    if ((containsAsciiFold(text, "quota") or containsAsciiFold(text, "rate limit")) and
+        containsLimitHitQualifier(text))
+    {
+        return true;
+    }
+    for (chinese_limit_phrases) |phrase| {
+        if (std.mem.indexOf(u8, text, phrase) != null) return true;
     }
     return containsAsciiFold(text, "429") and
         (containsAsciiFold(text, "rate") or
