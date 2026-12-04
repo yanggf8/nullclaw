@@ -315,7 +315,10 @@ pub const KgMemory = struct {
 
         var iter = std.mem.tokenizeAny(u8, query, " \t\n\r");
         var first = true;
+        var n_terms: usize = 0;
         while (iter.next()) |word| {
+            if (n_terms >= root.query_expansion.MAX_RECALL_QUERY_TOKENS) break;
+            n_terms += 1;
             if (!first) {
                 try fts_query.appendSlice(allocator, " OR ");
             }
@@ -1407,4 +1410,29 @@ test "kg forget rolls back entity delete when cleanup fails" {
     const relation = try m.get(std.testing.allocator, "__kg:rel:a:knows:b");
     try std.testing.expect(relation != null);
     defer relation.?.deinit(std.testing.allocator);
+}
+
+test "kg buildFtsQuery caps terms at MAX_RECALL_QUERY_TOKENS" {
+    const allocator = std.testing.allocator;
+    const cap = root.query_expansion.MAX_RECALL_QUERY_TOKENS;
+    var q: std.ArrayListUnmanaged(u8) = .empty;
+    defer q.deinit(allocator);
+    for (0..cap + 36) |i| {
+        if (i > 0) try q.append(allocator, ' ');
+        const tok = try std.fmt.allocPrint(allocator, "w{d:0>3}", .{i});
+        defer allocator.free(tok);
+        try q.appendSlice(allocator, tok);
+    }
+    const fts = try KgMemory.buildFtsQuery(allocator, q.items);
+    defer allocator.free(fts);
+    try std.testing.expectEqual(cap, std.mem.count(u8, fts, "\"") / 2);
+    try std.testing.expect(std.mem.indexOf(u8, fts, "\"w063\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fts, "w064") == null);
+}
+
+test "kg buildFtsQuery short query unchanged" {
+    const allocator = std.testing.allocator;
+    const fts = try KgMemory.buildFtsQuery(allocator, "alpha beta");
+    defer allocator.free(fts);
+    try std.testing.expectEqualStrings("\"alpha\" OR \"beta\"", fts);
 }

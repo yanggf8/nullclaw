@@ -17,7 +17,7 @@ const DEFAULT_RECALL_LIMIT: usize = 5;
 /// Recall cost grows roughly quadratically with the token count, so a 50 KB
 /// prompt would otherwise spend minutes in memory search. Only the query is
 /// bounded; the full message still reaches the model and autosave.
-pub const MAX_RECALL_QUERY_BYTES: usize = 2048;
+pub const MAX_RECALL_QUERY_BYTES: usize = memory_mod.query_expansion.MAX_RECALL_QUERY_BYTES;
 const SCOPED_RECALL_CANDIDATE_LIMIT: usize = 64;
 const GLOBAL_RECALL_CANDIDATE_LIMIT: usize = 64;
 

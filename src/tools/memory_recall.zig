@@ -148,8 +148,9 @@ pub const MemoryRecallTool = struct {
     }
 
     pub fn execute(self: *MemoryRecallTool, allocator: std.mem.Allocator, args: JsonObjectMap) !ToolResult {
-        const query = root.getString(args, "query") orelse
+        const raw_query = root.getString(args, "query") orelse
             return ToolResult.fail("Missing 'query' parameter");
+        const query = mem_root.query_expansion.boundRecallQuery(raw_query);
         if (query.len == 0) return ToolResult.fail("'query' must not be empty");
 
         const limit_raw = root.getInt(args, "limit") orelse 5;
@@ -557,4 +558,48 @@ test "memory_recall respects explicit session scope" {
 
     try std.testing.expect(result.success);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "pickup.sister") == null);
+}
+
+test "memory_recall bounds the query handed to the backend" {
+    const Rec = struct {
+        max_len: usize = 0,
+        fn name(_: *anyopaque) []const u8 {
+            return "rec";
+        }
+        fn store(_: *anyopaque, _: []const u8, _: []const u8, _: mem_root.MemoryCategory, _: ?[]const u8) anyerror!void {}
+        fn recall(ptr: *anyopaque, alloc: std.mem.Allocator, query: []const u8, _: usize, _: ?[]const u8) anyerror![]MemoryEntry {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.max_len = @max(self.max_len, query.len);
+            return alloc.alloc(MemoryEntry, 0);
+        }
+        fn get(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?MemoryEntry {
+            return null;
+        }
+        fn list(_: *anyopaque, alloc: std.mem.Allocator, _: ?mem_root.MemoryCategory, _: ?[]const u8) anyerror![]MemoryEntry {
+            return alloc.alloc(MemoryEntry, 0);
+        }
+        fn forget(_: *anyopaque, _: []const u8) anyerror!bool {
+            return false;
+        }
+        fn count(_: *anyopaque) anyerror!usize {
+            return 0;
+        }
+        fn health(_: *anyopaque) bool {
+            return true;
+        }
+        fn deinit(_: *anyopaque) void {}
+        const vt = mem_root.Memory.VTable{ .name = name, .store = store, .recall = recall, .get = get, .list = list, .forget = forget, .count = count, .healthCheck = health, .deinit = deinit };
+    };
+    var rec = Rec{};
+    var mt = MemoryRecallTool{ .memory = .{ .ptr = &rec, .vtable = &Rec.vt } };
+    const t = mt.tool();
+
+    const long = "q" ** (mem_root.query_expansion.MAX_RECALL_QUERY_BYTES * 3);
+    const json = try std.fmt.allocPrint(std.testing.allocator, "{{\"query\": \"{s}\"}}", .{long});
+    defer std.testing.allocator.free(json);
+    const parsed = try root.parseTestArgs(json);
+    defer parsed.deinit();
+    const result = try t.execute(std.testing.allocator, parsed.value.object);
+    defer if (result.output.len > 0) std.testing.allocator.free(result.output);
+    try std.testing.expectEqual(mem_root.query_expansion.MAX_RECALL_QUERY_BYTES, rec.max_len);
 }

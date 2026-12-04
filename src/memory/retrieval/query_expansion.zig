@@ -7,6 +7,7 @@
 //! Example: "What was the decision about the database?" -> "decision database"
 
 const std = @import("std");
+const util = @import("../../util.zig");
 const Allocator = std.mem.Allocator;
 
 // ── Language ────────────────────────────────────────────────────────
@@ -45,6 +46,29 @@ pub const ExpandedQuery = struct {
 /// query, expanded FTS5 query) may carry. Defense in depth behind the byte cap
 /// applied by the agent's memory loader.
 pub const MAX_RECALL_QUERY_TOKENS: usize = 64;
+
+/// Upper bound on the byte length of a recall query at every shared entry point
+/// (MemoryRuntime.search, RetrievalEngine.search, the agent's memory loader).
+pub const MAX_RECALL_QUERY_BYTES: usize = 2048;
+
+/// Bound a recall query to MAX_RECALL_QUERY_BYTES, cut on a UTF-8 codepoint
+/// boundary. Borrows from `query`; shorter queries are returned unchanged.
+pub fn boundRecallQuery(query: []const u8) []const u8 {
+    return util.truncateUtf8(query, MAX_RECALL_QUERY_BYTES);
+}
+
+/// The prefix of `s` holding at most `max_tokens` whitespace-separated tokens.
+fn capWhitespaceTokens(s: []const u8, max_tokens: usize) []const u8 {
+    var it = std.mem.tokenizeAny(u8, s, " \t\n\r");
+    var n: usize = 0;
+    var end: usize = 0;
+    while (it.next()) |_| {
+        if (n >= max_tokens) break;
+        n += 1;
+        end = it.index;
+    }
+    return s[0..end];
+}
 
 /// Extract meaningful keywords and build an FTS5 query from a raw user query.
 pub fn expandQuery(allocator: Allocator, raw_query: []const u8) !ExpandedQuery {
@@ -111,7 +135,7 @@ pub fn expandQuery(allocator: Allocator, raw_query: []const u8) !ExpandedQuery {
 
     // Build FTS5 query
     const fts5 = if (filt_list.items.len == 0)
-        try allocator.dupe(u8, trimmed) // fallback to original
+        try allocator.dupe(u8, capWhitespaceTokens(trimmed, MAX_RECALL_QUERY_TOKENS)) // fallback to original, bounded
     else
         try buildFts5Query(allocator, filt_list.items);
     errdefer allocator.free(fts5);
@@ -1386,4 +1410,37 @@ test "buildFts5Query under the cap is unchanged" {
     const q = try buildFts5Query(allocator, &toks);
     defer allocator.free(q);
     try std.testing.expectEqualStrings("zig* memory", q);
+}
+
+fn countWhitespaceTokens(s: []const u8) usize {
+    var it = std.mem.tokenizeAny(u8, s, " \t\n\r");
+    var n: usize = 0;
+    while (it.next()) |_| n += 1;
+    return n;
+}
+
+test "expandQuery fallback is capped when every token is filtered out" {
+    const allocator = std.testing.allocator;
+    const inputs = [_][]const u8{ "the " ** 200, "a " ** 1024, "123 " ** 200 };
+    for (inputs) |input| {
+        var eq = try expandQuery(allocator, input);
+        defer eq.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), eq.filtered_tokens.len);
+        try std.testing.expectEqual(MAX_RECALL_QUERY_TOKENS, countWhitespaceTokens(eq.fts5_query));
+    }
+}
+
+test "expandQuery fallback below the cap is the trimmed original" {
+    const allocator = std.testing.allocator;
+    var eq = try expandQuery(allocator, "  the a  ");
+    defer eq.deinit(allocator);
+    try std.testing.expectEqualStrings("the a", eq.fts5_query);
+}
+
+test "boundRecallQuery cuts on a codepoint boundary and keeps short queries" {
+    try std.testing.expectEqualStrings("hello", boundRecallQuery("hello"));
+    const cjk = "中" ** 1000;
+    const q = boundRecallQuery(cjk);
+    try std.testing.expectEqual(@as(usize, 3 * 682), q.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(q));
 }

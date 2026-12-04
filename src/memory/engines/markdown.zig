@@ -620,7 +620,10 @@ pub const MarkdownMemory = struct {
         var keywords: std.ArrayList([]const u8) = .empty;
         defer keywords.deinit(allocator);
         var kw_iter = std.mem.tokenizeAny(u8, query_lower, " \t\n\r");
-        while (kw_iter.next()) |word| try keywords.append(allocator, word);
+        while (kw_iter.next()) |word| {
+            if (keywords.items.len >= root.query_expansion.MAX_RECALL_QUERY_TOKENS) break;
+            try keywords.append(allocator, word);
+        }
 
         if (keywords.items.len == 0) {
             for (all) |*e| @constCast(e).deinit(allocator);
@@ -1457,4 +1460,35 @@ test "markdown okf skips oversize file" {
     // The small concept survives; the oversize file is silently skipped.
     try std.testing.expectEqual(@as(usize, 1), recalled.len);
     try std.testing.expect(std.mem.indexOf(u8, recalled[0].content, "keepme") != null);
+}
+
+test "markdown recall caps keywords at MAX_RECALL_QUERY_TOKENS" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(base);
+
+    var mem = try MarkdownMemory.init(std.testing.allocator, base);
+    defer mem.deinit();
+    const m = mem.memory();
+    const cap = root.query_expansion.MAX_RECALL_QUERY_TOKENS;
+
+    try m.store("inside", "capw063 inside the cap", .core, null);
+    try m.store("outside", "capw064 outside the cap", .core, null);
+
+    var q: std.ArrayListUnmanaged(u8) = .empty;
+    defer q.deinit(std.testing.allocator);
+    for (0..cap + 36) |i| {
+        if (i > 0) try q.append(std.testing.allocator, ' ');
+        const tok = try std.fmt.allocPrint(std.testing.allocator, "capw{d:0>3}", .{i});
+        defer std.testing.allocator.free(tok);
+        try q.appendSlice(std.testing.allocator, tok);
+    }
+    const res = try m.recall(std.testing.allocator, q.items, 10, null);
+    defer {
+        for (res) |*e| e.deinit(std.testing.allocator);
+        std.testing.allocator.free(res);
+    }
+    try std.testing.expectEqual(@as(usize, 1), res.len);
+    try std.testing.expect(std.mem.indexOf(u8, res[0].content, "inside") != null);
 }
