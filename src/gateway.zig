@@ -7754,6 +7754,19 @@ fn probeGatewayAddressAvailable(addr: std_compat.net.Address) !void {
     return error.AddressInUse;
 }
 
+/// Probe and immediately acquire the final listener before gateway runtime
+/// initialization. The final listen remains authoritative for the unavoidable
+/// syscall-sized TOCTOU gap after the best-effort probe.
+fn listenGatewayAddress(addr: std_compat.net.Address, daemon_mode: bool) !std_compat.net.Server {
+    try probeGatewayAddressAvailable(addr);
+    return try addr.listen(.{
+        .reuse_address = true,
+        // Daemon/service shutdown needs the accept loop to observe the shared
+        // shutdown flag instead of blocking forever in accept().
+        .force_nonblocking = daemon_mode,
+    });
+}
+
 /// Run the HTTP gateway. Binds to host:port and serves HTTP requests.
 /// Endpoints: GET /health, GET /ready, GET /status, GET /doctor, POST /pair, POST /logout, POST /webhook, GET|POST /whatsapp, POST /telegram, POST /slack/events, POST /line, POST /lark, GET|POST /wechat, GET|POST /wecom, POST /qq, POST /max
 /// If config_ptr is null, loads config internally (for backward compatibility).
@@ -7769,6 +7782,42 @@ pub fn run(
     tunnel_url_opt: ?[]const u8,
 ) !void {
     health.markComponentOk("gateway");
+
+    // Bind before any gateway/runtime initialization so a port conflict is
+    // reported on an allocation-free path, and the probe-to-listen race stays
+    // syscall-sized. A public host is bound only after the bind policy below
+    // has accepted it, so a disallowed host never reaches DNS or a socket.
+    const daemon_mode = event_bus != null;
+    const public_bind = isPublicBindHost(host);
+    var server_opt: ?std_compat.net.Server = null;
+    if (!public_bind) {
+        const addr = try std_compat.net.Address.resolveIp(host, port);
+        server_opt = try listenGatewayAddress(addr, daemon_mode);
+    }
+    errdefer if (server_opt) |*server| server.deinit();
+
+    var owned_config: ?Config = null;
+    var config_opt: ?*const Config = null;
+    if (config_ptr) |cfg| {
+        config_opt = cfg;
+    } else {
+        owned_config = Config.load(allocator) catch null;
+        if (owned_config) |*c| {
+            config_opt = c;
+        }
+    }
+    defer if (owned_config) |*c| c.deinit();
+    const max_body = if (config_opt) |cfg| cfg.gateway.max_body_size_bytes else MAX_BODY_SIZE;
+    const request_timeout_secs = effectiveRequestReadTimeoutSecs(config_opt);
+    try ensureSafeGatewayBind(host, config_opt, tunnel_url_opt);
+    if (public_bind) {
+        const addr = try std_compat.net.Address.resolveIp(host, port);
+        server_opt = try listenGatewayAddress(addr, daemon_mode);
+    }
+
+    var server = server_opt.?;
+    server_opt = null;
+    defer server.deinit();
 
     var state = GatewayState.init(allocator);
     defer state.deinit();
@@ -7874,22 +7923,6 @@ pub fn run(
         if (g_state_ptr == &state) g_state_ptr = null;
         g_state_mutex.unlock();
     }
-
-    var owned_config: ?Config = null;
-    var config_opt: ?*const Config = null;
-    if (config_ptr) |cfg| {
-        config_opt = cfg;
-    } else {
-        owned_config = Config.load(allocator) catch null;
-        if (owned_config) |*c| {
-            config_opt = c;
-        }
-    }
-    defer if (owned_config) |*c| c.deinit();
-    const max_body = if (config_opt) |cfg| cfg.gateway.max_body_size_bytes else MAX_BODY_SIZE;
-    const request_timeout_secs = effectiveRequestReadTimeoutSecs(config_opt);
-    try ensureSafeGatewayBind(host, config_opt, tunnel_url_opt);
-    const public_bind = isPublicBindHost(host);
 
     // Provider runtime bundle (primary + reliability wrapper) must outlive the accept loop.
     // (from feat/cron-subagent: includes subagent_manager, sec_audit_log, cron_db paths)
@@ -8090,24 +8123,8 @@ pub fn run(
     // Cleanup for upstream lazy runtime (if initialized)
     defer if (local_agent_runtime_opt) |*runtime| runtime.deinit(allocator);
 
-    // Resolve the listen address
-    const addr = try std_compat.net.Address.resolveIp(host, port);
-    const daemon_mode = event_bus != null;
-
-    // Best-effort probe to detect if the port is already in use.
-    // A TOCTOU gap exists between probe and listen(), but listen() will still
-    // fail with AddressInUse if another process binds the port in that window.
-    try probeGatewayAddressAvailable(addr);
-
-    var server = try addr.listen(.{
-        .reuse_address = true,
-        // Daemon/service shutdown needs the accept loop to observe the shared
-        // shutdown flag instead of blocking forever in accept().
-        .force_nonblocking = daemon_mode,
-    });
-    defer server.deinit();
-
-    // Start the sequential job run queue worker only once the port is ours.
+    // Start the sequential job run queue worker only once the port is ours
+    // (the listener was acquired at the top of run()).
     // Its startup resets in_progress rows and then executes queued jobs from
     // the cron DB, so a gateway that fails to bind (e.g. AddressInUse because
     // another gateway is already serving that DB) must never start it.
@@ -8120,7 +8137,7 @@ pub fn run(
     defer state.stopRunQueue();
 
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std_compat.fs.File.stdout().writer(&stdout_buf);
+    var bw = std_compat.fs.File.stdout().writerStreaming(&stdout_buf);
     const stdout = &bw.interface;
     try stdout.print("Gateway listening on {s}:{d}\n", .{ host, port });
     try stdout.flush();
@@ -14152,6 +14169,30 @@ test "jsonWrapChallenge escapes malicious challenge value" {
 
 // ── Port conflict detection tests ─────────────────────────────────────
 
+test "listenGatewayAddress acquires final listener before initialization" {
+    // Windows Zig 0.16 socket reuse/exclusive-bind behavior can permit the
+    // second bind instead of reporting AddressInUse (see the probe test below).
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+
+    // Pick a free ephemeral port rather than probing port 0: a connect to
+    // 127.0.0.1:0 is not reliably refused everywhere (on some WSL2 hosts it
+    // sits in SYN-SENT until the test timeout).
+    const port = blk: {
+        const any_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
+        var scratch = try any_addr.listen(.{ .reuse_address = true });
+        defer scratch.deinit();
+        break :blk scratch.listen_address.in.getPort();
+    };
+    const test_addr = try std_compat.net.Address.resolveIp("127.0.0.1", port);
+    var listener = try listenGatewayAddress(test_addr, false);
+    defer listener.deinit();
+
+    // Regression: the final listener, not only the disposable probe, must be
+    // held before gateway runtime initialization starts.
+    try std.testing.expectEqual(port, listener.listen_address.in.getPort());
+    try std.testing.expectError(error.AddressInUse, probeGatewayAddressAvailable(listener.listen_address));
+}
+
 test "probeGatewayAddressAvailable returns AddressInUse when port is bound" {
     // Windows Zig 0.16 socket reuse/exclusive-bind behavior can permit another
     // listener instead of reporting AddressInUse; keep this runtime conflict
@@ -14226,6 +14267,59 @@ test "run returns AddressInUse when port is already bound" {
         defer if (requeued) |r| std.testing.allocator.free(r.job_id);
         try std.testing.expect(requeued == null);
     }
+}
+
+test "run returns AddressInUse before any gateway allocation" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    const test_env = @import("test_env.zig");
+
+    // Hermetic: keep any cron DB / config lookups away from the real ~/.nullclaw.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(base);
+    const nullclaw_home = try std_compat.fs.path.join(std.testing.allocator, &.{ base, ".nullclaw" });
+    defer std.testing.allocator.free(nullclaw_home);
+    var home_env = try test_env.EnvOverride.init(std.testing.allocator, "HOME", base);
+    defer home_env.restore();
+    var nullclaw_home_env = try test_env.EnvOverride.init(std.testing.allocator, "NULLCLAW_HOME", nullclaw_home);
+    defer nullclaw_home_env.restore();
+
+    const test_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
+    var listener = try test_addr.listen(.{ .reuse_address = false });
+    defer listener.deinit();
+    const bound_port = listener.listen_address.in.getPort();
+
+    var cfg = Config{
+        .workspace_dir = base,
+        .config_path = "/tmp/nullclaw-gateway-test/config.json",
+        .allocator = std.testing.allocator,
+    };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    failing.fail_index = failing.alloc_index;
+
+    // Regression: a conflict must be returned before any gateway/runtime
+    // allocation; otherwise this fail-first allocator would return OutOfMemory.
+    const result = run(failing.allocator(), "127.0.0.1", bound_port, &cfg, null, null);
+    try std.testing.expectError(error.AddressInUse, result);
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "run rejects unsafe public bind before address resolution" {
+    var cfg = Config{
+        .workspace_dir = "/tmp/nullclaw-gateway-test",
+        .config_path = "/tmp/nullclaw-gateway-test/config.json",
+        .allocator = std.testing.allocator,
+    };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    failing.fail_index = failing.alloc_index;
+
+    // Regression: deny-by-default policy must run before DNS, port probing, or
+    // gateway allocation for a non-loopback host.
+    const result = run(failing.allocator(), "example.com", 3000, &cfg, null, null);
+    try std.testing.expectError(error.PublicBindRequiresTunnel, result);
+    // OOM swallowed by a `catch null` would still mark an induced failure.
+    try std.testing.expect(!failing.has_induced_failure);
 }
 
 test "handleCronRun rejects non-POST" {

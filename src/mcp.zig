@@ -4,6 +4,7 @@
 //! the standard Tool vtable so the agent can call them like any built-in tool.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const std_compat = @import("compat");
 const tools_mod = @import("tools/root.zig");
 const config_mod = @import("config.zig");
@@ -18,6 +19,15 @@ const verbose = @import("verbose.zig");
 const Allocator = std.mem.Allocator;
 
 const log = std.log.scoped(.mcp);
+
+extern "kernel32" fn PeekNamedPipe(
+    pipe: std.os.windows.HANDLE,
+    buffer: ?*anyopaque,
+    buffer_size: std.os.windows.DWORD,
+    bytes_read: ?*std.os.windows.DWORD,
+    total_bytes_avail: ?*std.os.windows.DWORD,
+    bytes_left_this_message: ?*std.os.windows.DWORD,
+) callconv(.winapi) std.os.windows.BOOL;
 
 pub const McpServerConfig = config_mod.McpServerConfig;
 
@@ -39,6 +49,11 @@ pub const McpServer = struct {
     http_client: ?http_util.ProxyHttpClient,
     next_id: u32,
     mcp_session_id: ?[]u8,
+    /// True once the initialize handshake completed; cleared by `deinit`.
+    connected: bool = false,
+    /// Set when a request timeout tore down a connected stdio child, so the
+    /// next request re-spawns it once instead of failing with `NoStdin`.
+    needs_reconnect: bool = false,
 
     pub fn init(allocator: Allocator, config: McpServerConfig) McpServer {
         return .{
@@ -82,6 +97,20 @@ pub const McpServer = struct {
 
         // Send initialized notification (no id, no response expected)
         try self.sendNotification("notifications/initialized", null);
+        self.connected = true;
+    }
+
+    /// Re-spawn a stdio child that an earlier timeout terminated and redo the
+    /// handshake. The flag is cleared first, so one request makes at most one
+    /// attempt; a failed attempt leaves the flag set for the next request.
+    fn reconnectStdio(self: *McpServer) anyerror!void {
+        self.needs_reconnect = false;
+        log.warn("MCP server '{s}': previous request timed out, reconnecting", .{self.name});
+        self.connect() catch |err| {
+            self.terminateChild(process_util.timeout_term_grace_ns);
+            self.needs_reconnect = true;
+            return err;
+        };
     }
 
     fn connectStdio(self: *McpServer) !void {
@@ -97,6 +126,14 @@ pub const McpServer = struct {
         child.stdin_behavior = .Pipe;
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Pipe;
+        // Put launchers and their descendants in one group so a timed-out MCP
+        // request cannot strand wrappers such as flock, ssh, or npx. Unlike
+        // `process_util.isolateProcessGroup` (which skips isolation when our
+        // stdin is a TTY, for interactive cron/skill children), an MCP server's
+        // stdin is always a pipe, so isolate unconditionally.
+        if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+            child.pgid = 0;
+        }
 
         // Build environment: inherit parent + config overrides
         var env = std_compat.process.EnvMap.init(self.allocator);
@@ -159,6 +196,8 @@ pub const McpServer = struct {
     }
 
     pub fn deinit(self: *McpServer) void {
+        self.connected = false;
+        self.needs_reconnect = false;
         if (self.http_client) |*client| {
             client.deinit();
             self.http_client = null;
@@ -167,20 +206,17 @@ pub const McpServer = struct {
             self.allocator.free(sid);
             self.mcp_session_id = null;
         }
-        if (self.child) |*child| {
-            // Close stdin to signal the server to exit
-            if (child.stdin) |stdin| {
-                stdin.close();
-                child.stdin = null;
-            }
-            process_util.stopChild(child, process_util.shutdown_term_grace_ns);
-        }
-        self.child = null;
+        self.terminateChild(process_util.shutdown_term_grace_ns);
     }
 
     // ── Internal I/O ────────────────────────────────────────────
 
     fn sendRequest(self: *McpServer, allocator: Allocator, method: []const u8, params: ?[]const u8) ![]const u8 {
+        // Revive before taking an id, so the re-handshake's `initialize` goes
+        // out with a lower id than this request and ids stay increasing.
+        if (!McpServerConfig.isHttpTransport(self.config.transport) and
+            self.child == null and self.needs_reconnect) try self.reconnectStdio();
+
         const id = self.next_id;
         self.next_id += 1;
 
@@ -214,10 +250,17 @@ pub const McpServer = struct {
             return normalized;
         }
 
-        const stdin = self.child.?.stdin orelse return error.NoStdin;
+        const stdin = (if (self.child) |child| child.stdin else null) orelse return error.NoStdin;
         try stdin.writeAll(msg);
 
-        return try self.readLine(allocator);
+        return self.readLine(allocator) catch |err| {
+            if (err == error.Timeout) {
+                self.terminateChild(process_util.timeout_term_grace_ns);
+                // Only a server that finished its handshake is worth reviving.
+                self.needs_reconnect = self.connected;
+            }
+            return err;
+        };
     }
 
     fn sendNotification(self: *McpServer, method: []const u8, params: ?[]const u8) !void {
@@ -242,7 +285,7 @@ pub const McpServer = struct {
             return;
         }
 
-        const stdin = self.child.?.stdin orelse return error.NoStdin;
+        const stdin = (if (self.child) |child| child.stdin else null) orelse return error.NoStdin;
         try stdin.writeAll(msg);
     }
 
@@ -330,8 +373,10 @@ pub const McpServer = struct {
         var line_buf: std.ArrayList(u8) = .empty;
         errdefer line_buf.deinit(allocator);
         var byte: [1]u8 = undefined;
-        const stdout = self.child.?.stdout orelse return error.NoStdout;
+        const stdout = (if (self.child) |child| child.stdout else null) orelse return error.NoStdout;
+        const started_at_ns = std_compat.time.monotonicNanoTimestamp();
         while (true) {
+            try waitForReadable(stdout, started_at_ns, self.config.timeout_ms);
             const n = stdout.read(&byte) catch return error.ReadFailed;
             if (n == 0) return error.EndOfStream;
             if (byte[0] == '\n') break;
@@ -341,6 +386,58 @@ pub const McpServer = struct {
         }
         if (line_buf.items.len == 0) return error.EmptyLine;
         return line_buf.toOwnedSlice(allocator);
+    }
+
+    /// Close stdin, stop the child together with its process group, and forget it.
+    fn terminateChild(self: *McpServer, grace_ns: u64) void {
+        if (self.child) |*child| {
+            // Close stdin to signal the server to exit
+            if (child.stdin) |stdin| {
+                stdin.close();
+                child.stdin = null;
+            }
+            process_util.stopChild(child, grace_ns);
+        }
+        self.child = null;
+    }
+
+    /// Block until `stdout` has data (or EOF), failing with `error.Timeout`
+    /// once `timeout_ms` has elapsed since `started_at_ns`.
+    fn waitForReadable(stdout: std_compat.fs.File, started_at_ns: i128, timeout_ms: u32) !void {
+        while (true) {
+            const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - started_at_ns;
+            const timeout_ns = @as(i128, timeout_ms) * std.time.ns_per_ms;
+            if (elapsed_ns >= timeout_ns) return error.Timeout;
+
+            const remaining_ns: u64 = @intCast(timeout_ns - elapsed_ns);
+            const remaining_ms: u32 = @intCast(@min(
+                @as(u64, std.math.maxInt(u32)),
+                @divFloor(remaining_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms),
+            ));
+
+            if (comptime builtin.os.tag == .windows) {
+                var available: std.os.windows.DWORD = 0;
+                if (!PeekNamedPipe(stdout.handle, null, 0, null, &available, null).toBool()) {
+                    return error.EndOfStream;
+                }
+                if (available > 0) return;
+                std_compat.thread.sleep(@as(u64, @min(remaining_ms, 10)) * std.time.ns_per_ms);
+            } else if (comptime builtin.os.tag == .wasi) {
+                return error.UnsupportedOperation;
+            } else {
+                var poll_fds = [_]std.posix.pollfd{.{
+                    .fd = stdout.handle,
+                    .events = std.posix.POLL.IN | std.posix.POLL.HUP,
+                    .revents = 0,
+                }};
+                const poll_ms: i32 = @intCast(@min(remaining_ms, std.math.maxInt(i32)));
+                const ready = std.posix.poll(&poll_fds, poll_ms) catch return error.ReadFailed;
+                if (ready == 0) return error.Timeout;
+                const revents = poll_fds[0].revents;
+                if (revents & (std.posix.POLL.IN | std.posix.POLL.HUP) != 0) return;
+                if (revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) return error.ReadFailed;
+            }
+        }
     }
 };
 
@@ -518,6 +615,7 @@ pub fn initMcpTools(allocator: Allocator, configs: []const McpServerConfig) ![]t
 
         server.connect() catch |err| {
             log.err("MCP server '{s}': connect failed: {}", .{ cfg.name, err });
+            server.deinit();
             allocator.destroy(server);
             continue;
         };
@@ -645,6 +743,170 @@ test "McpServer connectStdio deinit frees env map after spawn" {
     // Regression: connectStdio used to leak its EnvMap when stdio servers had env overrides.
     try server.connectStdio();
     try std.testing.expect(server.child != null);
+}
+
+test "McpServer stdio request timeout terminates blocked child" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var server = McpServer.init(std.testing.allocator, .{
+        .name = "blocked",
+        .transport = "stdio",
+        .command = "sh",
+        .args = &.{ "-c", "sleep 1" },
+        .timeout_ms = 20,
+    });
+    defer server.deinit();
+
+    try std.testing.expectError(error.Timeout, server.connect());
+    try std.testing.expect(server.child == null);
+    // The stopped server must refuse later requests instead of unwrapping the
+    // cleared child.
+    try std.testing.expectError(error.NoStdin, server.listTools());
+}
+
+/// Fake stdio MCP server: answers the handshake, then on its FIRST spawn
+/// stalls the next request (leaving a `sleep` descendant whose pid is written
+/// to `$1/pid`), and on later spawns answers it with an empty tool list.
+/// The first spawn does all its side effects before replying to `initialize`,
+/// so they are done by the time `connect()` returns and no request timeout
+/// can race them. A revived spawn records the `initialize` and the following
+/// request line, in wire order, to `$1/wire`.
+const fake_stalling_mcp_script =
+    \\if [ -e "$1/second" ]; then
+    \\  read l
+    \\  echo "$l" > "$1/wire"
+    \\  echo '{"jsonrpc":"2.0","id":3,"result":{"protocolVersion":"2024-11-05"}}'
+    \\  read l
+    \\  read l
+    \\  echo "$l" >> "$1/wire"
+    \\  echo '{"jsonrpc":"2.0","id":4,"result":{"tools":[]}}'
+    \\  sleep 30
+    \\else
+    \\  touch "$1/second"
+    \\  sleep 30 &
+    \\  echo $! > "$1/pid"
+    \\  read l
+    \\  echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}'
+    \\  read l
+    \\  read l
+    \\  wait
+    \\fi
+;
+
+fn expectPidGone(pid: std.posix.pid_t) !void {
+    var waited_ms: u32 = 0;
+    while (waited_ms < 3000) : (waited_ms += 20) {
+        // A killed orphan can linger as a zombie until init reaps it; that is
+        // dead for our purposes.
+        if (process_util.processExitedOrZombie(pid)) return;
+        std_compat.thread.sleep(20 * std.time.ns_per_ms);
+    }
+    return error.DescendantStillAlive;
+}
+
+fn readDescendantPid(allocator: Allocator, dir: []const u8) !std.posix.pid_t {
+    const pid_path = try std.fmt.allocPrint(allocator, "{s}/pid", .{dir});
+    defer allocator.free(pid_path);
+    const file = try std_compat.fs.openFileAbsolute(pid_path, .{});
+    defer file.close();
+    var buf: [32]u8 = undefined;
+    const n = try file.readAll(&buf);
+    return try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, buf[0..n], " \r\n"), 10);
+}
+
+test "McpServer stdio server revives after a request timeout" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+
+    var server = McpServer.init(std.testing.allocator, .{
+        .name = "flaky",
+        .transport = "stdio",
+        .command = "sh",
+        .args = &.{ "-c", fake_stalling_mcp_script, "sh", dir },
+        .timeout_ms = 400,
+    });
+    defer server.deinit();
+
+    try server.connect();
+    // First request stalls: the child is torn down.
+    try std.testing.expectError(error.Timeout, server.listTools());
+    try std.testing.expect(server.child == null);
+    // The next request transparently re-spawns, re-handshakes and succeeds.
+    const defs = try server.listTools();
+    defer std.testing.allocator.free(defs);
+    try std.testing.expectEqual(@as(usize, 0), defs.len);
+    try std.testing.expect(server.child != null);
+    try std.testing.expect(!server.needs_reconnect);
+
+    // Regression: the revived request must not reuse an id taken before the
+    // re-handshake, or the new server sees ids go backwards.
+    const wire_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/wire", .{dir});
+    defer std.testing.allocator.free(wire_path);
+    const wire_file = try std_compat.fs.openFileAbsolute(wire_path, .{});
+    defer wire_file.close();
+    var wire_buf: [1024]u8 = undefined;
+    const wire_len = try wire_file.readAll(&wire_buf);
+    var lines = std.mem.tokenizeScalar(u8, wire_buf[0..wire_len], '\n');
+    var ids: [2]i64 = undefined;
+    for (&ids, [_][]const u8{ "initialize", "tools/list" }) |*id, method| {
+        const line = lines.next() orelse return error.MissingWireLine;
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(method, parsed.value.object.get("method").?.string);
+        id.* = parsed.value.object.get("id").?.integer;
+    }
+    try std.testing.expect(ids[0] < ids[1]);
+}
+
+test "McpServer stdio server is not resurrected after deinit" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+
+    var server = McpServer.init(std.testing.allocator, .{
+        .name = "closed",
+        .transport = "stdio",
+        .command = "sh",
+        .args = &.{ "-c", fake_stalling_mcp_script, "sh", dir },
+        .timeout_ms = 400,
+    });
+    // deinit is idempotent; the defer only matters when an expectation fails.
+    defer server.deinit();
+    try server.connect();
+    try std.testing.expectError(error.Timeout, server.listTools());
+    server.deinit();
+    try std.testing.expectError(error.NoStdin, server.listTools());
+    try std.testing.expect(server.child == null);
+}
+
+test "McpServer stdio timeout kills the whole process group" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+
+    var server = McpServer.init(std.testing.allocator, .{
+        .name = "group",
+        .transport = "stdio",
+        .command = "sh",
+        .args = &.{ "-c", fake_stalling_mcp_script, "sh", dir },
+        .timeout_ms = 400,
+    });
+    defer server.deinit();
+
+    try server.connect();
+    try std.testing.expectError(error.Timeout, server.listTools());
+    const pid = try readDescendantPid(std.testing.allocator, dir);
+    try expectPidGone(pid);
 }
 
 test "McpServer sendRequest requires http client for http transport" {

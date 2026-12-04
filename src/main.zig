@@ -265,7 +265,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn printVersion() void {
     var buf: [256]u8 = undefined;
-    var bw = std_compat.fs.File.stdout().writer(&buf);
+    var bw = std_compat.fs.File.stdout().writerStreaming(&buf);
     bw.interface.print("nullclaw {s}\n", .{yc.version.string}) catch return;
     bw.interface.flush() catch return;
 }
@@ -3518,7 +3518,7 @@ fn writeMemoryExportJsonlStdout(
     options: MemoryExportOptions,
 ) !void {
     var stdout_buf: [4096]u8 = undefined;
-    var bw = std_compat.fs.File.stdout().writer(&stdout_buf);
+    var bw = std_compat.fs.File.stdout().writerStreaming(&stdout_buf);
     try writeMemoryExportJsonlStream(allocator, &bw.interface, mem, options);
     try bw.interface.flush();
 }
@@ -3808,7 +3808,7 @@ fn writeMemoryEntryJsonWithUtilityLine(entry: yc.memory.MemoryEntry, mem: yc.mem
 
 fn writeMemoryEntryUtilityTextLine(entry: yc.memory.MemoryEntry, mem: yc.memory.Memory) void {
     var buf: [256]u8 = undefined;
-    var bw = std_compat.fs.File.stderr().writer(&buf);
+    var bw = std_compat.fs.File.stderr().writerStreaming(&buf);
     appendMemoryEntryUtilityText(&bw.interface, entry, mem) catch {
         std_compat.process.exit(1);
     };
@@ -4237,7 +4237,7 @@ fn runMemory(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
 
         if (json_mode) {
             var buf: [65536]u8 = undefined;
-            var bw = std_compat.fs.File.stdout().writer(&buf);
+            var bw = std_compat.fs.File.stdout().writerStreaming(&buf);
             const out = &bw.interface;
             if (show_age) {
                 out.writeAll("[") catch return;

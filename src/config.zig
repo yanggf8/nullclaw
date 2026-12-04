@@ -1676,13 +1676,15 @@ pub const Config = struct {
             if (!config_types.McpServerConfig.isValidTransport(mcp_cfg.transport)) {
                 return ValidationError.InvalidMcpTransport;
             }
+            // Every transport enforces the per-request timeout, and a 0 ms
+            // timeout would kill a stdio server on its first request.
+            if (mcp_cfg.timeout_ms == 0 or mcp_cfg.timeout_ms > 600_000) {
+                return ValidationError.InvalidMcpTimeoutMs;
+            }
             if (config_types.McpServerConfig.isHttpTransport(mcp_cfg.transport)) {
                 const mcp_url = mcp_cfg.url orelse return ValidationError.MissingMcpHttpUrl;
                 if (!config_types.McpServerConfig.isValidHttpUrl(mcp_url)) {
                     return ValidationError.InvalidMcpHttpUrl;
-                }
-                if (mcp_cfg.timeout_ms == 0 or mcp_cfg.timeout_ms > 600_000) {
-                    return ValidationError.InvalidMcpTimeoutMs;
                 }
                 for (mcp_cfg.headers) |entry| {
                     if (!config_types.McpServerConfig.isValidHeaderName(entry.key) or
@@ -3632,6 +3634,25 @@ test "validation rejects mcp http transport with invalid timeout_ms" {
         .allocator = std.testing.allocator,
         .mcp_servers = &mcp_servers,
     };
+    try std.testing.expectError(Config.ValidationError.InvalidMcpTimeoutMs, cfg.validate());
+}
+
+test "validation rejects mcp stdio transport with invalid timeout_ms" {
+    const mcp_servers = [_]McpServerConfig{
+        .{ .name = "local", .transport = "stdio", .command = "npx", .timeout_ms = 0 },
+    };
+    var cfg = Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .default_model = "x",
+        .allocator = std.testing.allocator,
+        .mcp_servers = &mcp_servers,
+    };
+    try std.testing.expectError(Config.ValidationError.InvalidMcpTimeoutMs, cfg.validate());
+    const too_big = [_]McpServerConfig{
+        .{ .name = "local", .transport = "stdio", .command = "npx", .timeout_ms = 600_001 },
+    };
+    cfg.mcp_servers = &too_big;
     try std.testing.expectError(Config.ValidationError.InvalidMcpTimeoutMs, cfg.validate());
 }
 

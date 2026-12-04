@@ -89,6 +89,14 @@ const CliExecutionContext = struct {
     }
 };
 
+/// Buffered writer `run` uses for the trailing newline and usage line on
+/// stdout. It shares the fd with the live streaming callback (direct appending
+/// writes), so it must be a streaming writer: a positional one would pwrite at
+/// offset 0 and clobber the already-streamed reply on a pipe or file.
+fn replyWriter(out: std_compat.fs.File, buf: []u8) std_compat.fs.File.Writer {
+    return out.writerStreaming(buf);
+}
+
 fn shouldPrintTurnResponse(supports_streaming: bool, emitted_text: bool) bool {
     return !supports_streaming or !emitted_text;
 }
@@ -900,7 +908,7 @@ fn runWithConfig(allocator: std.mem.Allocator, cfg: *Config, args: []const [:0]c
     // reply on a pipe/file. Streaming/append keeps both writers coherent on
     // the one kernel fd offset (and is what a TTY's Unseekable fallback
     // reached anyway).
-    var bw = std_compat.fs.File.stdout().writerStreaming(&out_buf);
+    var bw = replyWriter(std_compat.fs.File.stdout(), &out_buf);
     const w = &bw.interface;
 
     const message_arg = parsed_args.message_arg;
@@ -1865,6 +1873,58 @@ test "activeCliProvider uses returned holder storage for named agents" {
 test "shouldPrintTurnResponse prints fallback when streaming emits no text" {
     try std.testing.expect(shouldPrintTurnResponse(true, false));
     try std.testing.expect(shouldPrintTurnResponse(false, false));
+}
+
+test "piped agent stdout appends the reply instead of overwriting offset zero" {
+    // Regression: the streamed reply and the trailing newline reach stdout
+    // through two writers -- cliStreamSinkCallback's direct File.writeAll and
+    // run()'s buffered streaming writer. Both must append; a positional writer
+    // pwrites at offset 0, which on macOS lands in the pipe and turned a
+    // streamed "pong" into "\nong".
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    switch (std.c.errno(std.c.pipe(&fds))) {
+        .SUCCESS => {},
+        else => return error.PipeFailed,
+    }
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    const out = std_compat.fs.File{
+        .handle = fds[1],
+        .flags = .{ .nonblocking = false },
+    };
+
+    var out_buf: [64]u8 = undefined;
+    var bw = replyWriter(out, &out_buf);
+    try out.writeAll("pong");
+    try bw.interface.writeAll("\n");
+    try bw.interface.flush();
+
+    var got: [8]u8 = undefined;
+    const n = try std.posix.read(fds[0], &got);
+    try std.testing.expectEqualStrings("pong\n", got[0..n]);
+}
+
+test "redirected agent stdout appends the reply instead of overwriting offset zero" {
+    // Same two-writer sequence with stdout redirected to a regular file, where
+    // Linux also honours a positional writer's offset 0: the trailing newline
+    // must land after the streamed reply, not on top of its first byte.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try std_compat.fs.Dir.wrap(tmp.dir).createFile("stdout.txt", .{ .read = true });
+    defer out.close();
+
+    var out_buf: [64]u8 = undefined;
+    var bw = replyWriter(out, &out_buf);
+    try out.writeAll("pong");
+    try bw.interface.writeAll("\n");
+    try bw.interface.flush();
+
+    try out.seekTo(0);
+    var got: [8]u8 = undefined;
+    const n = try out.read(&got);
+    try std.testing.expectEqualStrings("pong\n", got[0..n]);
 }
 
 test "shouldPrintTurnResponse suppresses duplicate output after streamed text" {

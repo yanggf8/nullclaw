@@ -368,7 +368,7 @@ pub fn run(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
     const model = cfg.default_model orelse return error.NoDefaultModel;
 
     var buf: [8192]u8 = undefined;
-    var bw = std_compat.fs.File.stdout().writer(&buf);
+    var bw = std_compat.fs.File.stdout().writerStreaming(&buf);
     const w = &bw.interface;
 
     if (provider.chatWithSystem(

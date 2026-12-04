@@ -4422,9 +4422,16 @@ pub fn cliListJobs(allocator: std.mem.Allocator, limit: usize, json_out: bool, f
     }
     defer if (jobs_to_print_owned) allocator.free(jobs_to_print);
 
+    try printWeeklyTableToFile(allocator, jobs_to_print, std_compat.time.timestamp(), stdout);
+}
+
+/// Render the weekly table to `out` through a streaming writer: it appends at
+/// the fd's current offset, so it cannot clobber text already written to a
+/// redirected (regular-file) stdout the way a positional writer would.
+fn printWeeklyTableToFile(allocator: std.mem.Allocator, jobs: []const CronJob, now: i64, out: std_compat.fs.File) !void {
     var out_buf: [4096]u8 = undefined;
-    var bw = stdout.writer(&out_buf);
-    try printWeeklyTable(allocator, jobs_to_print, std_compat.time.timestamp(), &bw.interface);
+    var bw = out.writerStreaming(&out_buf);
+    try printWeeklyTable(allocator, jobs, now, &bw.interface);
     // Flush is mandatory — without it, output that fits entirely in the 4 KiB
     // buffer (e.g. a filtered list of <30 fires) is never written to stdout.
     // The unfiltered case happens to flush mid-write because 32 jobs × ~3 fires
@@ -4585,7 +4592,7 @@ pub fn cliSchedule(allocator: std.mem.Allocator, hours: u32, show_all: bool, sho
 
     if (show_all) {
         var out_buf: [4096]u8 = undefined;
-        var bw = std_compat.fs.File.stdout().writer(&out_buf);
+        var bw = std_compat.fs.File.stdout().writerStreaming(&out_buf);
         try printWeeklyTable(allocator, all_jobs, now, &bw.interface);
         try bw.interface.flush();
         return;
@@ -6926,7 +6933,7 @@ pub fn cliTraceJob(
 
     var out_buf: [4096]u8 = undefined;
     const stdout = std_compat.fs.File.stdout();
-    var bw = stdout.writer(&out_buf);
+    var bw = stdout.writerStreaming(&out_buf);
     try writeTraceForPath(allocator, trace_path, job_id_prefix, event_substring, limit, &bw.interface);
     try bw.interface.flush();
 }
@@ -13109,6 +13116,22 @@ test "human-path filter: dbListFilteredJobIds + selectCronJobsByIds returns matc
     try std.testing.expect(std.mem.indexOf(u8, rendered, "oilcon") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "tz:") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "last:") != null);
+}
+
+test "printWeeklyTableToFile appends after earlier writes on a regular-file stdout" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = @import("compat").fs.Dir.wrap(tmp.dir);
+    const file = try dir.createFile("out.txt", .{ .read = true });
+    defer file.close();
+
+    // cliList writes the "Filter:" header with plain writeAll before the table.
+    try file.writeAll("Filter: none\n");
+    try printWeeklyTableToFile(std.testing.allocator, &.{}, 1_700_000_000, file);
+
+    const content = try dir.readFileAlloc(std.testing.allocator, "out.txt", 1 << 16);
+    defer std.testing.allocator.free(content);
+    try std.testing.expect(std.mem.startsWith(u8, content, "Filter: none\nWeekly schedule (0 fires"));
 }
 
 test "writeTraceForPath filters by job_id prefix, event substring, and limit" {

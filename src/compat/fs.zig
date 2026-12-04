@@ -565,3 +565,26 @@ fn resolveArg0FallbackAllocForTest(allocator: Allocator, arg0: []const u8, env_p
 
     return error.FileNotFound;
 }
+
+// Regression: independently constructed output writers must share the
+// descriptor position when stdout/stderr is redirected to a regular file.
+test "streaming writers preserve interleaved redirected output" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try Dir.wrap(tmp.dir).createFile("output.txt", .{ .read = true });
+    defer file.close();
+    var outer_buf: [16]u8 = undefined;
+    var outer = file.writerStreaming(&outer_buf);
+    try outer.interface.writeAll("prefix:");
+    try outer.interface.flush();
+    var inner_buf: [16]u8 = undefined;
+    var inner = file.writerStreaming(&inner_buf);
+    try inner.interface.writeAll("pong");
+    try inner.interface.flush();
+    try outer.interface.writeByte('\n');
+    try outer.interface.flush();
+    try file.seekTo(0);
+    var got: [32]u8 = undefined;
+    const count = try file.read(&got);
+    try std.testing.expectEqualStrings("prefix:pong\n", got[0..count]);
+}
