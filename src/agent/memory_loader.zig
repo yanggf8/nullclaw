@@ -13,6 +13,11 @@ const MemoryRuntime = memory_mod.MemoryRuntime;
 
 /// Default number of memory entries to recall per query.
 const DEFAULT_RECALL_LIMIT: usize = 5;
+/// Upper bound on the bytes of the user message used as a recall query.
+/// Recall cost grows roughly quadratically with the token count, so a 50 KB
+/// prompt would otherwise spend minutes in memory search. Only the query is
+/// bounded; the full message still reaches the model and autosave.
+pub const MAX_RECALL_QUERY_BYTES: usize = memory_mod.query_expansion.MAX_RECALL_QUERY_BYTES;
 const SCOPED_RECALL_CANDIDATE_LIMIT: usize = 64;
 const GLOBAL_RECALL_CANDIDATE_LIMIT: usize = 64;
 
@@ -109,6 +114,12 @@ fn sanitizeMemoryText(allocator: std.mem.Allocator, text: []const u8) ![]const u
     return parsed.cleaned_text;
 }
 
+/// Bound a user message to a recall query: the first MAX_RECALL_QUERY_BYTES
+/// bytes, cut on a UTF-8 codepoint boundary. Borrows from `user_message`.
+pub fn recallQuery(user_message: []const u8) []const u8 {
+    return util.truncateUtf8(user_message, MAX_RECALL_QUERY_BYTES);
+}
+
 /// Build a memory context preamble by searching stored memories.
 ///
 /// Returns a formatted string like:
@@ -125,7 +136,8 @@ pub fn loadContext(
     user_message: []const u8,
     session_id: ?[]const u8,
 ) ![]const u8 {
-    const scoped_entries = mem.recall(allocator, user_message, SCOPED_RECALL_CANDIDATE_LIMIT, session_id) catch {
+    const query = recallQuery(user_message);
+    const scoped_entries = mem.recall(allocator, query, SCOPED_RECALL_CANDIDATE_LIMIT, session_id) catch {
         return try allocator.dupe(u8, "");
     };
     defer memory_mod.freeEntries(allocator, scoped_entries);
@@ -165,7 +177,7 @@ pub fn loadContext(
     if (appended < DEFAULT_RECALL_LIMIT and buf.items.len < MAX_CONTEXT_BYTES and session_id != null) {
         // When scoped recall is enabled, also include global (session_id = null)
         // memory so long-term facts from memory_store remain visible in session chats.
-        const global_entries = mem.recall(allocator, user_message, GLOBAL_RECALL_CANDIDATE_LIMIT, null) catch null;
+        const global_entries = mem.recall(allocator, query, GLOBAL_RECALL_CANDIDATE_LIMIT, null) catch null;
         defer if (global_entries) |entries| memory_mod.freeEntries(allocator, entries);
 
         if (global_entries) |entries| {
@@ -206,7 +218,8 @@ pub fn loadContextWithRuntime(
     user_message: []const u8,
     session_id: ?[]const u8,
 ) ![]const u8 {
-    const scoped_candidates = rt.search(allocator, user_message, SCOPED_RECALL_CANDIDATE_LIMIT, session_id) catch {
+    const query = recallQuery(user_message);
+    const scoped_candidates = rt.search(allocator, query, SCOPED_RECALL_CANDIDATE_LIMIT, session_id) catch {
         return try allocator.dupe(u8, "");
     };
     defer memory_mod.retrieval.freeCandidates(allocator, scoped_candidates);
@@ -218,7 +231,7 @@ pub fn loadContextWithRuntime(
 
     var scoped_fallback_entries: ?[]MemoryEntry = null;
     if (scoped_candidates.len < SCOPED_RECALL_CANDIDATE_LIMIT) {
-        scoped_fallback_entries = rt.memory.recall(allocator, user_message, SCOPED_RECALL_CANDIDATE_LIMIT, session_id) catch null;
+        scoped_fallback_entries = rt.memory.recall(allocator, query, SCOPED_RECALL_CANDIDATE_LIMIT, session_id) catch null;
     }
     defer if (scoped_fallback_entries) |entries| memory_mod.freeEntries(allocator, entries);
 
@@ -276,7 +289,7 @@ pub fn loadContextWithRuntime(
     }
 
     if (appended < DEFAULT_RECALL_LIMIT and buf.items.len < MAX_CONTEXT_BYTES and session_id != null) {
-        const global_entries = rt.memory.recall(allocator, user_message, GLOBAL_RECALL_CANDIDATE_LIMIT, null) catch null;
+        const global_entries = rt.memory.recall(allocator, query, GLOBAL_RECALL_CANDIDATE_LIMIT, null) catch null;
         defer if (global_entries) |entries| memory_mod.freeEntries(allocator, entries);
 
         if (global_entries) |entries| {
@@ -437,7 +450,7 @@ pub fn topRecalledKey(
     user_message: []const u8,
     session_id: ?[]const u8,
 ) ?[]u8 {
-    const candidates = rt.search(allocator, user_message, DEFAULT_RECALL_LIMIT, session_id) catch return null;
+    const candidates = rt.search(allocator, recallQuery(user_message), DEFAULT_RECALL_LIMIT, session_id) catch return null;
     defer memory_mod.retrieval.freeCandidates(allocator, candidates);
     for (candidates) |cand| {
         if (!isInternalMemoryKey(cand.key)) {
@@ -1225,4 +1238,171 @@ test "loadContextWithRuntime prefers scoped facts when engine candidates fill wi
     const fact_pos = std.mem.indexOf(u8, context, "scoped_fact") orelse return error.TestUnexpectedResult;
     const archive_pos = std.mem.indexOf(u8, context, "archive:conversation:") orelse return error.TestUnexpectedResult;
     try std.testing.expect(fact_pos < archive_pos);
+}
+
+// ── Recall query bound ───────────────────────────────────────────────
+
+test "recallQuery passes short and empty messages through unchanged" {
+    try std.testing.expectEqualStrings("", recallQuery(""));
+    try std.testing.expectEqualStrings("hello world", recallQuery("hello world"));
+    const exact = "a" ** MAX_RECALL_QUERY_BYTES;
+    try std.testing.expectEqual(MAX_RECALL_QUERY_BYTES, recallQuery(exact).len);
+}
+
+test "recallQuery cuts long ASCII at MAX_RECALL_QUERY_BYTES" {
+    const long = "abcdefgh " ** 2000;
+    const q = recallQuery(long);
+    try std.testing.expectEqual(MAX_RECALL_QUERY_BYTES, q.len);
+    try std.testing.expectEqualStrings(long[0..MAX_RECALL_QUERY_BYTES], q);
+}
+
+test "recallQuery backs off to a UTF-8 boundary" {
+    // 2048 = 3 * 682 + 2, so the cap lands inside the 683rd 3-byte codepoint.
+    const cjk = "中" ** 1000;
+    const q = recallQuery(cjk);
+    try std.testing.expectEqual(@as(usize, 3 * 682), q.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(q));
+}
+
+const QueryRecorder = struct {
+    max_query_len: usize = 0,
+    calls: usize = 0,
+
+    fn memory(self: *QueryRecorder) Memory {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = Memory.VTable{
+        .name = name,
+        .store = store,
+        .recall = recall,
+        .get = get,
+        .list = list,
+        .forget = forget,
+        .count = count,
+        .healthCheck = healthCheck,
+        .deinit = deinit,
+    };
+
+    fn name(ptr: *anyopaque) []const u8 {
+        _ = ptr;
+        return "query-recorder";
+    }
+    fn store(ptr: *anyopaque, key: []const u8, content: []const u8, category: memory_mod.MemoryCategory, session_id: ?[]const u8) anyerror!void {
+        _ = ptr;
+        _ = key;
+        _ = content;
+        _ = category;
+        _ = session_id;
+    }
+    fn recall(ptr: *anyopaque, allocator: std.mem.Allocator, query: []const u8, limit: usize, session_id: ?[]const u8) anyerror![]MemoryEntry {
+        _ = limit;
+        _ = session_id;
+        const self: *QueryRecorder = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        self.max_query_len = @max(self.max_query_len, query.len);
+        return allocator.alloc(MemoryEntry, 0);
+    }
+    fn get(ptr: *anyopaque, allocator: std.mem.Allocator, key: []const u8) anyerror!?MemoryEntry {
+        _ = ptr;
+        _ = allocator;
+        _ = key;
+        return null;
+    }
+    fn list(ptr: *anyopaque, allocator: std.mem.Allocator, category: ?memory_mod.MemoryCategory, session_id: ?[]const u8) anyerror![]MemoryEntry {
+        _ = ptr;
+        _ = category;
+        _ = session_id;
+        return allocator.alloc(MemoryEntry, 0);
+    }
+    fn forget(ptr: *anyopaque, key: []const u8) anyerror!bool {
+        _ = ptr;
+        _ = key;
+        return false;
+    }
+    fn count(ptr: *anyopaque) anyerror!usize {
+        _ = ptr;
+        return 0;
+    }
+    fn healthCheck(ptr: *anyopaque) bool {
+        _ = ptr;
+        return true;
+    }
+    fn deinit(ptr: *anyopaque) void {
+        _ = ptr;
+    }
+};
+
+fn recorderRuntime(allocator: std.mem.Allocator, mem: Memory) memory_mod.MemoryRuntime {
+    return .{
+        .memory = mem,
+        .session_store = null,
+        .response_cache = null,
+        .capabilities = .{
+            .supports_keyword_rank = false,
+            .supports_session_store = false,
+            .supports_transactions = false,
+            .supports_outbox = false,
+        },
+        .resolved = .{
+            .primary_backend = "test",
+            .retrieval_mode = "keyword",
+            .vector_mode = "none",
+            .embedding_provider = "none",
+            .rollout_mode = "off",
+            .vector_sync_mode = "best_effort",
+            .hygiene_enabled = false,
+            .snapshot_enabled = false,
+            .cache_enabled = false,
+            .semantic_cache_enabled = false,
+            .summarizer_enabled = false,
+            .source_count = 0,
+            .fallback_policy = "degrade",
+        },
+        ._db_path = null,
+        ._cache_db_path = null,
+        ._engine = null,
+        ._allocator = allocator,
+    };
+}
+
+test "loadContext bounds the recall query for a long message" {
+    const allocator = std.testing.allocator;
+    var rec = QueryRecorder{};
+    const long = "word " ** 20000;
+    const ctx = try loadContext(allocator, rec.memory(), long, "sess");
+    defer allocator.free(ctx);
+    try std.testing.expect(rec.calls >= 1);
+    try std.testing.expectEqual(MAX_RECALL_QUERY_BYTES, rec.max_query_len);
+}
+
+test "loadContextWithRuntime bounds every recall query for a long message" {
+    const allocator = std.testing.allocator;
+    var rec = QueryRecorder{};
+    var rt = recorderRuntime(allocator, rec.memory());
+    const long = "word " ** 20000;
+    const ctx = try loadContextWithRuntime(allocator, &rt, long, "sess");
+    defer allocator.free(ctx);
+    try std.testing.expect(rec.calls >= 2);
+    try std.testing.expectEqual(MAX_RECALL_QUERY_BYTES, rec.max_query_len);
+}
+
+test "topRecalledKey bounds the search query for a long message" {
+    const allocator = std.testing.allocator;
+    var rec = QueryRecorder{};
+    var rt = recorderRuntime(allocator, rec.memory());
+    const long = "word " ** 20000;
+    try std.testing.expect(topRecalledKey(allocator, &rt, long, null) == null);
+    try std.testing.expectEqual(@as(usize, 1), rec.calls);
+    try std.testing.expectEqual(MAX_RECALL_QUERY_BYTES, rec.max_query_len);
+}
+
+test "enrichMessageWithRuntime keeps the full message while bounding recall" {
+    const allocator = std.testing.allocator;
+    var rec = QueryRecorder{};
+    const long = "word " ** 20000;
+    const enriched = try enrichMessageWithRuntime(allocator, rec.memory(), null, long, null);
+    defer allocator.free(enriched);
+    try std.testing.expectEqualStrings(long, enriched);
+    try std.testing.expectEqual(MAX_RECALL_QUERY_BYTES, rec.max_query_len);
 }

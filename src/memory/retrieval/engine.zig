@@ -350,9 +350,10 @@ pub const RetrievalEngine = struct {
     pub fn search(
         self: *RetrievalEngine,
         allocator: Allocator,
-        query: []const u8,
+        raw_query: []const u8,
         session_id: ?[]const u8,
     ) ![]RetrievalCandidate {
+        const query = query_expansion_mod.boundRecallQuery(raw_query);
         if (self.sources.items.len == 0) {
             return allocator.alloc(RetrievalCandidate, 0);
         }
@@ -1439,4 +1440,62 @@ test "applyUtilityWeighting multiplies final_score by utility_score" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.3), candidates[1].final_score, 0.001);
     // high-utility still ranks ahead of low-utility
     try std.testing.expect(candidates[0].final_score > candidates[1].final_score);
+}
+
+const QueryLenRecorder = struct {
+    max_len: usize = 0,
+    calls: usize = 0,
+
+    fn adapter(self: *QueryLenRecorder) RetrievalSourceAdapter {
+        return .{ .ptr = self, .vtable = &vt };
+    }
+    const vt = RetrievalSourceAdapter.VTable{
+        .name = recName,
+        .capabilities = recCaps,
+        .keywordCandidates = recKeyword,
+        .healthCheck = recHealth,
+        .deinit = recDeinit,
+    };
+    fn recName(_: *anyopaque) []const u8 {
+        return "query-len-recorder";
+    }
+    fn recCaps(_: *anyopaque) SourceCapabilities {
+        return .{ .has_keyword_rank = true, .has_vector_search = false, .is_readonly = true };
+    }
+    fn recKeyword(ptr: *anyopaque, alloc: Allocator, query: []const u8, _: u32, _: ?[]const u8) anyerror![]RetrievalCandidate {
+        const self: *QueryLenRecorder = @ptrCast(@alignCast(ptr));
+        self.max_len = @max(self.max_len, query.len);
+        self.calls += 1;
+        return alloc.alloc(RetrievalCandidate, 0);
+    }
+    fn recHealth(_: *anyopaque) bool {
+        return true;
+    }
+    fn recDeinit(_: *anyopaque) void {}
+};
+
+test "RetrievalEngine.search bounds the query to MAX_RECALL_QUERY_BYTES" {
+    const allocator = std.testing.allocator;
+    var rec = QueryLenRecorder{};
+    var engine = RetrievalEngine.init(allocator, .{});
+    defer engine.deinit();
+    try engine.addSource(rec.adapter());
+
+    const long = "q" ** (query_expansion_mod.MAX_RECALL_QUERY_BYTES * 4);
+    const res = try engine.search(allocator, long, null);
+    defer freeCandidates(allocator, res);
+    try std.testing.expect(rec.calls > 0);
+    try std.testing.expectEqual(query_expansion_mod.MAX_RECALL_QUERY_BYTES, rec.max_len);
+}
+
+test "RetrievalEngine.search leaves a short query untouched" {
+    const allocator = std.testing.allocator;
+    var rec = QueryLenRecorder{};
+    var engine = RetrievalEngine.init(allocator, .{});
+    defer engine.deinit();
+    try engine.addSource(rec.adapter());
+
+    const res = try engine.search(allocator, "short query", null);
+    defer freeCandidates(allocator, res);
+    try std.testing.expectEqual(@as(usize, 11), rec.max_len);
 }

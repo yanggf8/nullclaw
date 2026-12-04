@@ -625,7 +625,8 @@ pub const MemoryRuntime = struct {
     _sidecar_db_path: ?[*:0]const u8 = null,
 
     /// High-level search: uses rollout policy to decide keyword-only vs hybrid.
-    pub fn search(self: *MemoryRuntime, allocator: std.mem.Allocator, query: []const u8, limit: usize, session_id: ?[]const u8) ![]RetrievalCandidate {
+    pub fn search(self: *MemoryRuntime, allocator: std.mem.Allocator, raw_query: []const u8, limit: usize, session_id: ?[]const u8) ![]RetrievalCandidate {
+        const query = query_expansion.boundRecallQuery(raw_query);
         if (!self._search_enabled) return allocator.alloc(RetrievalCandidate, 0);
 
         const decision = self._rollout_policy.decide(session_id);
@@ -2712,4 +2713,108 @@ test {
     _ = migrate;
     _ = diagnostics;
     _ = summarizer;
+}
+
+test "MemoryRuntime.search bounds the query before the engine and the keyword path" {
+    const Rec = struct {
+        max_len: usize = 0,
+        fn name(_: *anyopaque) []const u8 {
+            return "rec";
+        }
+        fn caps(_: *anyopaque) retrieval.SourceCapabilities {
+            return .{ .has_keyword_rank = true, .has_vector_search = false, .is_readonly = true };
+        }
+        fn kw(ptr: *anyopaque, alloc: std.mem.Allocator, query: []const u8, _: u32, _: ?[]const u8) anyerror![]RetrievalCandidate {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.max_len = @max(self.max_len, query.len);
+            return alloc.alloc(RetrievalCandidate, 0);
+        }
+        fn health(_: *anyopaque) bool {
+            return true;
+        }
+        fn deinit(_: *anyopaque) void {}
+        const vt = retrieval.RetrievalSourceAdapter.VTable{ .name = name, .capabilities = caps, .keywordCandidates = kw, .healthCheck = health, .deinit = deinit };
+    };
+    var rec = Rec{};
+    var engine = retrieval.RetrievalEngine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    try engine.addSource(.{ .ptr = &rec, .vtable = &Rec.vt });
+
+    var backend = none.NoneMemory.init();
+    defer backend.deinit();
+    var rt = MemoryRuntime{
+        .memory = backend.memory(),
+        .session_store = null,
+        .response_cache = null,
+        .capabilities = .{ .supports_keyword_rank = false, .supports_session_store = false, .supports_transactions = false, .supports_outbox = false },
+        .resolved = test_resolved_cfg,
+        ._db_path = null,
+        ._cache_db_path = null,
+        ._engine = &engine,
+        ._allocator = std.testing.allocator,
+        ._embedding_provider = null,
+        ._vector_store = null,
+        ._circuit_breaker = null,
+        ._outbox = null,
+    };
+    rt._rollout_policy = .{ .mode = .on, .canary_percent = 0, .shadow_percent = 0 };
+
+    const long = "q" ** (query_expansion.MAX_RECALL_QUERY_BYTES * 3);
+    const results = try rt.search(std.testing.allocator, long, 5, null);
+    defer retrieval.freeCandidates(std.testing.allocator, results);
+    try std.testing.expectEqual(query_expansion.MAX_RECALL_QUERY_BYTES, rec.max_len);
+}
+
+test "MemoryRuntime.search keyword_only path bounds the query before recall" {
+    const Rec = struct {
+        max_len: usize = 0,
+        fn name(_: *anyopaque) []const u8 {
+            return "rec";
+        }
+        fn store(_: *anyopaque, _: []const u8, _: []const u8, _: MemoryCategory, _: ?[]const u8) anyerror!void {}
+        fn recall(ptr: *anyopaque, alloc: std.mem.Allocator, query: []const u8, _: usize, _: ?[]const u8) anyerror![]MemoryEntry {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.max_len = @max(self.max_len, query.len);
+            return alloc.alloc(MemoryEntry, 0);
+        }
+        fn get(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?MemoryEntry {
+            return null;
+        }
+        fn list(_: *anyopaque, alloc: std.mem.Allocator, _: ?MemoryCategory, _: ?[]const u8) anyerror![]MemoryEntry {
+            return alloc.alloc(MemoryEntry, 0);
+        }
+        fn forget(_: *anyopaque, _: []const u8) anyerror!bool {
+            return false;
+        }
+        fn count(_: *anyopaque) anyerror!usize {
+            return 0;
+        }
+        fn health(_: *anyopaque) bool {
+            return true;
+        }
+        fn deinit(_: *anyopaque) void {}
+        const vt = Memory.VTable{ .name = name, .store = store, .recall = recall, .get = get, .list = list, .forget = forget, .count = count, .healthCheck = health, .deinit = deinit };
+    };
+    var rec = Rec{};
+    var rt = MemoryRuntime{
+        .memory = .{ .ptr = &rec, .vtable = &Rec.vt },
+        .session_store = null,
+        .response_cache = null,
+        .capabilities = .{ .supports_keyword_rank = false, .supports_session_store = false, .supports_transactions = false, .supports_outbox = false },
+        .resolved = test_resolved_cfg,
+        ._db_path = null,
+        ._cache_db_path = null,
+        ._engine = null,
+        ._allocator = std.testing.allocator,
+        ._embedding_provider = null,
+        ._vector_store = null,
+        ._circuit_breaker = null,
+        ._outbox = null,
+    };
+    rt._rollout_policy = .{ .mode = .off, .canary_percent = 0, .shadow_percent = 0 };
+
+    const long = "q" ** (query_expansion.MAX_RECALL_QUERY_BYTES * 3);
+    const results = try rt.search(std.testing.allocator, long, 5, null);
+    defer retrieval.freeCandidates(std.testing.allocator, results);
+    try std.testing.expectEqual(query_expansion.MAX_RECALL_QUERY_BYTES, rec.max_len);
 }
