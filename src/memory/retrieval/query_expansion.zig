@@ -41,6 +41,11 @@ pub const ExpandedQuery = struct {
 
 // ── Public API ──────────────────────────────────────────────────────
 
+/// Upper bound on the number of terms any recall query (FTS5 OR query, LIKE
+/// query, expanded FTS5 query) may carry. Defense in depth behind the byte cap
+/// applied by the agent's memory loader.
+pub const MAX_RECALL_QUERY_TOKENS: usize = 64;
+
 /// Extract meaningful keywords and build an FTS5 query from a raw user query.
 pub fn expandQuery(allocator: Allocator, raw_query: []const u8) !ExpandedQuery {
     const trimmed = std.mem.trim(u8, raw_query, " \t\n\r");
@@ -967,7 +972,8 @@ fn isPunctCodepoint(cp: u21) bool {
 /// Build an FTS5 MATCH query from filtered tokens.
 /// Short tokens (< 4 ASCII chars) get prefix wildcard.
 /// Tokens with special FTS5 chars are quoted.
-fn buildFts5Query(allocator: Allocator, tokens: []const []const u8) ![]const u8 {
+fn buildFts5Query(allocator: Allocator, all_tokens: []const []const u8) ![]const u8 {
+    const tokens = all_tokens[0..@min(all_tokens.len, MAX_RECALL_QUERY_TOKENS)];
     var parts: std.ArrayListUnmanaged([]const u8) = .empty;
     defer {
         for (parts.items) |p| allocator.free(p);
@@ -1351,4 +1357,33 @@ fn expectNotContains(tokens: []const []const u8, needle: []const u8) !void {
             return error.TestExpectedEqual;
         }
     }
+}
+
+test "buildFts5Query caps terms at MAX_RECALL_QUERY_TOKENS" {
+    const allocator = std.testing.allocator;
+    const n = MAX_RECALL_QUERY_TOKENS + 20;
+    var storage: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (storage.items) |t| allocator.free(t);
+        storage.deinit(allocator);
+    }
+    for (0..n) |i| try storage.append(allocator, try std.fmt.allocPrint(allocator, "termword{d}", .{i}));
+
+    const q = try buildFts5Query(allocator, storage.items);
+    defer allocator.free(q);
+
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, q, ' ');
+    while (it.next()) |_| count += 1;
+    try std.testing.expectEqual(MAX_RECALL_QUERY_TOKENS, count);
+    try std.testing.expect(std.mem.indexOf(u8, q, "termword63") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q, "termword64") == null);
+}
+
+test "buildFts5Query under the cap is unchanged" {
+    const allocator = std.testing.allocator;
+    const toks = [_][]const u8{ "zig", "memory" };
+    const q = try buildFts5Query(allocator, &toks);
+    defer allocator.free(q);
+    try std.testing.expectEqualStrings("zig* memory", q);
 }

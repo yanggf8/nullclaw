@@ -1215,7 +1215,10 @@ pub const SqliteMemory = struct {
 
         var iter = std.mem.tokenizeAny(u8, query, " \t\n\r");
         var first = true;
+        var term_count: usize = 0;
         while (iter.next()) |word| {
+            if (term_count >= root.query_expansion.MAX_RECALL_QUERY_TOKENS) break;
+            term_count += 1;
             if (!first) {
                 try fts_query.appendSlice(allocator, " OR ");
             }
@@ -1286,6 +1289,7 @@ pub const SqliteMemory = struct {
 
         var iter = std.mem.tokenizeAny(u8, query, " \t\n\r");
         while (iter.next()) |word| {
+            if (keywords.items.len >= root.query_expansion.MAX_RECALL_QUERY_TOKENS) break;
             try keywords.append(allocator, word);
         }
 
@@ -2754,4 +2758,72 @@ test "recordRecall and recordSuccess increment counters" {
 
     const learned = SqliteMemory.fetchUtilityScoreImpl(@ptrCast(&mem), "counter_key");
     try std.testing.expectApproxEqAbs(@as(f32, 0.75), learned, 0.001);
+}
+
+/// Space-joined "capw000 capw001 ..." for the recall-cap tests.
+fn buildCapTestQuery(allocator: std.mem.Allocator, n: usize) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    for (0..n) |i| {
+        if (i > 0) try buf.append(allocator, ' ');
+        const w = try std.fmt.allocPrint(allocator, "capw{d:0>3}", .{i});
+        defer allocator.free(w);
+        try buf.appendSlice(allocator, w);
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
+test "fts5Search caps query terms at MAX_RECALL_QUERY_TOKENS" {
+    const allocator = std.testing.allocator;
+    var mem = try SqliteMemory.init(allocator, ":memory:");
+    defer mem.deinit();
+    const m = mem.memory();
+    const cap = root.query_expansion.MAX_RECALL_QUERY_TOKENS;
+
+    try m.store("inside", "capw063 inside the cap", .core, null);
+    try m.store("outside", "capw064 outside the cap", .core, null);
+
+    const query = try buildCapTestQuery(allocator, cap + 36);
+    defer allocator.free(query);
+
+    const res = try mem.fts5Search(allocator, query, 10, null);
+    defer root.freeEntries(allocator, res);
+    try std.testing.expectEqual(@as(usize, 1), res.len);
+    try std.testing.expectEqualStrings("inside", res[0].key);
+}
+
+test "likeSearch caps keywords at MAX_RECALL_QUERY_TOKENS" {
+    const allocator = std.testing.allocator;
+    var mem = try SqliteMemory.init(allocator, ":memory:");
+    defer mem.deinit();
+    const m = mem.memory();
+    const cap = root.query_expansion.MAX_RECALL_QUERY_TOKENS;
+
+    try m.store("inside", "capw063 inside the cap", .core, null);
+    try m.store("outside", "capw064 outside the cap", .core, null);
+
+    const query = try buildCapTestQuery(allocator, cap + 36);
+    defer allocator.free(query);
+
+    const res = try mem.likeSearch(allocator, query, 10, null);
+    defer root.freeEntries(allocator, res);
+    try std.testing.expectEqual(@as(usize, 1), res.len);
+    try std.testing.expectEqualStrings("inside", res[0].key);
+}
+
+test "fts5Search under the cap still matches every term" {
+    const allocator = std.testing.allocator;
+    var mem = try SqliteMemory.init(allocator, ":memory:");
+    defer mem.deinit();
+    const m = mem.memory();
+
+    try m.store("first", "capw000 here", .core, null);
+    try m.store("last", "capw009 here", .core, null);
+
+    const query = try buildCapTestQuery(allocator, 10);
+    defer allocator.free(query);
+
+    const res = try mem.fts5Search(allocator, query, 10, null);
+    defer root.freeEntries(allocator, res);
+    try std.testing.expectEqual(@as(usize, 2), res.len);
 }
