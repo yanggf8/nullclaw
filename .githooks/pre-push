@@ -1,16 +1,21 @@
 #!/bin/sh
 # pre-push: build the exe and run the full test suite before pushing.
 # Activate: git config core.hooksPath .githooks
+#
+# The build installs into a scratch prefix, never zig-out/: zig-out/bin/nullclaw
+# is the binary the systemd service and cron runs execute, and a push must not
+# swap a debug build in under them.
 
 echo "Building exe..."
-zig build 2>&1
+zig build -p .zig-cache/pre-push-out 2>&1
 if [ $? -ne 0 ]; then
     echo "Build failed. Fix before pushing."
     exit 1
 fi
 
 echo "Running tests..."
-zig build test --summary all 2>&1
+# --test-timeout aborts a single hung test instead of blocking the push forever.
+zig build test --test-timeout 60s --summary all 2>&1
 if [ $? -ne 0 ]; then
     echo "Tests failed. Fix before pushing."
     exit 1
