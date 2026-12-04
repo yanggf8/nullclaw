@@ -192,6 +192,16 @@ fn classifyFromFields(
         if (status_code == 413) return .context_exhausted;
     }
 
+    // Structured rate-limit signals win over any message heuristic: a quota
+    // message such as "Token Plan usage limit reached" must not be read as
+    // context exhaustion.
+    if (type_name) |typ| {
+        if (text_helpers.isRateLimitedText(typ)) return .rate_limited;
+    }
+    if (code) |raw_code| {
+        if (text_helpers.isRateLimitedText(raw_code)) return .rate_limited;
+    }
+
     if (message) |msg| {
         if (text_helpers.isRateLimitedText(msg)) return .rate_limited;
         if (text_helpers.isContextExhaustedText(msg)) return .context_exhausted;
@@ -300,6 +310,34 @@ test "classifyKnownApiError detects rate-limit payloads" {
     defer parsed.deinit();
 
     try std.testing.expectEqual(.rate_limited, classifyKnownApiError(parsed.value.object).?);
+}
+
+test "classifyKnownApiError classifies MiniMax token plan 429 as rate limited" {
+    const body = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)\"},\"request_id\":\"abc\"}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(.rate_limited, classifyKnownApiError(parsed.value.object).?);
+}
+
+test "classifyKnownApiError prefers rate_limit_error type over context-like message" {
+    const body = "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Token usage exceeded for this key\"}}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(.rate_limited, classifyKnownApiError(parsed.value.object).?);
+}
+
+test "classifyKnownApiError keeps Anthropic and OpenAI context wordings" {
+    const bodies = [_][]const u8{
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 250000 tokens > 200000 maximum\"}}",
+        "{\"error\":{\"message\":\"This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+    };
+    for (bodies) |body| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(.context_exhausted, classifyKnownApiError(parsed.value.object).?);
+    }
 }
 
 test "classifyKnownApiError detects context payloads" {

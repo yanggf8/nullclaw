@@ -127,6 +127,10 @@ const StreamEmitGuard = struct {
 pub const ProviderEntry = struct {
     name: []const u8,
     provider: Provider,
+    /// True for an extra that serves the same provider as the primary (a
+    /// rotating API key). Such an extra may retry any model name; a
+    /// cross-provider extra may not when the model has its own fallback chain.
+    same_provider: bool = false,
 };
 
 /// A model fallback mapping: when `model` fails, try `fallbacks` in order.
@@ -245,6 +249,28 @@ pub const ReliableProvider = struct {
         const chain = try allocator.alloc([]const u8, 1);
         chain[0] = model;
         return chain;
+    }
+
+    /// Fallback models of the first `model_fallbacks` entry for `model` (the
+    /// same first-match rule as `modelChain`); empty when there is none.
+    fn chainFallbacks(self: *const ReliableProvider, model: []const u8) []const []const u8 {
+        for (self.model_fallbacks) |entry| {
+            if (std.mem.eql(u8, entry.model, model)) return entry.fallbacks;
+        }
+        return &.{};
+    }
+
+    /// Whether the model has an explicit, non-empty `model_fallbacks` chain.
+    fn hasModelChain(self: *const ReliableProvider, model: []const u8) bool {
+        return self.chainFallbacks(model).len > 0;
+    }
+
+    /// Whether provider-level fallback may retry the model name on `entry`.
+    /// A model with its own `model_fallbacks` chain falls back through the
+    /// chain entries (each resolved to its own provider); cross-provider
+    /// extras would only receive a model name they cannot serve.
+    fn extraMayServeModel(entry: ProviderEntry, chain_has_fallbacks: bool) bool {
+        return entry.same_provider or !chain_has_fallbacks;
     }
 
     fn matchesProvider(provider_name: []const u8, requested: []const u8) bool {
@@ -498,6 +524,7 @@ pub const ReliableProvider = struct {
 
         const models = try self.modelChain(allocator, model);
         defer allocator.free(models);
+        const chain_has_fallbacks = self.hasModelChain(model);
 
         for (models) |current_model| {
             const target = self.resolveProviderTarget(current_model);
@@ -528,6 +555,7 @@ pub const ReliableProvider = struct {
 
             // Try extra providers
             for (self.extras) |entry| {
+                if (!extraMayServeModel(entry, chain_has_fallbacks)) continue;
                 if (self.tryChatWithSystemProvider(
                     entry.provider,
                     allocator,
@@ -571,6 +599,7 @@ pub const ReliableProvider = struct {
         var attempted_vision_provider = skip_first and needs_vision;
         const models = try self.modelChain(allocator, model);
         defer allocator.free(models);
+        const chain_has_fallbacks = self.hasModelChain(model);
 
         for (models, 0..) |current_model, model_index| {
             const target = self.resolveProviderTarget(current_model);
@@ -607,6 +636,7 @@ pub const ReliableProvider = struct {
 
             // Try extra providers
             for (self.extras) |entry| {
+                if (!extraMayServeModel(entry, chain_has_fallbacks)) continue;
                 if (!needs_vision or entry.provider.supportsVisionForModel(current_model)) {
                     if (needs_vision) attempted_vision_provider = true;
                     if (self.tryChatProvider(
@@ -655,7 +685,10 @@ pub const ReliableProvider = struct {
 
         if (target.explicit) {
             if (needs_vision and !target.provider.supportsVisionForModel(target.model)) {
-                return error.ProviderDoesNotSupportVision;
+                if (!self.hasModelChain(model)) return error.ProviderDoesNotSupportVision;
+                // chatChain skips this target and continues down the chain.
+                var response = try self.chatChain(allocator, request, model, false);
+                return root.emitChatResponseAsStream(allocator, &response, callback, callback_ctx);
             }
             var resolved_request = request;
             resolved_request.model = target.model;
@@ -669,6 +702,14 @@ pub const ReliableProvider = struct {
         // rate limit, quota, bad key) falls back to the rest of the chain.
         if (!needs_vision or self.inner.supportsVisionForModel(model)) {
             return self.streamWithFallback(self.inner, allocator, request, request, model, model, temperature, callback, callback_ctx);
+        }
+        if (self.hasModelChain(model)) {
+            // The model has its own chain: its name must not reach cross-provider
+            // extras, and a failed attempt must continue down the chain. Walk it
+            // non-streaming (chatChain applies the vision filter and the extras
+            // gate) and emit the answer as one chunk.
+            var response = try self.chatChain(allocator, request, model, false);
+            return root.emitChatResponseAsStream(allocator, &response, callback, callback_ctx);
         }
         for (self.extras) |entry| {
             if (entry.provider.supportsVisionForModel(model)) {
@@ -712,6 +753,7 @@ pub const ReliableProvider = struct {
     fn chainHasFallback(self: *const ReliableProvider, allocator: std.mem.Allocator, model: []const u8, needs_vision: bool) !bool {
         const models = try self.modelChain(allocator, model);
         defer allocator.free(models);
+        const chain_has_fallbacks = self.hasModelChain(model);
         for (models, 0..) |current_model, model_index| {
             const target = self.resolveProviderTarget(current_model);
             if (target.explicit) {
@@ -721,6 +763,7 @@ pub const ReliableProvider = struct {
             }
             if (model_index > 0 and (!needs_vision or self.inner.supportsVisionForModel(current_model))) return true;
             for (self.extras) |entry| {
+                if (!extraMayServeModel(entry, chain_has_fallbacks)) continue;
                 if (!needs_vision or entry.provider.supportsVisionForModel(current_model)) return true;
             }
         }
@@ -755,10 +798,29 @@ pub const ReliableProvider = struct {
     fn supportsVisionForModelImpl(ptr: *anyopaque, model: []const u8) bool {
         const self: *ReliableProvider = @ptrCast(@alignCast(ptr));
         const target = self.resolveProviderTarget(model);
-        if (target.explicit) return target.provider.supportsVisionForModel(target.model);
-        if (self.inner.supportsVisionForModel(model)) return true;
-        for (self.extras) |entry| {
-            if (entry.provider.supportsVisionForModel(model)) return true;
+        const fallbacks = self.chainFallbacks(model);
+        if (target.explicit) {
+            // chatChain tries only the explicit target for this model, then the
+            // chain; inner and extras never see `model` itself.
+            if (target.provider.supportsVisionForModel(target.model)) return true;
+        } else {
+            if (self.inner.supportsVisionForModel(model)) return true;
+            for (self.extras) |entry| {
+                if (!extraMayServeModel(entry, fallbacks.len > 0)) continue;
+                if (entry.provider.supportsVisionForModel(model)) return true;
+            }
+        }
+        // Chain entries are tried too: each resolves to its own provider.
+        for (fallbacks) |fb| {
+            const fb_target = self.resolveProviderTarget(fb);
+            if (fb_target.explicit) {
+                if (fb_target.provider.supportsVisionForModel(fb_target.model)) return true;
+                continue;
+            }
+            if (self.inner.supportsVisionForModel(fb)) return true;
+            for (self.extras) |entry| {
+                if (entry.same_provider and entry.provider.supportsVisionForModel(fb)) return true;
+            }
         }
         return false;
     }
@@ -1023,6 +1085,7 @@ const ModelAwareMock = struct {
     fail_models_buf: [8][]const u8 = undefined,
     fail_models_len: usize = 0,
     response: []const u8 = "ok",
+    fail_error: anyerror = error.ModelUnavailable,
     supports_tools: bool = false,
     supports_vision: bool = true,
 
@@ -1081,7 +1144,7 @@ const ModelAwareMock = struct {
         self.call_count += 1;
         self.recordModel(model);
         if (self.failsModel(model)) {
-            return error.ModelUnavailable;
+            return self.fail_error;
         }
         return self.response;
     }
@@ -1097,7 +1160,7 @@ const ModelAwareMock = struct {
         self.call_count += 1;
         self.recordModel(model);
         if (self.failsModel(model)) {
-            return error.ModelUnavailable;
+            return self.fail_error;
         }
         return ChatResponse{ .content = try allocator.dupe(u8, self.response) };
     }
@@ -1899,4 +1962,176 @@ test "streamChat with no eligible fallback returns the stream error and keeps it
     const detail = (try root.snapshotLastApiErrorDetail(std.testing.allocator)).?;
     defer std.testing.allocator.free(detail);
     try std.testing.expectEqualStrings("primary: [1310] weekly cap", detail);
+}
+
+test "model with a fallback chain is not retried on cross-provider extras" {
+    const primary_fail = [_][]const u8{"primary-model"};
+    var primary = ModelAwareMock.initWithFailModels(&primary_fail, "never");
+    primary.fail_error = error.RateLimited;
+    var cross = ModelAwareMock{ .response = "from chain" };
+    const extras = [_]ProviderEntry{.{ .name = "other", .provider = cross.toProvider() }};
+    const fb = [_]ModelFallbackEntry{
+        .{ .model = "primary-model", .fallbacks = &.{"other/chain-model"} },
+    };
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50)
+        .withExtras(&extras).withModelFallbacks(&fb);
+    const prov = reliable.provider();
+
+    const result = try prov.chatWithSystem(std.testing.allocator, null, "hello", "primary-model", 0.7);
+    try std.testing.expectEqualStrings("from chain", result);
+    try std.testing.expectEqual(@as(usize, 1), cross.modelsSeen().len);
+    try std.testing.expectEqualStrings("chain-model", cross.modelsSeen()[0]);
+
+    // Same through chat().
+    cross = ModelAwareMock{ .response = "from chain" };
+    primary.models_seen_len = 0;
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    var resp = try prov.chat(std.testing.allocator, .{ .messages = &msgs }, "primary-model", 0.7);
+    defer resp.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("from chain", resp.content.?);
+    try std.testing.expectEqual(@as(usize, 1), cross.modelsSeen().len);
+    try std.testing.expectEqualStrings("chain-model", cross.modelsSeen()[0]);
+}
+
+test "model without a fallback chain still falls back across extras" {
+    const primary_fail = [_][]const u8{"primary-model"};
+    var primary = ModelAwareMock.initWithFailModels(&primary_fail, "never");
+    primary.fail_error = error.RateLimited;
+    var cross = ModelAwareMock{ .response = "from extra" };
+    const extras = [_]ProviderEntry{.{ .name = "other", .provider = cross.toProvider() }};
+    const fb = [_]ModelFallbackEntry{
+        .{ .model = "some-other-model", .fallbacks = &.{"other/chain-model"} },
+    };
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50)
+        .withExtras(&extras).withModelFallbacks(&fb);
+
+    const result = try reliable.provider().chatWithSystem(std.testing.allocator, null, "hello", "primary-model", 0.7);
+    try std.testing.expectEqualStrings("from extra", result);
+    try std.testing.expectEqualStrings("primary-model", cross.modelsSeen()[0]);
+}
+
+test "same-provider rotating key extra still retries a model with a fallback chain" {
+    const primary_fail = [_][]const u8{"primary-model"};
+    var primary = ModelAwareMock.initWithFailModels(&primary_fail, "never");
+    primary.fail_error = error.RateLimited;
+    var rotated = ModelAwareMock{ .response = "from rotated key" };
+    const extras = [_]ProviderEntry{.{ .name = "primary", .provider = rotated.toProvider(), .same_provider = true }};
+    const fb = [_]ModelFallbackEntry{
+        .{ .model = "primary-model", .fallbacks = &.{"other/chain-model"} },
+    };
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50)
+        .withExtras(&extras).withModelFallbacks(&fb);
+
+    const result = try reliable.provider().chatWithSystem(std.testing.allocator, null, "hello", "primary-model", 0.7);
+    try std.testing.expectEqualStrings("from rotated key", result);
+    try std.testing.expectEqualStrings("primary-model", rotated.modelsSeen()[0]);
+}
+
+test "streamChat with image and non-vision primary walks the chain, not the primary's model name on extras" {
+    var primary = ModelAwareMock{ .supports_vision = false };
+    var cross = ModelAwareMock{ .response = "from chain" };
+    const extras = [_]ProviderEntry{.{ .name = "other", .provider = cross.toProvider() }};
+    const fb = [_]ModelFallbackEntry{
+        .{ .model = "primary-model", .fallbacks = &.{"other/chain-model"} },
+    };
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50)
+        .withExtras(&extras).withModelFallbacks(&fb);
+    const prov = reliable.provider();
+
+    const parts = [_]root.ContentPart{.{ .image_url = .{ .url = "https://example.com/img.png" } }};
+    const msgs = [_]root.ChatMessage{.{ .role = .user, .content = "", .content_parts = &parts }};
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    const result = try prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "primary-model", 0.7, StreamRecorder.onChunk, @ptrCast(&rec));
+    defer freeStreamTestResult(result);
+
+    try std.testing.expectEqualStrings("from chain", result.content.?);
+    try std.testing.expectEqual(@as(usize, 0), primary.modelsSeen().len);
+    try std.testing.expectEqual(@as(usize, 1), cross.modelsSeen().len);
+    try std.testing.expectEqualStrings("chain-model", cross.modelsSeen()[0]);
+}
+
+test "supportsVisionForModel ignores a gated cross-provider extra but sees vision chain entries" {
+    var primary = ModelAwareMock{ .supports_vision = false };
+    var cross = ModelAwareMock{ .supports_vision = true };
+    var blind = ModelAwareMock{ .supports_vision = false };
+    const extras = [_]ProviderEntry{
+        .{ .name = "other", .provider = cross.toProvider() },
+        .{ .name = "blind", .provider = blind.toProvider() },
+    };
+    const fb = [_]ModelFallbackEntry{
+        .{ .model = "no-vision-chain", .fallbacks = &.{"blind/x"} },
+        .{ .model = "vision-chain", .fallbacks = &.{"other/y"} },
+    };
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50)
+        .withExtras(&extras).withModelFallbacks(&fb);
+    const prov = reliable.provider();
+
+    try std.testing.expect(!prov.supportsVisionForModel("no-vision-chain"));
+    try std.testing.expect(prov.supportsVisionForModel("vision-chain"));
+    // No chain: provider-level fallback to the vision-capable extra stays.
+    try std.testing.expect(prov.supportsVisionForModel("plain-model"));
+}
+
+test "model entry with empty fallbacks still allows cross-provider extras" {
+    const primary_fail = [_][]const u8{"primary-model"};
+    var primary = ModelAwareMock.initWithFailModels(&primary_fail, "never");
+    primary.fail_error = error.RateLimited;
+    var cross = ModelAwareMock{ .response = "from extra" };
+    const extras = [_]ProviderEntry{.{ .name = "other", .provider = cross.toProvider() }};
+    const fb = [_]ModelFallbackEntry{.{ .model = "primary-model", .fallbacks = &.{} }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 0, 50)
+        .withExtras(&extras).withModelFallbacks(&fb);
+
+    const result = try reliable.provider().chatWithSystem(std.testing.allocator, null, "hello", "primary-model", 0.7);
+    try std.testing.expectEqualStrings("from extra", result);
+    try std.testing.expectEqualStrings("primary-model", cross.modelsSeen()[0]);
+}
+
+test "explicit non-vision target falls through to a vision chain entry for probe and stream" {
+    var blind = ModelAwareMock{ .supports_vision = false };
+    var seeing = ModelAwareMock{ .response = "from chain" };
+    var inner = ModelAwareMock{ .supports_vision = true };
+    const extras = [_]ProviderEntry{
+        .{ .name = "blind", .provider = blind.toProvider() },
+        .{ .name = "seeing", .provider = seeing.toProvider() },
+    };
+    const fb = [_]ModelFallbackEntry{
+        .{ .model = "blind/m1", .fallbacks = &.{"seeing/m2"} },
+    };
+    var reliable = ReliableProvider.initWithProvider(inner.toProvider(), 0, 50)
+        .withExtras(&extras).withModelFallbacks(&fb);
+    const prov = reliable.provider();
+
+    try std.testing.expect(prov.supportsVisionForModel("blind/m1"));
+
+    const parts = [_]root.ContentPart{.{ .image_url = .{ .url = "https://example.com/img.png" } }};
+    const msgs = [_]root.ChatMessage{.{ .role = .user, .content = "", .content_parts = &parts }};
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    const result = try prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "blind/m1", 0.7, StreamRecorder.onChunk, @ptrCast(&rec));
+    defer freeStreamTestResult(result);
+    try std.testing.expectEqualStrings("from chain", result.content.?);
+    try std.testing.expectEqual(@as(usize, 0), blind.modelsSeen().len);
+    try std.testing.expectEqual(@as(usize, 0), inner.modelsSeen().len);
+    try std.testing.expectEqualStrings("m2", seeing.modelsSeen()[0]);
+}
+
+test "explicit non-vision target without a chain says no for probe and stream" {
+    var blind = ModelAwareMock{ .supports_vision = false };
+    var inner = ModelAwareMock{ .supports_vision = true };
+    const extras = [_]ProviderEntry{.{ .name = "blind", .provider = blind.toProvider() }};
+    var reliable = ReliableProvider.initWithProvider(inner.toProvider(), 0, 50).withExtras(&extras);
+    const prov = reliable.provider();
+
+    try std.testing.expect(!prov.supportsVisionForModel("blind/m1"));
+
+    const parts = [_]root.ContentPart{.{ .image_url = .{ .url = "https://example.com/img.png" } }};
+    const msgs = [_]root.ChatMessage{.{ .role = .user, .content = "", .content_parts = &parts }};
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    try std.testing.expectError(
+        error.ProviderDoesNotSupportVision,
+        prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "blind/m1", 0.7, StreamRecorder.onChunk, @ptrCast(&rec)),
+    );
 }

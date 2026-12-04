@@ -96,8 +96,9 @@ pub fn isContextExhaustedText(text: []const u8) bool {
     {
         return true;
     }
-    if (has_token and (containsAsciiFold(text, "limit") or
-        containsAsciiFold(text, "maximum") or
+    // Bare "token" + "limit" is not enough: "Token Plan usage limit reached"
+    // is a quota/rate-limit error, not context exhaustion.
+    if (has_token and (containsAsciiFold(text, "maximum") or
         containsAsciiFold(text, "too many") or
         containsAsciiFold(text, "exceed")))
     {
@@ -137,4 +138,10 @@ test "isVisionUnsupportedText matches infini-ai phrasing" {
 test "isVisionUnsupportedText does not false-positive on unrelated image mention" {
     const text = "Please provide an image description";
     try std.testing.expect(!isVisionUnsupportedText(text));
+}
+
+test "isContextExhaustedText ignores bare token plus limit" {
+    try std.testing.expect(!isContextExhaustedText("Token Plan usage limit reached: Upgrade your Token Plan (2056)"));
+    try std.testing.expect(isContextExhaustedText("prompt is too long: 250000 tokens > 200000 maximum"));
+    try std.testing.expect(isContextExhaustedText("maximum context length is 128000 tokens"));
 }

@@ -322,6 +322,7 @@ pub const RuntimeProviderBundle = struct {
                     bundle.reliable_entries.?[extra_i] = .{
                         .name = cfg.default_provider,
                         .provider = bundle.extra_holders.?[extra_i].provider(),
+                        .same_provider = true,
                     };
                     extra_i += 1;
                 }
@@ -518,6 +519,8 @@ test "RuntimeProviderBundle turns reliability api_keys into fallback providers" 
 
     try std.testing.expect(bundle.reliable_entries != null);
     try std.testing.expectEqual(@as(usize, 2), bundle.reliable_entries.?.len);
+    try std.testing.expect(bundle.reliable_entries.?[0].same_provider);
+    try std.testing.expect(bundle.reliable_entries.?[1].same_provider);
     try std.testing.expect(bundle.extra_keys != null);
     try std.testing.expectEqualStrings("key-b", bundle.extra_keys.?[0].?);
     try std.testing.expectEqualStrings("key-c", bundle.extra_keys.?[1].?);
