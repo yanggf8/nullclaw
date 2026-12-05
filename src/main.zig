@@ -1624,37 +1624,126 @@ fn parseCronRepairArg(raw: []const u8) yc.cron.RepairPolicy {
     };
 }
 
-fn parseCronAgentOptions(sub_args: []const []const u8, start_index: usize) !CronAddAgentOptions {
+const CronOptionError = error{
+    InvalidSessionTarget,
+    UnknownOption,
+    MissingOptionValue,
+};
+
+/// Value following the value-taking option at `sub_args[i]`. A missing value
+/// (end of argv) or another `--flag` in its place is an error that names the
+/// option. Single-dash values such as negative chat ids (`--to -100123`) are
+/// still accepted.
+fn cronOptionValue(sub_args: []const []const u8, i: usize) CronOptionError![]const u8 {
+    if (i + 1 >= sub_args.len or std.mem.startsWith(u8, sub_args[i + 1], "--")) {
+        std.debug.print("Option '{s}' requires a value\n", .{sub_args[i]});
+        return error.MissingOptionValue;
+    }
+    return sub_args[i + 1];
+}
+
+const CronOptionSpec = struct {
+    /// Value options whose value must not look like a flag (`--x`).
+    value_opts: []const []const u8 = &.{},
+    /// Free-text value options (prompt, command, ...): only a missing value
+    /// at end of argv is an error, since the text may legitimately start `--`.
+    text_opts: []const []const u8 = &.{},
+    /// Options that take no value.
+    flag_opts: []const []const u8 = &.{},
+    /// Skill mode: unknown tokens are skill arguments and are ignored, and
+    /// scanning stops at a `--` terminator.
+    passthrough: bool = false,
+};
+
+fn cronOptionIn(list: []const []const u8, opt: []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, item, opt)) return true;
+    return false;
+}
+
+/// Validate the shape of `sub_args[start..]` against `spec` without
+/// interpreting values: unknown options and missing values are errors that
+/// print a message naming the option.
+fn checkCronOptions(sub_args: []const []const u8, start: usize, spec: CronOptionSpec) CronOptionError!void {
+    var i: usize = start;
+    while (i < sub_args.len) : (i += 1) {
+        const opt = sub_args[i];
+        if (spec.passthrough and std.mem.eql(u8, opt, "--")) return;
+        if (cronOptionIn(spec.flag_opts, opt)) continue;
+        if (cronOptionIn(spec.value_opts, opt)) {
+            _ = try cronOptionValue(sub_args, i);
+            i += 1;
+        } else if (cronOptionIn(spec.text_opts, opt)) {
+            if (i + 1 >= sub_args.len) {
+                std.debug.print("Option '{s}' requires a value\n", .{opt});
+                return error.MissingOptionValue;
+            }
+            i += 1;
+        } else if (!spec.passthrough) {
+            std.debug.print("Unknown option '{s}' for cron {s}\n", .{ opt, sub_args[0] });
+            return error.UnknownOption;
+        }
+    }
+}
+
+const cron_shell_option_spec = CronOptionSpec{ .value_opts = &.{ "--tz", "--verify", "--repair" } };
+const cron_skill_option_spec = CronOptionSpec{
+    .value_opts = &.{ "--deliver-to", "--account", "--tz", "--verify", "--repair", "--timeout" },
+    .text_opts = &.{"--skill-args"},
+    .flag_opts = &.{"--force"},
+    .passthrough = true,
+};
+const cron_update_option_spec = CronOptionSpec{
+    .value_opts = &.{ "--model", "--session-target", "--tz", "--verify", "--repair", "--timeout" },
+    .text_opts = &.{ "--expression", "--command", "--prompt" },
+    .flag_opts = &.{ "--enable", "--disable" },
+};
+
+/// Parse the trailing options of `cron add-agent` / `cron once-agent`.
+/// Accepted: --model, --session-target, --announce (flag), --channel,
+/// --account, --to, --tz, --verify, --repair. Anything else, or a value-taking
+/// option without a value, is an error (message printed naming the option).
+fn parseCronAgentOptions(sub_args: []const []const u8, start_index: usize) CronOptionError!CronAddAgentOptions {
+    return parseCronAgentOptionsMode(sub_args, start_index, false);
+}
+
+/// `once_only` (cron once-agent): a one-shot delay job has no recurring
+/// schedule or run-verification, so --tz, --verify and --repair are rejected
+/// as unknown instead of being accepted and silently dropped.
+fn parseCronAgentOptionsMode(sub_args: []const []const u8, start_index: usize, once_only: bool) CronOptionError!CronAddAgentOptions {
     var options = CronAddAgentOptions{};
     var i: usize = start_index;
     while (i < sub_args.len) : (i += 1) {
-        if (i + 1 < sub_args.len and std.mem.eql(u8, sub_args[i], "--model")) {
-            options.model = sub_args[i + 1];
-            i += 1;
-        } else if (i + 1 < sub_args.len and std.mem.eql(u8, sub_args[i], "--session-target")) {
-            options.session_target = try parseCronSessionTargetArg(sub_args[i + 1]);
-            i += 1;
-        } else if (std.mem.eql(u8, sub_args[i], "--announce")) {
+        const opt = sub_args[i];
+        if (std.mem.eql(u8, opt, "--announce")) {
             options.delivery.mode = .always;
             options.delivery.best_effort = true; // match /cron/add default: transient failures don't mark run as error
-        } else if (i + 1 < sub_args.len and std.mem.eql(u8, sub_args[i], "--channel")) {
-            options.delivery.channel = sub_args[i + 1];
+        } else if (std.mem.eql(u8, opt, "--model")) {
+            options.model = try cronOptionValue(sub_args, i);
             i += 1;
-        } else if (i + 1 < sub_args.len and std.mem.eql(u8, sub_args[i], "--account")) {
-            options.delivery.account_id = sub_args[i + 1];
+        } else if (std.mem.eql(u8, opt, "--session-target")) {
+            options.session_target = try parseCronSessionTargetArg(try cronOptionValue(sub_args, i));
             i += 1;
-        } else if (i + 1 < sub_args.len and std.mem.eql(u8, sub_args[i], "--to")) {
-            options.delivery.to = sub_args[i + 1];
+        } else if (std.mem.eql(u8, opt, "--channel")) {
+            options.delivery.channel = try cronOptionValue(sub_args, i);
             i += 1;
-        } else if (i + 1 < sub_args.len and std.mem.eql(u8, sub_args[i], "--tz")) {
-            options.tz_offset_s = parseTzOffset(sub_args[i + 1]);
+        } else if (std.mem.eql(u8, opt, "--account")) {
+            options.delivery.account_id = try cronOptionValue(sub_args, i);
             i += 1;
-        } else if (i + 1 < sub_args.len and std.mem.eql(u8, sub_args[i], "--verify")) {
-            options.verification_mode = parseCronVerifyArg(sub_args[i + 1]);
+        } else if (std.mem.eql(u8, opt, "--to")) {
+            options.delivery.to = try cronOptionValue(sub_args, i);
             i += 1;
-        } else if (i + 1 < sub_args.len and std.mem.eql(u8, sub_args[i], "--repair")) {
-            options.repair_policy = parseCronRepairArg(sub_args[i + 1]);
+        } else if (!once_only and std.mem.eql(u8, opt, "--tz")) {
+            options.tz_offset_s = parseTzOffset(try cronOptionValue(sub_args, i));
             i += 1;
+        } else if (!once_only and std.mem.eql(u8, opt, "--verify")) {
+            options.verification_mode = parseCronVerifyArg(try cronOptionValue(sub_args, i));
+            i += 1;
+        } else if (!once_only and std.mem.eql(u8, opt, "--repair")) {
+            options.repair_policy = parseCronRepairArg(try cronOptionValue(sub_args, i));
+            i += 1;
+        } else {
+            std.debug.print("Unknown option '{s}' for cron add-agent/once-agent\n", .{opt});
+            return error.UnknownOption;
         }
     }
     return options;
@@ -1775,7 +1864,7 @@ fn runCron(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
         \\                                Use `--` to forward later args verbatim to the skill
         \\                                (needed if the skill itself takes --verify/--repair).
         \\  once <delay> <command>        Add a one-shot delayed task
-        \\  once-agent <delay> <prompt> [--model <model>] [--session-target <isolated|main>]
+        \\  once-agent <delay> <prompt> [--model <model>] [--session-target <isolated|main>] [--announce] [--channel <name>] [--account <id>] [--to <id>]
         \\                                Add a one-shot delayed agent task
         \\  remove <id>                   Remove a scheduled task
         \\  pause <id>                    Pause a scheduled task (temporary hold)
@@ -1895,6 +1984,7 @@ fn runCron(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
             std.debug.print("Usage: nullclaw cron add <expression> <command> [--tz <offset>] [--verify <mode>] [--repair <policy>]\n", .{});
             std_compat.process.exit(1);
         }
+        checkCronOptions(sub_args, 3, cron_shell_option_spec) catch std_compat.process.exit(1);
         const options = parseCronAddShellOptions(sub_args);
         try yc.cron.cliAddJob(
             allocator,
@@ -1914,6 +2004,8 @@ fn runCron(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
                 std.debug.print("Invalid --session-target: expected 'isolated' or 'main'\n", .{});
                 std_compat.process.exit(1);
             },
+            // Parser already printed which option was bad.
+            error.UnknownOption, error.MissingOptionValue => std_compat.process.exit(1),
         };
         try yc.cron.cliAddAgentJob(
             allocator,
@@ -1931,6 +2023,7 @@ fn runCron(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
             std.debug.print("Usage: nullclaw cron add-skill <expression> <skill> [args...] [--deliver-to <id>] [--account <id>] [--timeout <secs>] [--tz <offset>] [--verify <mode>] [--repair <policy>] [--force] [-- <skill-args...>]\n", .{});
             std.process.exit(1);
         }
+        checkCronOptions(sub_args, 3, cron_skill_option_spec) catch std_compat.process.exit(1);
         const options = parseCronAddSkillOptions(allocator, sub_args);
         if (!options.force) {
             // Preflight: confirm the skill resolves before persisting the cron entry.
@@ -1972,16 +2065,18 @@ fn runCron(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
         try yc.cron.cliAddOnce(allocator, sub_args[1], sub_args[2]);
     } else if (std.mem.eql(u8, subcmd, "once-agent")) {
         if (sub_args.len < 3) {
-            std.debug.print("Usage: nullclaw cron once-agent <delay> <prompt> [--model <model>] [--session-target <isolated|main>]\n", .{});
+            std.debug.print("Usage: nullclaw cron once-agent <delay> <prompt> [--model <model>] [--session-target <isolated|main>] [--announce] [--channel <name>] [--account <id>] [--to <id>]\n", .{});
             std_compat.process.exit(1);
         }
-        const options = parseCronAgentOptions(sub_args, 3) catch |err| switch (err) {
+        const options = parseCronAgentOptionsMode(sub_args, 3, true) catch |err| switch (err) {
             error.InvalidSessionTarget => {
                 std.debug.print("Invalid --session-target: expected 'isolated' or 'main'\n", .{});
                 std_compat.process.exit(1);
             },
+            // Parser already printed which option was bad.
+            error.UnknownOption, error.MissingOptionValue => std_compat.process.exit(1),
         };
-        try yc.cron.cliAddAgentOnce(allocator, sub_args[1], sub_args[2], options.model, options.session_target);
+        try yc.cron.cliAddAgentOnce(allocator, sub_args[1], sub_args[2], options.model, options.session_target, options.delivery);
     } else if (std.mem.eql(u8, subcmd, "remove")) {
         if (sub_args.len < 2) {
             std.debug.print("Usage: nullclaw cron remove <id>\n", .{});
@@ -2037,6 +2132,7 @@ fn runCron(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
         var verification_mode: ?yc.cron.VerificationMode = null;
         var repair_policy: ?yc.cron.RepairPolicy = null;
         var timeout_secs: ?u32 = null;
+        checkCronOptions(sub_args, 2, cron_update_option_spec) catch std_compat.process.exit(1);
         var i: usize = 2;
         while (i < sub_args.len) : (i += 1) {
             if (std.mem.eql(u8, sub_args[i], "--expression") and i + 1 < sub_args.len) {
@@ -7830,6 +7926,147 @@ test "parseCronAddAgentOptions preserves delivery account flag" {
     try std.testing.expect(!options.delivery.channel_owned);
     try std.testing.expect(!options.delivery.account_id_owned);
     try std.testing.expect(!options.delivery.to_owned);
+}
+
+test "parseCronAgentOptions rejects unknown option" {
+    const args = [_][]const u8{ "add-agent", "* * * * *", "p", "--model", "m", "--bogus", "x" };
+    try std.testing.expectError(error.UnknownOption, parseCronAddAgentOptions(&args));
+    const stray = [_][]const u8{ "once-agent", "5m", "p", "oops" };
+    try std.testing.expectError(error.UnknownOption, parseCronAgentOptions(&stray, 3));
+}
+
+test "parseCronAgentOptions rejects value option missing its value at end of argv" {
+    const value_opts = [_][]const u8{ "--model", "--session-target", "--channel", "--account", "--to", "--tz", "--verify", "--repair" };
+    for (value_opts) |opt| {
+        const args = [_][]const u8{ "add-agent", "* * * * *", "p", opt };
+        try std.testing.expectError(error.MissingOptionValue, parseCronAddAgentOptions(&args));
+    }
+}
+
+test "parseCronAgentOptions rejects value option followed by another flag" {
+    const args = [_][]const u8{ "add-agent", "* * * * *", "p", "--model", "--announce" };
+    try std.testing.expectError(error.MissingOptionValue, parseCronAddAgentOptions(&args));
+    const args2 = [_][]const u8{ "add-agent", "* * * * *", "p", "--to", "--channel", "telegram" };
+    try std.testing.expectError(error.MissingOptionValue, parseCronAddAgentOptions(&args2));
+}
+
+test "parseCronAgentOptions still parses every valid option" {
+    const args = [_][]const u8{
+        "add-agent", "* * * * *",
+        "p",         "--model",
+        "prov/m",    "--session-target",
+        "main",      "--announce",
+        "--channel", "telegram",
+        "--account", "acct",
+        "--to",      "-100123",
+        "--tz",      "+08:00",
+        "--verify",  "exit_only",
+        "--repair",  "retry_once",
+    };
+    const o = try parseCronAddAgentOptions(&args);
+    try std.testing.expectEqualStrings("prov/m", o.model.?);
+    try std.testing.expectEqual(yc.cron.SessionTarget.main, o.session_target);
+    try std.testing.expectEqual(yc.cron.DeliveryMode.always, o.delivery.mode);
+    try std.testing.expectEqualStrings("telegram", o.delivery.channel.?);
+    try std.testing.expectEqualStrings("acct", o.delivery.account_id.?);
+    try std.testing.expectEqualStrings("-100123", o.delivery.to.?);
+    try std.testing.expectEqual(@as(i32, 8 * 3600), o.tz_offset_s);
+    try std.testing.expectEqual(yc.cron.VerificationMode.exit_only, o.verification_mode);
+    try std.testing.expectEqual(yc.cron.RepairPolicy.retry_once, o.repair_policy);
+
+    const none = [_][]const u8{ "once-agent", "5m", "p" };
+    const d = try parseCronAgentOptions(&none, 3);
+    try std.testing.expectEqual(yc.cron.DeliveryMode.none, d.delivery.mode);
+}
+
+test "cron once-agent parses delivery options" {
+    const args = [_][]const u8{
+        "once-agent", "5m",        "remind me",
+        "--model",    "p/m",       "--session-target",
+        "main",       "--channel", "telegram",
+        "--account",  "acct",      "--to",
+        "-100123",
+    };
+    const o = try parseCronAgentOptionsMode(&args, 3, true);
+    try std.testing.expectEqualStrings("telegram", o.delivery.channel.?);
+    try std.testing.expectEqualStrings("acct", o.delivery.account_id.?);
+    try std.testing.expectEqualStrings("-100123", o.delivery.to.?);
+    try std.testing.expectEqual(yc.cron.SessionTarget.main, o.session_target);
+    const ann = [_][]const u8{ "once-agent", "5m", "p", "--announce" };
+    const a = try parseCronAgentOptionsMode(&ann, 3, true);
+    try std.testing.expectEqual(yc.cron.DeliveryMode.always, a.delivery.mode);
+}
+
+test "cron once-agent rejects options a one-shot job cannot use" {
+    const rejected = [_][]const u8{ "--tz", "--verify", "--repair" };
+    for (rejected) |opt| {
+        const args = [_][]const u8{ "once-agent", "5m", "p", opt, "x" };
+        try std.testing.expectError(error.UnknownOption, parseCronAgentOptionsMode(&args, 3, true));
+    }
+    const bogus = [_][]const u8{ "once-agent", "5m", "p", "--bogus" };
+    try std.testing.expectError(error.UnknownOption, parseCronAgentOptionsMode(&bogus, 3, true));
+    // add-agent still accepts them.
+    const tz = [_][]const u8{ "add-agent", "* * * * *", "p", "--tz", "8" };
+    _ = try parseCronAgentOptionsMode(&tz, 3, false);
+}
+
+test "cron add rejects unknown option and missing values" {
+    const spec = cron_shell_option_spec;
+    const unknown = [_][]const u8{ "add", "* * * * *", "echo", "--bogus" };
+    try std.testing.expectError(error.UnknownOption, checkCronOptions(&unknown, 3, spec));
+    const at_end = [_][]const u8{ "add", "* * * * *", "echo", "--tz" };
+    try std.testing.expectError(error.MissingOptionValue, checkCronOptions(&at_end, 3, spec));
+    const before_flag = [_][]const u8{ "add", "* * * * *", "echo", "--verify", "--repair", "retry_once" };
+    try std.testing.expectError(error.MissingOptionValue, checkCronOptions(&before_flag, 3, spec));
+    const ok = [_][]const u8{ "add", "* * * * *", "echo", "--tz", "-5", "--verify", "exit_only", "--repair", "retry_once" };
+    try checkCronOptions(&ok, 3, spec);
+    const bare = [_][]const u8{ "add", "* * * * *", "echo" };
+    try checkCronOptions(&bare, 3, spec);
+}
+
+test "cron add-skill rejects missing scheduler option values but forwards unknown skill args" {
+    const spec = cron_skill_option_spec;
+    const tz_end = [_][]const u8{ "add-skill", "* * * * *", "news", "--tz" };
+    try std.testing.expectError(error.MissingOptionValue, checkCronOptions(&tz_end, 3, spec));
+    const deliver_flag = [_][]const u8{ "add-skill", "* * * * *", "news", "--deliver-to", "--force" };
+    try std.testing.expectError(error.MissingOptionValue, checkCronOptions(&deliver_flag, 3, spec));
+    const skill_args_end = [_][]const u8{ "add-skill", "* * * * *", "news", "--skill-args" };
+    try std.testing.expectError(error.MissingOptionValue, checkCronOptions(&skill_args_end, 3, spec));
+    // Skill passthrough: unknown flags, positionals and everything after `--` are skill args.
+    const ok = [_][]const u8{
+        "add-skill",   "* * * * *",    "news",       "--from",    "A",
+        "positional",  "--deliver-to", "123",        "--account", "main",
+        "--timeout",   "60",           "--tz",       "8",         "--verify",
+        "exit_only",   "--repair",     "alert_only", "--force",   "--skill-args",
+        "--region tw", "--",           "--tz",       "--verify",
+    };
+    try checkCronOptions(&ok, 3, spec);
+}
+
+test "cron update rejects unknown option and missing values but keeps free text values" {
+    const spec = cron_update_option_spec;
+    const unknown = [_][]const u8{ "update", "id1", "--expresion", "* * * * *" };
+    try std.testing.expectError(error.UnknownOption, checkCronOptions(&unknown, 2, spec));
+    const at_end = [_][]const u8{ "update", "id1", "--model" };
+    try std.testing.expectError(error.MissingOptionValue, checkCronOptions(&at_end, 2, spec));
+    const before_flag = [_][]const u8{ "update", "id1", "--model", "--enable" };
+    try std.testing.expectError(error.MissingOptionValue, checkCronOptions(&before_flag, 2, spec));
+    const prompt_end = [_][]const u8{ "update", "id1", "--prompt" };
+    try std.testing.expectError(error.MissingOptionValue, checkCronOptions(&prompt_end, 2, spec));
+    const ok = [_][]const u8{
+        "update",           "id1",
+        "--expression",     "*/5 * * * *",
+        "--command",        "echo hi",
+        "--prompt",         "--dashes are fine in free text",
+        "--model",          "p/m",
+        "--session-target", "main",
+        "--enable",         "--disable",
+        "--tz",             "+08:00",
+        "--verify",         "exit_only",
+        "--repair",         "retry_once",
+        "--timeout",        "90",
+    };
+    try checkCronOptions(&ok, 2, spec);
 }
 
 test "parseCronAddSkillOptions preserves account and deliver-to in both config and skill_args" {

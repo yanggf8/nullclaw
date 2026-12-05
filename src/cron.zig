@@ -4993,6 +4993,152 @@ pub fn cliJobStatus(allocator: std.mem.Allocator, json_out: bool) !void {
     }
 }
 
+/// Fields of a `/cron/add` gateway request. Single source for every CLI path
+/// that talks to the gateway so the body shape cannot drift between commands.
+pub const GatewayAddFields = struct {
+    expression: ?[]const u8 = null,
+    delay: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    /// Already enriched (see `enrichDeliveryRouting`). When non-null,
+    /// `delivery_mode` is ALWAYS sent, including `none`, so the gateway never
+    /// has to infer a mode from channel/to and diverge from the local fallback.
+    delivery: ?DeliveryConfig = null,
+    session_target: ?SessionTarget = null,
+    tz_offset_s: i32 = 0,
+    verification_mode: VerificationMode = .none,
+    repair_policy: RepairPolicy = .none,
+};
+
+/// Build the JSON body for POST /cron/add. Caller owns the returned slice.
+pub fn buildGatewayAddBody(allocator: std.mem.Allocator, f: GatewayAddFields) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, '{');
+    var wrote = false;
+    const strs = [_]struct { []const u8, ?[]const u8 }{
+        .{ "expression", f.expression },
+        .{ "delay", f.delay },
+        .{ "command", f.command },
+        .{ "prompt", f.prompt },
+        .{ "model", f.model },
+    };
+    for (strs) |kv| {
+        if (kv[1]) |v| {
+            if (wrote) try buf.append(allocator, ',');
+            wrote = true;
+            try json_util.appendJsonKeyValue(&buf, allocator, kv[0], v);
+        }
+    }
+    if (f.session_target) |st| {
+        if (wrote) try buf.append(allocator, ',');
+        wrote = true;
+        try json_util.appendJsonKeyValue(&buf, allocator, "session_target", st.asStr());
+    }
+    if (f.delivery) |d| {
+        if (wrote) try buf.append(allocator, ',');
+        wrote = true;
+        try json_util.appendJsonKeyValue(&buf, allocator, "delivery_mode", d.mode.asStr());
+        const opt = [_]struct { []const u8, ?[]const u8 }{
+            .{ "delivery_channel", d.channel },
+            .{ "delivery_account_id", d.account_id },
+            .{ "delivery_to", d.to },
+            .{ "delivery_peer_kind", if (d.peer_kind) |pk| chatTypeAsStr(pk) else null },
+            .{ "delivery_peer_id", d.peer_id },
+            .{ "delivery_thread_id", d.thread_id },
+        };
+        for (opt) |kv| {
+            if (kv[1]) |v| {
+                try buf.append(allocator, ',');
+                try json_util.appendJsonKeyValue(&buf, allocator, kv[0], v);
+            }
+        }
+        if (!d.best_effort) try buf.appendSlice(allocator, ",\"delivery_best_effort\":false");
+    }
+    if (f.tz_offset_s != 0) {
+        if (wrote) try buf.append(allocator, ',');
+        wrote = true;
+        const tz = try std.fmt.allocPrint(allocator, "\"tz_offset_s\":{d}", .{f.tz_offset_s});
+        defer allocator.free(tz);
+        try buf.appendSlice(allocator, tz);
+    }
+    if (f.verification_mode != .none) {
+        if (wrote) try buf.append(allocator, ',');
+        wrote = true;
+        try json_util.appendJsonKeyValue(&buf, allocator, "verification_mode", f.verification_mode.asStr());
+    }
+    if (f.repair_policy != .none) {
+        if (wrote) try buf.append(allocator, ',');
+        wrote = true;
+        try json_util.appendJsonKeyValue(&buf, allocator, "repair_policy", f.repair_policy.asStr());
+    }
+    try buf.append(allocator, '}');
+    return try buf.toOwnedSlice(allocator);
+}
+
+/// Delivery the CLI stores / sends for an agent job, computed once for both the
+/// gateway body and the local fallbacks. Mirrors the gateway handler's
+/// inference: `--announce` already sets `always`; otherwise any of
+/// channel/account/to implies `always`; else `none`. Then peer routing is
+/// enriched.
+pub fn resolveCliDelivery(delivery: DeliveryConfig) DeliveryConfig {
+    var d = delivery;
+    if (d.mode == .none and (d.channel != null or d.account_id != null or d.to != null)) {
+        d.mode = .always;
+    }
+    return enrichDeliveryRouting(d);
+}
+
+/// Build (in `scheduler`) the agent job the CLI will persist locally. The
+/// delivery is enriched here, exactly as `cliAgentAddBody` does for the
+/// gateway path, so both paths store the same routing.
+fn buildCliAgentJob(
+    scheduler: *CronScheduler,
+    expression: []const u8,
+    prompt: []const u8,
+    model: ?[]const u8,
+    session_target: SessionTarget,
+    delivery: DeliveryConfig,
+    tz_offset_s: i32,
+    verification_mode: VerificationMode,
+    repair_policy: RepairPolicy,
+) !*CronJob {
+    const job = try scheduler.addAgentJob(expression, prompt, model, resolveCliDelivery(delivery));
+    job.session_target = session_target;
+    job.tz_offset_s = tz_offset_s;
+    job.verification_mode = verification_mode;
+    job.repair_policy = repair_policy;
+    if (tz_offset_s != 0) {
+        job.next_run_secs = nextRunForCronExpressionTz(expression, std_compat.time.timestamp(), tz_offset_s) catch job.next_run_secs;
+    }
+    return job;
+}
+
+/// Gateway body for `cron add-agent`; enriches delivery like `buildCliAgentJob`.
+fn cliAgentAddBody(
+    allocator: std.mem.Allocator,
+    expression: []const u8,
+    prompt: []const u8,
+    model: ?[]const u8,
+    session_target: SessionTarget,
+    delivery: DeliveryConfig,
+    tz_offset_s: i32,
+    verification_mode: VerificationMode,
+    repair_policy: RepairPolicy,
+) ![]u8 {
+    return buildGatewayAddBody(allocator, .{
+        .expression = expression,
+        .prompt = prompt,
+        .model = model,
+        .session_target = if (session_target != .isolated) session_target else null,
+        .delivery = resolveCliDelivery(delivery),
+        .tz_offset_s = tz_offset_s,
+        .verification_mode = verification_mode,
+        .repair_policy = repair_policy,
+    });
+}
+
 /// CLI: add a recurring cron job.
 pub fn cliAddJob(
     allocator: std.mem.Allocator,
@@ -5004,27 +5150,17 @@ pub fn cliAddJob(
 ) !void {
     if (readGatewayUrl(allocator)) |url| {
         defer allocator.free(url);
-        var body_buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer body_buf.deinit(allocator);
-        body_buf.appendSlice(allocator, "{") catch {};
-        json_util.appendJsonKeyValue(&body_buf, allocator, "expression", expression) catch {};
-        body_buf.appendSlice(allocator, ",") catch {};
-        json_util.appendJsonKeyValue(&body_buf, allocator, "command", command) catch {};
-        if (tz_offset_s != 0) {
-            var tz_buf: [32]u8 = undefined;
-            const tz_str = std.fmt.bufPrint(&tz_buf, ",\"tz_offset_s\":{d}", .{tz_offset_s}) catch "";
-            body_buf.appendSlice(allocator, tz_str) catch {};
+        const body = buildGatewayAddBody(allocator, .{
+            .expression = expression,
+            .command = command,
+            .tz_offset_s = tz_offset_s,
+            .verification_mode = verification_mode,
+            .repair_policy = repair_policy,
+        }) catch null;
+        if (body) |b| {
+            defer allocator.free(b);
+            if (gatewayPost(allocator, url, "/cron/add", b)) return;
         }
-        if (verification_mode != .none) {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "verification_mode", verification_mode.asStr()) catch {};
-        }
-        if (repair_policy != .none) {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "repair_policy", repair_policy.asStr()) catch {};
-        }
-        body_buf.appendSlice(allocator, "}") catch {};
-        if (gatewayPost(allocator, url, "/cron/add", body_buf.items)) return;
     }
 
     // Build the job in-memory to get an ID and computed next_run_secs,
@@ -5089,85 +5225,19 @@ pub fn cliAddAgentJob(
     verification_mode: VerificationMode,
     repair_policy: RepairPolicy,
 ) !void {
-    const enriched_delivery = enrichDeliveryRouting(delivery);
     if (readGatewayUrl(allocator)) |url| {
         defer allocator.free(url);
-        // Build JSON body, escaping string values through json_util
-        var body_buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer body_buf.deinit(allocator);
-        body_buf.appendSlice(allocator, "{") catch {};
-        json_util.appendJsonKeyValue(&body_buf, allocator, "expression", expression) catch {};
-        body_buf.appendSlice(allocator, ",") catch {};
-        json_util.appendJsonKeyValue(&body_buf, allocator, "prompt", prompt) catch {};
-        if (model) |m| {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "model", m) catch {};
-        }
-        if (session_target != .isolated) {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "session_target", session_target.asStr()) catch {};
-        }
-        if (enriched_delivery.mode != .none) {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "delivery_mode", enriched_delivery.mode.asStr()) catch {};
-        }
-        if (enriched_delivery.channel) |ch| {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "delivery_channel", ch) catch {};
-        }
-        if (enriched_delivery.account_id) |account_id| {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "delivery_account_id", account_id) catch {};
-        }
-        if (enriched_delivery.to) |t| {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "delivery_to", t) catch {};
-        }
-        if (enriched_delivery.peer_kind) |peer_kind| {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "delivery_peer_kind", chatTypeAsStr(peer_kind)) catch {};
-        }
-        if (enriched_delivery.peer_id) |peer_id| {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "delivery_peer_id", peer_id) catch {};
-        }
-        if (enriched_delivery.thread_id) |thread_id| {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "delivery_thread_id", thread_id) catch {};
-        }
-        if (!enriched_delivery.best_effort) {
-            body_buf.appendSlice(allocator, ",\"delivery_best_effort\":false") catch {};
-        }
-        if (tz_offset_s != 0) {
-            var tz_buf: [32]u8 = undefined;
-            const tz_str = std.fmt.bufPrint(&tz_buf, ",\"tz_offset_s\":{d}", .{tz_offset_s}) catch "";
-            body_buf.appendSlice(allocator, tz_str) catch {};
-        }
-        if (verification_mode != .none) {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "verification_mode", verification_mode.asStr()) catch {};
-        }
-        if (repair_policy != .none) {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "repair_policy", repair_policy.asStr()) catch {};
-        }
-        body_buf.appendSlice(allocator, "}") catch {};
-        if (body_buf.items.len > 2) {
-            if (gatewayPost(allocator, url, "/cron/add", body_buf.items)) return;
+        const body = cliAgentAddBody(allocator, expression, prompt, model, session_target, delivery, tz_offset_s, verification_mode, repair_policy) catch null;
+        if (body) |b| {
+            defer allocator.free(b);
+            if (gatewayPost(allocator, url, "/cron/add", b)) return;
         }
     }
 
     if (build_options.enable_sqlite) db_blk: {
         var temp = CronScheduler.init(allocator, 65535, true);
         defer temp.deinit();
-        const job = temp.addAgentJob(expression, prompt, model, delivery) catch break :db_blk;
-        job.session_target = session_target;
-        job.tz_offset_s = tz_offset_s;
-        job.verification_mode = verification_mode;
-        job.repair_policy = repair_policy;
-        if (tz_offset_s != 0) {
-            job.next_run_secs = nextRunForCronExpressionTz(expression, std_compat.time.timestamp(), tz_offset_s) catch job.next_run_secs;
-        }
+        const job = buildCliAgentJob(&temp, expression, prompt, model, session_target, delivery, tz_offset_s, verification_mode, repair_policy) catch break :db_blk;
         const db = openCronDb(allocator) catch break :db_blk;
         defer _ = c.sqlite3_close(db);
         ensureCronTable(db) catch break :db_blk;
@@ -5187,14 +5257,7 @@ pub fn cliAddAgentJob(
     defer scheduler.deinit();
     try loadJobs(&scheduler);
 
-    const job = try scheduler.addAgentJob(expression, prompt, model, enriched_delivery);
-    job.session_target = session_target;
-    job.tz_offset_s = tz_offset_s;
-    job.verification_mode = verification_mode;
-    job.repair_policy = repair_policy;
-    if (tz_offset_s != 0) {
-        job.next_run_secs = nextRunForCronExpressionTz(expression, std_compat.time.timestamp(), tz_offset_s) catch job.next_run_secs;
-    }
+    const job = try buildCliAgentJob(&scheduler, expression, prompt, model, session_target, delivery, tz_offset_s, verification_mode, repair_policy);
     try saveJobs(&scheduler);
 
     log.info("Added agent cron job {s}", .{job.id});
@@ -5270,14 +5333,11 @@ pub fn cliAddSkillJob(
 pub fn cliAddOnce(allocator: std.mem.Allocator, delay: []const u8, command: []const u8) !void {
     if (readGatewayUrl(allocator)) |url| {
         defer allocator.free(url);
-        var body_buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer body_buf.deinit(allocator);
-        body_buf.appendSlice(allocator, "{") catch {};
-        json_util.appendJsonKeyValue(&body_buf, allocator, "delay", delay) catch {};
-        body_buf.appendSlice(allocator, ",") catch {};
-        json_util.appendJsonKeyValue(&body_buf, allocator, "command", command) catch {};
-        body_buf.appendSlice(allocator, "}") catch {};
-        if (gatewayPost(allocator, url, "/cron/add", body_buf.items)) return;
+        const body = buildGatewayAddBody(allocator, .{ .delay = delay, .command = command }) catch null;
+        if (body) |b| {
+            defer allocator.free(b);
+            if (gatewayPost(allocator, url, "/cron/add", b)) return;
+        }
     }
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
@@ -5292,6 +5352,39 @@ pub fn cliAddOnce(allocator: std.mem.Allocator, delay: []const u8, command: []co
     log.info("  Cmd    : {s}", .{job.command});
 }
 
+/// Local one-shot agent job for `cron once-agent`; same delivery resolution as
+/// `cliAgentOnceAddBody` (and as add-agent) so both paths store the same routing.
+fn buildCliAgentOnceJob(
+    scheduler: *CronScheduler,
+    delay: []const u8,
+    prompt: []const u8,
+    model: ?[]const u8,
+    session_target: SessionTarget,
+    delivery: DeliveryConfig,
+) !*CronJob {
+    const job = try scheduler.addAgentOnce(delay, prompt, model, resolveCliDelivery(delivery));
+    job.session_target = session_target;
+    return job;
+}
+
+/// Gateway body for `cron once-agent`.
+fn cliAgentOnceAddBody(
+    allocator: std.mem.Allocator,
+    delay: []const u8,
+    prompt: []const u8,
+    model: ?[]const u8,
+    session_target: SessionTarget,
+    delivery: DeliveryConfig,
+) ![]u8 {
+    return buildGatewayAddBody(allocator, .{
+        .delay = delay,
+        .prompt = prompt,
+        .model = model,
+        .session_target = if (session_target != .isolated) session_target else null,
+        .delivery = resolveCliDelivery(delivery),
+    });
+}
+
 /// CLI: add a one-shot delayed agent task.
 pub fn cliAddAgentOnce(
     allocator: std.mem.Allocator,
@@ -5299,34 +5392,22 @@ pub fn cliAddAgentOnce(
     prompt: []const u8,
     model: ?[]const u8,
     session_target: SessionTarget,
+    delivery: DeliveryConfig,
 ) !void {
-    const delivery = DeliveryConfig{};
     if (readGatewayUrl(allocator)) |url| {
         defer allocator.free(url);
-        var body_buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer body_buf.deinit(allocator);
-        body_buf.appendSlice(allocator, "{") catch {};
-        json_util.appendJsonKeyValue(&body_buf, allocator, "delay", delay) catch {};
-        body_buf.appendSlice(allocator, ",") catch {};
-        json_util.appendJsonKeyValue(&body_buf, allocator, "prompt", prompt) catch {};
-        if (model) |m| {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "model", m) catch {};
+        const body = cliAgentOnceAddBody(allocator, delay, prompt, model, session_target, delivery) catch null;
+        if (body) |b| {
+            defer allocator.free(b);
+            if (gatewayPost(allocator, url, "/cron/add", b)) return;
         }
-        if (session_target != .isolated) {
-            body_buf.appendSlice(allocator, ",") catch {};
-            json_util.appendJsonKeyValue(&body_buf, allocator, "session_target", session_target.asStr()) catch {};
-        }
-        body_buf.appendSlice(allocator, "}") catch {};
-        if (gatewayPost(allocator, url, "/cron/add", body_buf.items)) return;
     }
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
     try loadJobs(&scheduler);
 
-    const job = try scheduler.addAgentOnce(delay, prompt, model, delivery);
-    job.session_target = session_target;
+    const job = try buildCliAgentOnceJob(&scheduler, delay, prompt, model, session_target, delivery);
     try saveJobs(&scheduler);
 
     log.info("Added one-shot agent task {s}", .{job.id});
@@ -12607,6 +12688,8 @@ test "detectRunStreak skips runs interrupted by a shutdown" {
 }
 
 test "termExitCode records a signal death as 128+n" {
+    // std.posix.SIG.KILL/TERM do not exist on Windows; keep them unanalyzed there.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(u8, 7), termExitCode(.{ .exited = 7 }));
     try std.testing.expectEqual(@as(u8, 143), termExitCode(.{ .signal = std.posix.SIG.TERM }));
     try std.testing.expectEqual(@as(u8, 137), termExitCode(.{ .signal = std.posix.SIG.KILL }));
@@ -13895,4 +13978,113 @@ test "cron rejects obviously malformed expressions" {
         const result = nextRunForCronExpression(input, 0);
         try std.testing.expect(std.meta.isError(result));
     }
+}
+
+fn expectGatewayBodyMatchesCliJob(raw: DeliveryConfig, expected_mode: DeliveryMode) !void {
+    const a = std.testing.allocator;
+    const body = try cliAgentAddBody(a, "0 7 * * *", "check", null, .isolated, raw, 0, .none, .none);
+    defer a.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    var sched = CronScheduler.init(a, 8, true);
+    defer sched.deinit();
+    const job = try buildCliAgentJob(&sched, "0 7 * * *", "check", null, .isolated, raw, 0, .none, .none);
+    const d = job.delivery;
+    try std.testing.expectEqual(expected_mode, d.mode);
+
+    // delivery_mode must always be present and equal the stored mode.
+    try std.testing.expectEqualStrings(d.mode.asStr(), obj.get("delivery_mode").?.string);
+    const keys = [_]struct { []const u8, ?[]const u8 }{
+        .{ "delivery_channel", d.channel },
+        .{ "delivery_account_id", d.account_id },
+        .{ "delivery_to", d.to },
+        .{ "delivery_peer_kind", if (d.peer_kind) |pk| chatTypeAsStr(pk) else null },
+        .{ "delivery_peer_id", d.peer_id },
+        .{ "delivery_thread_id", d.thread_id },
+    };
+    for (keys) |kv| {
+        if (kv[1]) |want| {
+            try std.testing.expectEqualStrings(want, obj.get(kv[0]).?.string);
+        } else {
+            try std.testing.expect(obj.get(kv[0]) == null);
+        }
+    }
+    const body_best_effort = if (obj.get("delivery_best_effort")) |v| v.bool else true;
+    try std.testing.expectEqual(d.best_effort, body_best_effort);
+}
+
+test "cron add-agent gateway body and local fallback agree on delivery (default, no flags)" {
+    try expectGatewayBodyMatchesCliJob(.{}, .none);
+}
+
+test "cron add-agent gateway body and local fallback agree on delivery (channel without announce)" {
+    try expectGatewayBodyMatchesCliJob(.{ .channel = "telegram", .to = "-100123#topic:77" }, .always);
+    try expectGatewayBodyMatchesCliJob(.{ .account_id = "backup" }, .always);
+    try expectGatewayBodyMatchesCliJob(.{ .to = "chat-1" }, .always);
+}
+
+test "cron add-agent gateway body and local fallback agree on delivery (announce with enrichment)" {
+    try expectGatewayBodyMatchesCliJob(.{ .mode = .always, .channel = "telegram", .account_id = "main", .to = "-100123#topic:77", .best_effort = false }, .always);
+    try expectGatewayBodyMatchesCliJob(.{ .mode = .always, .channel = "signal", .to = "group:abc" }, .always);
+}
+
+test "cron add-agent fallback stores enriched peer routing" {
+    var sched = CronScheduler.init(std.testing.allocator, 8, true);
+    defer sched.deinit();
+    const job = try buildCliAgentJob(&sched, "0 7 * * *", "p", null, .isolated, .{ .mode = .always, .channel = "telegram", .to = "-100123#topic:77" }, 0, .none, .none);
+    try std.testing.expectEqual(agent_routing.ChatType.group, job.delivery.peer_kind.?);
+    try std.testing.expectEqualStrings("-100123", job.delivery.peer_id.?);
+}
+
+test "buildGatewayAddBody always sends delivery_mode when delivery is given" {
+    const a = std.testing.allocator;
+    const with = try buildGatewayAddBody(a, .{ .delay = "5m", .prompt = "p", .delivery = .{} });
+    defer a.free(with);
+    try std.testing.expectEqualStrings("{\"delay\":\"5m\",\"prompt\":\"p\",\"delivery_mode\":\"none\"}", with);
+    const without = try buildGatewayAddBody(a, .{ .expression = "* * * * *", .command = "echo hi", .tz_offset_s = 3600 });
+    defer a.free(without);
+    try std.testing.expectEqualStrings("{\"expression\":\"* * * * *\",\"command\":\"echo hi\",\"tz_offset_s\":3600}", without);
+}
+
+test "cron once-agent with channel and to stores and sends always with routing on both paths" {
+    const a = std.testing.allocator;
+    const raw = DeliveryConfig{ .channel = "telegram", .account_id = "main", .to = "-100123#topic:77" };
+
+    const body = try cliAgentOnceAddBody(a, "5m", "remind me", null, .isolated, raw);
+    defer a.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("5m", obj.get("delay").?.string);
+    try std.testing.expectEqualStrings("always", obj.get("delivery_mode").?.string);
+    try std.testing.expectEqualStrings("telegram", obj.get("delivery_channel").?.string);
+    try std.testing.expectEqualStrings("main", obj.get("delivery_account_id").?.string);
+    try std.testing.expectEqualStrings("-100123#topic:77", obj.get("delivery_to").?.string);
+    try std.testing.expectEqualStrings("group", obj.get("delivery_peer_kind").?.string);
+    try std.testing.expectEqualStrings("-100123", obj.get("delivery_peer_id").?.string);
+
+    var sched = CronScheduler.init(a, 8, true);
+    defer sched.deinit();
+    const job = try buildCliAgentOnceJob(&sched, "5m", "remind me", null, .isolated, raw);
+    try std.testing.expectEqual(DeliveryMode.always, job.delivery.mode);
+    try std.testing.expectEqualStrings("telegram", job.delivery.channel.?);
+    try std.testing.expectEqualStrings("main", job.delivery.account_id.?);
+    try std.testing.expectEqualStrings("-100123#topic:77", job.delivery.to.?);
+    try std.testing.expectEqual(agent_routing.ChatType.group, job.delivery.peer_kind.?);
+    try std.testing.expectEqualStrings("-100123", job.delivery.peer_id.?);
+}
+
+test "cron once-agent without delivery flags stays none on both paths" {
+    const a = std.testing.allocator;
+    const body = try cliAgentOnceAddBody(a, "5m", "p", null, .isolated, .{});
+    defer a.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("none", parsed.value.object.get("delivery_mode").?.string);
+    var sched = CronScheduler.init(a, 8, true);
+    defer sched.deinit();
+    const job = try buildCliAgentOnceJob(&sched, "5m", "p", null, .isolated, .{});
+    try std.testing.expectEqual(DeliveryMode.none, job.delivery.mode);
 }
