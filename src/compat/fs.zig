@@ -304,6 +304,17 @@ pub const Dir = struct {
         try self.toInner().hardLink(old_sub_path, new_dir.toInner(), new_sub_path, shared.io(), options);
     }
 
+    /// Rename that fails with `error.PathAlreadyExists` instead of replacing
+    /// `new_sub_path`. Unlike `hardLink`, this is supported on Windows.
+    pub fn renamePreserve(
+        self: Dir,
+        old_sub_path: []const u8,
+        new_dir: Dir,
+        new_sub_path: []const u8,
+    ) std.Io.Dir.RenamePreserveError!void {
+        try self.toInner().renamePreserve(old_sub_path, new_dir.toInner(), new_sub_path, shared.io());
+    }
+
     pub fn realpathAlloc(self: Dir, allocator: Allocator, sub_path: []const u8) std.Io.Dir.RealPathFileAllocError![]u8 {
         const path_z = try self.toInner().realPathFileAlloc(shared.io(), sub_path, allocator);
         defer allocator.free(path_z);
