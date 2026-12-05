@@ -7621,6 +7621,54 @@ pub fn tickDbScheduler(now: i64) usize {
     return n;
 }
 
+/// Publish `gs` as the active GatewayState and hand it the legacy scheduler the
+/// daemon registered via setSharedScheduler(). The daemon scheduler thread
+/// registers its scheduler once, at startup, usually before gateway.run() has
+/// published its state; setSharedScheduler() then only fills g_shared_scheduler
+/// and runQueueWorker would drop every legacy job ("scheduler not running").
+/// Lock order matches setSharedScheduler(): g_shared_scheduler_mutex,
+/// g_state_mutex, then gs.scheduler_mutex. Running again after a gateway
+/// restart re-wires the still-registered scheduler the same way.
+fn registerGatewayState(gs: *GatewayState) void {
+    g_shared_scheduler_mutex.lock();
+    defer g_shared_scheduler_mutex.unlock();
+    g_state_mutex.lock();
+    defer g_state_mutex.unlock();
+    g_state_ptr = gs;
+    if (g_shared_scheduler) |sched| {
+        gs.scheduler_mutex.lock();
+        defer gs.scheduler_mutex.unlock();
+        gs.scheduler = sched;
+    }
+}
+
+/// Retire `gs` before its owner frees it, on every exit path of run().
+/// After g_state_ptr is cleared no new acquireSchedulerGuard() can pick up `gs`
+/// (it reads g_state_ptr under g_state_mutex). Then wait for a guard that
+/// already holds gs.scheduler_mutex (a daemon scheduler tick) to release it, so
+/// that unlock never touches freed memory, and drop the scheduler pointer so
+/// it cannot dangle after clearSharedScheduler() finds no registered state.
+/// g_state_mutex is released before waiting: a guard holder may take it again.
+fn unregisterGatewayState(gs: *GatewayState) void {
+    {
+        g_state_mutex.lock();
+        defer g_state_mutex.unlock();
+        if (g_state_ptr == gs) g_state_ptr = null;
+    }
+    gs.scheduler_mutex.lock();
+    defer gs.scheduler_mutex.unlock();
+    gs.scheduler = null;
+}
+
+/// Returns true once gateway.run() has registered its GatewayState. Until then
+/// enqueueScheduledJob() fails with error.NoGatewayState, so the daemon's
+/// legacy in-memory scheduler must not tick (it advances next_run first).
+pub fn hasGatewayState() bool {
+    g_state_mutex.lock();
+    defer g_state_mutex.unlock();
+    return g_state_ptr != null;
+}
+
 /// Returns true if a DB-backed CronBackend is active in the gateway state.
 /// The daemon scheduler thread uses this to decide whether to use tickDbScheduler
 /// or the legacy in-memory collectDueJobs path.
@@ -7749,14 +7797,16 @@ fn probeGatewayAddressAvailable(addr: std_compat.net.Address) !void {
         return;
     }
 
-    const probe_conn = std_compat.net.tcpConnectToAddress(addr) catch return;
-    probe_conn.close();
-    return error.AddressInUse;
+    try std_compat.net.probeBindAvailable(addr);
 }
 
 /// Probe and immediately acquire the final listener before gateway runtime
-/// initialization. The final listen remains authoritative for the unavoidable
-/// syscall-sized TOCTOU gap after the best-effort probe.
+/// initialization. Known limitation: the probe is best-effort and the final
+/// listen is NOT an authoritative second check. It uses reuse_address, which
+/// sets SO_REUSEPORT, so two gateways starting at the same instant can both
+/// bind the port (the probe only sees a listener that already exists), and on
+/// macOS/BSD a wildcard/specific-address mix slips past the probe in both
+/// directions. Closing that concurrent-start gap is out of scope here.
 fn listenGatewayAddress(addr: std_compat.net.Address, daemon_mode: bool) !std_compat.net.Server {
     try probeGatewayAddressAvailable(addr);
     return try addr.listen(.{
@@ -7915,14 +7965,8 @@ pub fn run(
 
     // Register this GatewayState as the active state so the scheduler thread
     // can set its scheduler pointer via setSharedScheduler/clearSharedScheduler.
-    g_state_mutex.lock();
-    g_state_ptr = &state;
-    g_state_mutex.unlock();
-    defer {
-        g_state_mutex.lock();
-        if (g_state_ptr == &state) g_state_ptr = null;
-        g_state_mutex.unlock();
-    }
+    registerGatewayState(&state);
+    defer unregisterGatewayState(&state);
 
     // Provider runtime bundle (primary + reliability wrapper) must outlive the accept loop.
     // (from feat/cron-subagent: includes subagent_manager, sec_audit_log, cron_db paths)
@@ -8685,6 +8729,99 @@ test "shared scheduler registration sets and clears global pointer" {
     lockSharedScheduler();
     try std.testing.expect(g_shared_scheduler == null);
     unlockSharedScheduler();
+}
+
+test "registerGatewayState wires a scheduler that registered before the gateway state" {
+    // Regression: the daemon scheduler thread calls setSharedScheduler() once,
+    // while g_state_ptr is still null, so only g_shared_scheduler was set and
+    // runQueueWorker dropped every legacy job because state.scheduler stayed null.
+    var scheduler = cron_mod.CronScheduler.init(std.testing.allocator, 4, true);
+    defer scheduler.deinit();
+    defer clearSharedScheduler();
+
+    var state = GatewayState.init(std.testing.allocator);
+    defer state.deinit();
+
+    setSharedScheduler(&scheduler);
+    try std.testing.expect(state.scheduler == null);
+
+    registerGatewayState(&state);
+    defer unregisterGatewayState(&state);
+    try std.testing.expect(hasGatewayState());
+    try std.testing.expect(state.scheduler == &scheduler);
+
+    // Shutdown still clears it through the normal path.
+    clearSharedScheduler();
+    try std.testing.expect(state.scheduler == null);
+}
+
+test "registerGatewayState leaves scheduler unset when none was registered" {
+    var state = GatewayState.init(std.testing.allocator);
+    defer state.deinit();
+
+    registerGatewayState(&state);
+    defer unregisterGatewayState(&state);
+    try std.testing.expect(hasGatewayState());
+    try std.testing.expect(state.scheduler == null);
+}
+
+test "unregisterGatewayState clears the scheduler and waits for an active scheduler guard" {
+    // Regression: unregister only nulled g_state_ptr, so a scheduler tick still
+    // holding the guard could unlock a GatewayState that run() had already
+    // freed, and gs.scheduler dangled after the scheduler was cleared.
+    var scheduler = cron_mod.CronScheduler.init(std.testing.allocator, 4, true);
+    defer scheduler.deinit();
+    defer clearSharedScheduler();
+    setSharedScheduler(&scheduler);
+
+    var state = GatewayState.init(std.testing.allocator);
+    defer state.deinit();
+    registerGatewayState(&state);
+    defer unregisterGatewayState(&state); // idempotent safety net on failure
+
+    var guard = acquireSchedulerGuard();
+    // Registered after the unregister defer, so it runs first: the guard is
+    // released on every early-error path (even a failed spawn) before unregister
+    // would wait on scheduler_mutex on this same thread. SchedulerGuard.release()
+    // is idempotent, so the explicit release on the success path is not doubled.
+    defer guard.release();
+    try std.testing.expect(guard.gs == &state);
+
+    const Unreg = struct {
+        fn run(gs: *GatewayState, done: *std.atomic.Value(bool)) void {
+            unregisterGatewayState(gs);
+            done.store(true, .release);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    const t = try std.Thread.spawn(.{}, Unreg.run, .{ &state, &done });
+    var joined = false;
+    defer if (!joined) {
+        guard.release();
+        t.join();
+    };
+
+    // No new guard can pick the state up once g_state_ptr is cleared, even
+    // though the first guard is still held. Wait (bounded) for that point.
+    var waited_ms: u32 = 0;
+    while (hasGatewayState() and waited_ms < 10_000) : (waited_ms += 1) {
+        std_compat.thread.sleep(std.time.ns_per_ms);
+    }
+    try std.testing.expect(!hasGatewayState());
+    var late = acquireSchedulerGuard();
+    try std.testing.expect(late.gs == null);
+    late.release();
+
+    // The held guard is a barrier: unregister must still be waiting on it.
+    std_compat.thread.sleep(100 * std.time.ns_per_ms);
+    try std.testing.expect(!done.load(.acquire));
+    try std.testing.expect(state.scheduler == &scheduler);
+
+    guard.release();
+    t.join();
+    joined = true;
+    try std.testing.expect(done.load(.acquire));
+    try std.testing.expect(state.scheduler == null);
 }
 
 test "cron handlers use GatewayState scheduler instead of global pointer" {
@@ -14206,6 +14343,58 @@ test "probeGatewayAddressAvailable returns AddressInUse when port is bound" {
     // Regression: the gateway probe must not silently treat an active listener
     // as available before the final listen call.
     try std.testing.expectError(error.AddressInUse, probeGatewayAddressAvailable(listener.listen_address));
+}
+
+test "probeGatewayAddressAvailable reports AddressInUse for a listener created with reuse_address" {
+    // listenGatewayAddress binds with reuse_address (SO_REUSEADDR + SO_REUSEPORT),
+    // so a second gateway's final listen would succeed next to a live one; the
+    // probe must still see the live listener.
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    const test_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
+    var listener = try test_addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+
+    try std.testing.expectError(error.AddressInUse, probeGatewayAddressAvailable(listener.listen_address));
+}
+
+test "probeGatewayAddressAvailable returns promptly on a free port" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    const port = blk: {
+        const any_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
+        var scratch = try any_addr.listen(.{ .reuse_address = true });
+        defer scratch.deinit();
+        break :blk scratch.listen_address.in.getPort();
+    };
+    const addr = try std_compat.net.Address.resolveIp("127.0.0.1", port);
+
+    // A bind probe is local; it must not depend on connect timeouts. (A connect
+    // probe to a port with no listener can block ~2 minutes on WSL2 mirrored
+    // networking, where the SYN is dropped rather than refused.)
+    const started_ns = std_compat.time.nanoTimestamp();
+    try probeGatewayAddressAvailable(addr);
+    const elapsed_ms: i128 = @divTrunc(std_compat.time.nanoTimestamp() - started_ns, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 1000);
+}
+
+test "probeGatewayAddressAvailable ignores a TIME_WAIT leftover on the port" {
+    // A restarting gateway finds the previous run's connections in TIME_WAIT;
+    // that must not look like a conflicting listener.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const any_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
+    var listener = try any_addr.listen(.{ .reuse_address = true });
+    const addr = listener.listen_address;
+
+    // Server side closes first, so TIME_WAIT lands on the listening port.
+    const client = try std_compat.net.tcpConnectToAddress(addr);
+    var conn = try listener.accept();
+    conn.stream.close();
+    client.close();
+    listener.deinit();
+
+    try probeGatewayAddressAvailable(addr);
 }
 
 test "run returns AddressInUse when port is already bound" {

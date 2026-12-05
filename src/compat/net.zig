@@ -389,6 +389,63 @@ pub fn tcpConnectToAddress(address: Address) !Stream {
     return .{ .handle = stream.socket.handle };
 }
 
+/// Best-effort "is something already bound here" probe: binds a throwaway
+/// socket to `address` with SO_REUSEADDR only (never SO_REUSEPORT) and closes
+/// it again. Returns `error.AddressInUse` when the bind is refused with
+/// EADDRINUSE.
+///
+/// This is deliberately a bind, not a connect. `Address.listen` with
+/// `reuse_address` also sets SO_REUSEPORT, so a second listener can bind next
+/// to a live one and a connect probe would be the only guard; but a connect to
+/// a port with no listener can block for the ~2 minute kernel connect timeout
+/// (SYN dropped, seen on WSL2 mirrored networking), and treating a short
+/// timeout as "free" would let two gateways share a port when the first is
+/// busy. A bind without SO_REUSEPORT is local, instant, and is refused by any
+/// existing listener (Linux: a listening socket on the same address blocks the
+/// bind; SO_REUSEADDR does not override that, and TIME_WAIT leftovers do not
+/// block it). BSD/macOS: SO_REUSEADDR lets a bind succeed next to a socket
+/// bound to a different (e.g. wildcard vs specific) address, so a wildcard
+/// listener is not detected for a specific-address probe there; an exact
+/// address+port conflict is still refused. Known limitation: this only sees a
+/// listener that already exists. The gateway's final `listen` uses
+/// `reuse_address` (SO_REUSEPORT), so it does not catch two gateways that start
+/// at the same instant, and on macOS/BSD a wildcard/specific mix passes in both
+/// directions. Any other bind error (EACCES, EADDRNOTAVAIL, ...) is left for
+/// that `listen` call to report. No-op on Windows/WASI.
+pub fn probeBindAvailable(address: Address) error{AddressInUse}!void {
+    switch (builtin.os.tag) {
+        .windows, .wasi => return,
+        else => {},
+    }
+
+    const family = address.any.family;
+    const addr_len: posix.socklen_t = switch (family) {
+        posix.AF.INET => @sizeOf(posix.sockaddr.in),
+        posix.AF.INET6 => @sizeOf(posix.sockaddr.in6),
+        else => return,
+    };
+
+    const sock_rc = posix.system.socket(family, posix.SOCK.STREAM, 0);
+    const fd: posix.fd_t = switch (posix.errno(sock_rc)) {
+        .SUCCESS => @intCast(sock_rc),
+        else => return,
+    };
+    defer _ = posix.system.close(fd);
+    setSocketCloseOnExec(fd) catch return;
+
+    const one: i32 = 1;
+    if (posix.errno(posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32))) != .SUCCESS) return;
+
+    while (true) {
+        switch (posix.errno(posix.system.bind(fd, &address.any, addr_len))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .ADDRINUSE => return error.AddressInUse,
+            else => return,
+        }
+    }
+}
+
 pub fn tcpConnectToHost(allocator: Allocator, host: []const u8, port: u16) !Stream {
     const addresses = try getAddressList(allocator, host, port);
     defer addresses.deinit();

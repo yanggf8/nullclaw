@@ -8143,14 +8143,22 @@ pub fn dbTickAndEnqueueWithDb(db: *c.sqlite3, now: i64) !usize {
 
         // INSERT into run queue.
         const ins_sql = "INSERT INTO cron_run_queue (job_id, enqueued_at, status) VALUES (?1, ?2, 'pending')";
+        // A failed enqueue must leave the job due (next_run_secs untouched) so
+        // the next tick retries it; advancing it would silently drop the fire.
         var ins_stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(db, ins_sql, -1, &ins_stmt, null) == c.SQLITE_OK) {
-            _ = c.sqlite3_bind_text(ins_stmt, 1, id_str.ptr, @intCast(id_str.len), SQLITE_STATIC);
-            _ = c.sqlite3_bind_int64(ins_stmt, 2, now);
-            _ = c.sqlite3_step(ins_stmt);
-            _ = c.sqlite3_finalize(ins_stmt);
-            enqueued += 1;
+        if (c.sqlite3_prepare_v2(db, ins_sql, -1, &ins_stmt, null) != c.SQLITE_OK) {
+            std.log.scoped(.cron_tick).warn("enqueue of job '{s}' failed (prepare); leaving it due", .{id_str});
+            continue;
         }
+        _ = c.sqlite3_bind_text(ins_stmt, 1, id_str.ptr, @intCast(id_str.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_int64(ins_stmt, 2, now);
+        const ins_rc = c.sqlite3_step(ins_stmt);
+        _ = c.sqlite3_finalize(ins_stmt);
+        if (ins_rc != c.SQLITE_DONE) {
+            std.log.scoped(.cron_tick).warn("enqueue of job '{s}' failed (step rc={d}); leaving it due", .{ id_str, ins_rc });
+            continue;
+        }
+        enqueued += 1;
 
         // Update next_run_secs (or set to 0 for one-shot jobs so they don't re-fire).
         if (one_shot_val != 0) {
@@ -11948,6 +11956,54 @@ test "dbTickAndEnqueue enqueues due jobs and updates next_run_secs" {
     defer _ = c.sqlite3_finalize(stmt);
     try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
     try std.testing.expectEqual(@as(i64, 1), c.sqlite3_column_int64(stmt, 0));
+}
+
+fn testJobNextRunSecs(db: *c.sqlite3, job_id: []const u8) !i64 {
+    var stmt: ?*c.sqlite3_stmt = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "SELECT next_run_secs FROM cron_jobs WHERE id=?1", -1, &stmt, null));
+    defer _ = c.sqlite3_finalize(stmt);
+    _ = c.sqlite3_bind_text(stmt, 1, job_id.ptr, @intCast(job_id.len), SQLITE_STATIC);
+    try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    return c.sqlite3_column_int64(stmt, 0);
+}
+
+test "dbTickAndEnqueue leaves a job due when its queue insert fails" {
+    // Regression: next_run_secs was advanced even when the run-queue INSERT
+    // failed, so the fire was dropped silently. A failed enqueue must keep the
+    // job due so the next tick retries it, exactly once.
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+
+    var iso = try makeIsolatedTestScheduler();
+    defer iso.deinit();
+    const sched = &iso.scheduler;
+
+    const j = try sched.addJob("* * * * *", "echo enqueue-failure");
+    const jid = try std.testing.allocator.dupe(u8, j.id);
+    defer std.testing.allocator.free(jid);
+    if (sched.getMutableJob(jid)) |mj| mj.next_run_secs = 1; // due long ago
+    try dbUpsertAndVerify(sched, sched.getJob(jid).?);
+
+    const db = try openCronDbAtPath(iso.db_path_buf);
+    defer _ = c.sqlite3_close(db);
+    try ensureRunQueueTable(db);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(
+        db,
+        "CREATE TRIGGER fail_queue_insert BEFORE INSERT ON cron_run_queue " ++
+            "BEGIN SELECT RAISE(ABORT, 'queue insert refused'); END",
+        null,
+        null,
+        null,
+    ));
+
+    const now = std_compat.time.timestamp();
+    try std.testing.expectEqual(@as(usize, 0), try dbTickAndEnqueue(iso.db_path_buf, std.testing.allocator, now));
+    try std.testing.expectEqual(@as(i64, 1), try testJobNextRunSecs(db, jid));
+
+    // The insert works again: the very next tick runs the job once and advances it.
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, "DROP TRIGGER fail_queue_insert", null, null, null));
+    try std.testing.expectEqual(@as(usize, 1), try dbTickAndEnqueue(iso.db_path_buf, std.testing.allocator, now));
+    try std.testing.expect((try testJobNextRunSecs(db, jid)) > now);
+    try std.testing.expectEqual(@as(usize, 0), try dbTickAndEnqueue(iso.db_path_buf, std.testing.allocator, now));
 }
 
 test "dbDequeueNextJob returns and marks in_progress" {

@@ -572,6 +572,14 @@ fn mergeSchedulerTickChangesAndSave(
     try cron.saveJobs(&latest);
 }
 
+/// How long the legacy scheduler path sleeps between checks while the gateway
+/// state is not registered yet. Tests shorten it.
+var scheduler_gate_slice_ns: u64 = std.time.ns_per_s;
+
+/// Number of legacy in-memory scheduler ticks that got past the gateway-state
+/// gate. Only read by tests.
+var legacy_ticks_started: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
 /// Scheduler thread — executes due cron jobs and periodically reloads cron.json
 /// so tasks created/updated after daemon startup are picked up without restart.
 fn schedulerThread(allocator: std.mem.Allocator, config: *const Config, state: *DaemonState, event_bus: *bus_mod.Bus) void {
@@ -677,7 +685,20 @@ fn schedulerThread(allocator: std.mem.Allocator, config: *const Config, state: *
             // cycle, then the outer while will re-evaluate.
         }
 
-        // Legacy in-memory path: hold scheduler_mutex only for the in-memory
+        // Legacy in-memory path. collectDueJobs() advances each due job's
+        // next_run (and the merge-save below persists it) before the job is
+        // handed to the run queue, and enqueueScheduledJob() fails with
+        // NoGatewayState until gateway.run() has registered its state. Ticking
+        // before that point advances jobs that then never run, so wait for the
+        // gateway state instead; the job stays due and fires once on the first
+        // tick after it exists.
+        if (!gateway_mod.hasGatewayState()) {
+            std_compat.thread.sleep(scheduler_gate_slice_ns);
+            continue;
+        }
+        _ = legacy_ticks_started.fetchAdd(1, .acq_rel);
+
+        // Hold scheduler_mutex only for the in-memory
         // snapshot + collectDueJobs. Release before any disk I/O.
         var sched_guard = gateway_mod.acquireSchedulerGuard();
 
@@ -3687,6 +3708,70 @@ test "schedulerThread respects shutdown and destroys runtime observer" {
     thread.join();
 
     try std.testing.expect(state.components[0].?.running);
+}
+
+test "schedulerThread legacy path does not tick before the gateway state exists" {
+    // Regression: the legacy in-memory scheduler advanced next_run for jobs
+    // that came due while gateway.run() was still initializing; the following
+    // enqueue failed with NoGatewayState and the fire was lost. Until the
+    // gateway registers its state the thread must not tick at all, and it must
+    // start ticking once the state appears.
+    shutdown_requested.store(false, .release);
+    defer shutdown_requested.store(false, .release);
+
+    const gateway_mod = @import("gateway.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    const config_path = try std.fs.path.joinZ(std.testing.allocator, &.{ tmp_path, "config.json" });
+    defer std.testing.allocator.free(config_path);
+
+    const config = Config{
+        .workspace_dir = tmp_path,
+        .config_path = config_path,
+        .allocator = std.testing.allocator,
+    };
+
+    const saved_slice_ns = scheduler_gate_slice_ns;
+    scheduler_gate_slice_ns = 5 * std.time.ns_per_ms;
+    defer scheduler_gate_slice_ns = saved_slice_ns;
+    legacy_ticks_started.store(0, .release);
+
+    var state = DaemonState{};
+    state.addComponent("scheduler");
+    var event_bus = bus_mod.Bus.init();
+
+    try std.testing.expect(!gateway_mod.hasGatewayState());
+
+    // Cleanup order (defers run in reverse): join the thread first, then drop
+    // the installed state pointer, then free the state, so an assertion failure
+    // below can never free state the scheduler thread still reads.
+    var gw_state = gateway_mod.GatewayState.init(std.testing.allocator);
+    defer gw_state.deinit();
+    defer gateway_mod.clearStatePtrForTest();
+
+    const thread = try std.Thread.spawn(.{ .stack_size = thread_stacks.DAEMON_SERVICE_STACK_SIZE }, schedulerThread, .{
+        std.testing.allocator, &config, &state, &event_bus,
+    });
+    defer {
+        shutdown_requested.store(true, .release);
+        thread.join();
+    }
+
+    // No gateway state: the thread must idle. Give it ample time to (wrongly) tick.
+    std_compat.thread.sleep(300 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 0), legacy_ticks_started.load(.acquire));
+
+    // Gateway state appears (no DB backend, so the legacy path is the one that runs).
+    gateway_mod.setStatePtrForTest(&gw_state);
+
+    var waited_ms: u32 = 0;
+    while (legacy_ticks_started.load(.acquire) == 0 and waited_ms < 10_000) : (waited_ms += 5) {
+        std_compat.thread.sleep(5 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(legacy_ticks_started.load(.acquire) >= 1);
 }
 
 test "recordGatewayFailure requests shutdown for fatal gateway errors" {
