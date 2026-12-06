@@ -635,10 +635,26 @@ pub const GatewayState = struct {
 
     /// Start the single-threaded job run worker.
     pub fn startRunQueue(self: *GatewayState) !void {
+        {
+            // Re-arm a queue that an earlier stopRunQueue() closed.
+            self.run_queue_mutex.lock();
+            defer self.run_queue_mutex.unlock();
+            self.run_queue_stop = false;
+        }
+        // If the worker cannot start, close the queue again so enqueueRunJob()
+        // rejects work instead of piling it up behind a worker that never runs.
+        errdefer {
+            self.run_queue_mutex.lock();
+            defer self.run_queue_mutex.unlock();
+            self.run_queue_stop = true;
+        }
         self.run_queue_thread = try std.Thread.spawn(.{}, runQueueWorker, .{self});
     }
 
-    /// Signal the worker to stop and wait for it to exit.
+    /// Close the queue to new work, wait for the worker to exit, then free any
+    /// ids still queued. enqueueRunJob() rejects work from the moment the queue
+    /// is closed (under run_queue_mutex), so the teardown below cannot race an
+    /// append. Idempotent.
     pub fn stopRunQueue(self: *GatewayState) void {
         {
             self.run_queue_mutex.lock();
@@ -650,16 +666,20 @@ pub const GatewayState = struct {
             t.join();
             self.run_queue_thread = null;
         }
-        // Free any remaining queued ids.
+        self.run_queue_mutex.lock();
+        defer self.run_queue_mutex.unlock();
         for (self.run_queue.items) |id| self.allocator.free(id);
         self.run_queue.deinit(self.allocator);
         self.run_queue = .empty;
     }
 
-    /// Enqueue a job id for sequential execution. Takes ownership of id_dupe.
+    /// Enqueue a job id for sequential execution. Takes ownership of id_dupe on
+    /// success only: on any error (including error.RunQueueStopped once
+    /// stopRunQueue() has closed the queue) the caller still owns and must free it.
     pub fn enqueueRunJob(self: *GatewayState, id_dupe: []const u8) !void {
         self.run_queue_mutex.lock();
         defer self.run_queue_mutex.unlock();
+        if (self.run_queue_stop) return error.RunQueueStopped;
         try self.run_queue.append(self.allocator, id_dupe);
         self.run_queue_cond.signal();
     }
@@ -7575,50 +7595,12 @@ pub fn clearSharedScheduler() void {
 
 /// Route a scheduled job ID to the run queue worker.
 /// Called by the daemon scheduler thread after collectDueJobs().
-/// Takes ownership of id_owned — frees it on error.
+/// Takes ownership of id_owned on success; on error the caller still owns it.
 pub fn enqueueScheduledJob(id_owned: []const u8) !void {
     g_state_mutex.lock();
     defer g_state_mutex.unlock();
     const gs = g_state_ptr orelse return error.NoGatewayState;
     try gs.enqueueRunJob(id_owned);
-}
-
-/// Tick the DB-direct scheduler: find due jobs, insert into cron_run_queue,
-/// advance next_run_secs. Returns number of jobs enqueued, or 0 if no backend.
-/// The daemon scheduler thread calls this instead of collectDueJobs when
-/// cron_db_backend is initialized.
-///
-/// IMPORTANT: g_state_mutex is held only to read the backend pointer, then
-/// released before the DB operation. This prevents the mutex from blocking
-/// HTTP request handlers during the (potentially slow) SQLite transaction.
-pub fn tickDbScheduler(now: i64) usize {
-    // Snapshot the backend pointer under the lock, then release immediately.
-    const be_ptr: ?*cron_db_mod.DbCronBackend = blk: {
-        g_state_mutex.lock();
-        defer g_state_mutex.unlock();
-        const gs = g_state_ptr orelse break :blk null;
-        if (gs.cron_db_backend) |*be| break :blk be;
-        break :blk null;
-    };
-    const be = be_ptr orelse return 0;
-
-    // DB tick runs outside the g_state_mutex — safe because DbCronBackend
-    // opens its own connection per call (WAL mode, multi-reader safe).
-    const n = be.backend().tick(now) catch |err| {
-        std.log.scoped(.scheduler).warn("DbCronBackend.tick failed: {s}", .{@errorName(err)});
-        return 0;
-    };
-
-    if (n > 0) {
-        g_state_mutex.lock();
-        defer g_state_mutex.unlock();
-        if (g_state_ptr) |gs| {
-            gs.run_queue_mutex.lock();
-            defer gs.run_queue_mutex.unlock();
-            gs.run_queue_cond.signal();
-        }
-    }
-    return n;
 }
 
 /// Publish `gs` as the active GatewayState and hand it the legacy scheduler the
@@ -7655,6 +7637,11 @@ fn unregisterGatewayState(gs: *GatewayState) void {
         defer g_state_mutex.unlock();
         if (g_state_ptr == gs) g_state_ptr = null;
     }
+    // Wait out a DB-backend lease (an in-flight scheduler tick) taken before
+    // g_state_ptr was cleared; later ones find no state. Only then may the
+    // caller's defers deinit the DbCronBackend.
+    g_db_lease_mutex.lock();
+    g_db_lease_mutex.unlock();
     gs.scheduler_mutex.lock();
     defer gs.scheduler_mutex.unlock();
     gs.scheduler = null;
@@ -7670,8 +7657,8 @@ pub fn hasGatewayState() bool {
 }
 
 /// Returns true if a DB-backed CronBackend is active in the gateway state.
-/// The daemon scheduler thread uses this to decide whether to use tickDbScheduler
-/// or the legacy in-memory collectDueJobs path.
+/// The daemon scheduler thread uses this to decide whether to run the DB-direct
+/// CronTicker or the legacy in-memory collectDueJobs path.
 pub fn hasDbScheduler() bool {
     g_state_mutex.lock();
     defer g_state_mutex.unlock();
@@ -7679,18 +7666,116 @@ pub fn hasDbScheduler() bool {
     return gs.cron_db_backend != null;
 }
 
-/// Returns the live DbCronBackend vtable value used by the gateway for the
-/// DB-direct scheduler path, or null if the gateway has not yet initialized
-/// the backend. Safe to call from any thread — takes g_state_mutex for the
-/// snapshot, then releases before returning. The fat pointer's inner *ptr
-/// aliases gateway state and is only valid while the gateway is running;
-/// callers (daemon CronTicker) must not outlive the gateway.
+// Serialises the daemon scheduler's use of the gateway-owned DbCronBackend
+// against gateway teardown. Lock order: g_shared_scheduler_mutex ->
+// g_db_lease_mutex -> g_state_mutex -> per-state mutexes. Nothing takes
+// g_db_lease_mutex while holding g_state_mutex.
+var g_db_lease_mutex: std_compat.sync.Mutex = .{};
+
+/// Holds g_db_lease_mutex; `be` is valid until release().
+const DbLease = struct {
+    be: *cron_db_mod.DbCronBackend,
+
+    fn release(_: DbLease) void {
+        g_db_lease_mutex.unlock();
+    }
+};
+
+/// Take the lease on the live DbCronBackend, or null when no gateway state
+/// (or no backend) is registered. unregisterGatewayState() clears the state
+/// pointer and then waits for the lease, so a leased backend is never freed.
+fn acquireDbLease() ?DbLease {
+    g_db_lease_mutex.lock();
+    g_state_mutex.lock();
+    defer g_state_mutex.unlock();
+    if (g_state_ptr) |gs| {
+        if (gs.cron_db_backend) |*be| return .{ .be = be };
+    }
+    g_db_lease_mutex.unlock();
+    return null;
+}
+
+fn leasedTick(_: *anyopaque, now: i64) anyerror!usize {
+    const lease = acquireDbLease() orelse return error.BackendUnavailable;
+    defer lease.release();
+    return lease.be.backend().tick(now);
+}
+
+fn leasedListRows(_: *anyopaque, allocator: std.mem.Allocator, visitor: cron_backend_mod.CronBackend.RowVisitor) anyerror!void {
+    const lease = acquireDbLease() orelse return error.BackendUnavailable;
+    defer lease.release();
+    return lease.be.backend().listRows(allocator, visitor);
+}
+
+fn leasedDeinit(_: *anyopaque) void {}
+
+fn leasedAdd(_: *anyopaque, _: std.mem.Allocator, _: cron_backend_mod.NewJobSpec) anyerror!cron_backend_mod.CronJob {
+    return error.Unsupported;
+}
+fn leasedRemove(_: *anyopaque, _: []const u8) anyerror!bool {
+    return error.Unsupported;
+}
+fn leasedPause(_: *anyopaque, _: []const u8) anyerror!bool {
+    return error.Unsupported;
+}
+fn leasedResume(_: *anyopaque, _: []const u8) anyerror!bool {
+    return error.Unsupported;
+}
+fn leasedUpdate(_: *anyopaque, _: []const u8, _: cron_backend_mod.CronJobPatch) anyerror!bool {
+    return error.Unsupported;
+}
+fn leasedGet(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?cron_backend_mod.CronJob {
+    return error.Unsupported;
+}
+fn leasedGetOutput(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?cron_backend_mod.CronJobOutput {
+    return error.Unsupported;
+}
+fn leasedEnqueue(_: *anyopaque, _: []const u8, _: i64) anyerror!void {
+    return error.Unsupported;
+}
+fn leasedDequeue(_: *anyopaque, _: std.mem.Allocator) anyerror!?cron_backend_mod.DequeueResult {
+    return error.Unsupported;
+}
+fn leasedComplete(_: *anyopaque, _: []const u8, _: i64, _: i64, _: []const u8, _: ?[]const u8, _: bool) anyerror!void {
+    return error.Unsupported;
+}
+fn leasedResetInProgress(_: *anyopaque) anyerror!void {
+    return error.Unsupported;
+}
+
+var g_leased_anchor: u8 = 0;
+const leased_vtable = cron_backend_mod.CronBackend.VTable{
+    .deinit = leasedDeinit,
+    .tick = leasedTick,
+    .add = leasedAdd,
+    .remove = leasedRemove,
+    .pause = leasedPause,
+    .resumeJob = leasedResume,
+    .update = leasedUpdate,
+    .get = leasedGet,
+    .listRows = leasedListRows,
+    .getOutput = leasedGetOutput,
+    .enqueue = leasedEnqueue,
+    .dequeue = leasedDequeue,
+    .complete = leasedComplete,
+    .resetInProgress = leasedResetInProgress,
+};
+
+/// The scheduler-facing handle on the gateway's DB backend, or null if the
+/// gateway has not (yet) initialized one. The returned CronBackend does NOT
+/// point at gateway state: it is a process-lifetime proxy that, on every call,
+/// re-resolves the live backend under a lease that gateway teardown waits for.
+/// While no gateway is registered (shutdown, or between supervisor restarts)
+/// its tick()/listRows() return error.BackendUnavailable instead of touching
+/// freed memory, and they resume on their own once a new gateway registers.
+/// Only tick() and listRows() are forwarded; the other operations return
+/// error.Unsupported (the daemon scheduler needs nothing else).
 pub fn sharedDbBackend() ?cron_backend_mod.CronBackend {
     g_state_mutex.lock();
     defer g_state_mutex.unlock();
     const gs = g_state_ptr orelse return null;
-    if (gs.cron_db_backend) |*be| return be.backend();
-    return null;
+    if (gs.cron_db_backend == null) return null;
+    return .{ .ptr = &g_leased_anchor, .vtable = &leased_vtable };
 }
 
 /// Test-only: install a GatewayState pointer so hasDbScheduler() /
@@ -7787,26 +7872,24 @@ fn nextAcceptSleepMs(previous_sleep_ms: u64, err: anyerror) u64 {
     return @min(base * 2, ACCEPT_ERROR_BACKOFF_MAX_MS);
 }
 
+/// Windows only: the std listen path there can let a second bind succeed, so a
+/// throwaway exclusive listen guards against an already-live listener. POSIX
+/// needs no probe; see listenGatewayAddress.
 fn probeGatewayAddressAvailable(addr: std_compat.net.Address) !void {
-    if (comptime builtin.os.tag == .windows) {
-        var probe_server: ?std_compat.net.Server = addr.listen(.{ .reuse_address = false }) catch |err| switch (err) {
-            error.AddressInUse => return error.AddressInUse,
-            else => null,
-        };
-        if (probe_server) |*server| server.deinit();
-        return;
-    }
-
-    try std_compat.net.probeBindAvailable(addr);
+    if (comptime builtin.os.tag != .windows) return;
+    var probe_server: ?std_compat.net.Server = addr.listen(.{ .reuse_address = false }) catch |err| switch (err) {
+        error.AddressInUse => return error.AddressInUse,
+        else => null,
+    };
+    if (probe_server) |*server| server.deinit();
 }
 
-/// Probe and immediately acquire the final listener before gateway runtime
-/// initialization. Known limitation: the probe is best-effort and the final
-/// listen is NOT an authoritative second check. It uses reuse_address, which
-/// sets SO_REUSEPORT, so two gateways starting at the same instant can both
-/// bind the port (the probe only sees a listener that already exists), and on
-/// macOS/BSD a wildcard/specific-address mix slips past the probe in both
-/// directions. Closing that concurrent-start gap is out of scope here.
+/// Acquire the gateway's listener before gateway runtime initialization.
+/// On POSIX the final bind/listen is itself the authoritative conflict check:
+/// compat Address.listen sets SO_REUSEADDR (rebind over TIME_WAIT) but never
+/// SO_REUSEPORT, so a second gateway, even one starting at the same instant,
+/// gets AddressInUse from the kernel. On macOS/BSD a wildcard-vs-specific
+/// address mix can still bind side by side (SO_REUSEADDR semantics there).
 fn listenGatewayAddress(addr: std_compat.net.Address, daemon_mode: bool) !std_compat.net.Server {
     try probeGatewayAddressAvailable(addr);
     return try addr.listen(.{
@@ -8822,6 +8905,185 @@ test "unregisterGatewayState clears the scheduler and waits for an active schedu
     joined = true;
     try std.testing.expect(done.load(.acquire));
     try std.testing.expect(state.scheduler == null);
+}
+
+/// A GatewayState on a fresh temp cron DB, the way run() wires it, for the
+/// shared-backend lease tests. Initialised in place; deinit() mirrors run()'s
+/// teardown order (unregister, then free the backend).
+const LeaseFixture = struct {
+    tmp: std.testing.TmpDir,
+    db_path: [:0]u8,
+    state: GatewayState,
+
+    fn init(self: *LeaseFixture) !void {
+        const allocator = std.testing.allocator;
+        self.tmp = std.testing.tmpDir(.{});
+        const base = try @import("compat").fs.Dir.wrap(self.tmp.dir).realpathAlloc(allocator, ".");
+        defer allocator.free(base);
+        const path = try std.fmt.allocPrint(allocator, "{s}/lease.db", .{base});
+        defer allocator.free(path);
+        self.db_path = try allocator.dupeZ(u8, path);
+        self.state = GatewayState.init(allocator);
+        self.state.cron_db_backend = try cron_db_mod.DbCronBackend.init(allocator, self.db_path);
+    }
+
+    fn freeBackend(self: *LeaseFixture) void {
+        if (self.state.cron_db_backend) |*be| be.deinit();
+        self.state.cron_db_backend = null;
+    }
+
+    fn deinit(self: *LeaseFixture) void {
+        self.freeBackend();
+        self.state.deinit();
+        std.testing.allocator.free(self.db_path);
+        self.tmp.cleanup();
+    }
+};
+
+test "sharedDbBackend ticker never touches the backend after the gateway unregistered and freed it" {
+    // Regression: sharedDbBackend() handed the ticker a pointer into the
+    // gateway's stack frame; after run() unwound (error exit or restart) the
+    // next tick ran on a freed DbCronBackend. The handle is now a proxy that
+    // re-resolves the live backend on every call.
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    const cron_ticker_mod = @import("cron/ticker.zig");
+
+    var fx: LeaseFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    // Nothing registered yet: no handle.
+    try std.testing.expect(sharedDbBackend() == null);
+
+    registerGatewayState(&fx.state);
+    defer unregisterGatewayState(&fx.state);
+    const handle = sharedDbBackend().?;
+    var shutdown = std.atomic.Value(bool).init(false);
+    var ticker = cron_ticker_mod.CronTicker.init(handle, 1, &shutdown);
+    try std.testing.expectEqual(@as(usize, 0), try ticker.tick(std_compat.time.timestamp()));
+
+    // run() unwinding: unregister, then the backend is freed.
+    unregisterGatewayState(&fx.state);
+    fx.freeBackend();
+    try std.testing.expectError(error.BackendUnavailable, ticker.tick(std_compat.time.timestamp()));
+    var found = false;
+    const Visit = struct {
+        fn visit(ptr: *anyopaque, _: cron_backend_mod.types.CronJobSummary) anyerror!void {
+            const f: *bool = @ptrCast(@alignCast(ptr));
+            f.* = true;
+        }
+    };
+    try std.testing.expectError(error.BackendUnavailable, handle.listRows(std.testing.allocator, .{ .ptr = &found, .visit = Visit.visit }));
+    try std.testing.expect(!found);
+
+    // Supervisor restart: a new gateway registers a new backend; the same
+    // handle (and so the same ticker) resumes without being re-created.
+    var fx2: LeaseFixture = undefined;
+    try fx2.init();
+    defer fx2.deinit();
+    registerGatewayState(&fx2.state);
+    defer unregisterGatewayState(&fx2.state);
+    try std.testing.expectEqual(@as(usize, 0), try ticker.tick(std_compat.time.timestamp()));
+    // The tick ran on the new backend's DB.
+    try std_compat.fs.accessAbsolute(fx2.db_path, .{});
+}
+
+test "unregisterGatewayState waits for an in-flight ticker lease before the backend can be freed" {
+    // Regression: nothing waited for a ticker tick that was already running
+    // when run() unwound, so be.deinit() freed db_path under it.
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+
+    var fx: LeaseFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    registerGatewayState(&fx.state);
+    defer unregisterGatewayState(&fx.state); // idempotent safety net on failure
+
+    // A tick in flight: the lease is held.
+    const lease = acquireDbLease().?;
+    var released = false;
+    defer if (!released) lease.release();
+
+    const Unreg = struct {
+        fn run(gs: *GatewayState, done: *std.atomic.Value(bool)) void {
+            unregisterGatewayState(gs);
+            done.store(true, .release);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    const t = try std.Thread.spawn(.{}, Unreg.run, .{ &fx.state, &done });
+    var joined = false;
+    defer if (!joined) {
+        if (!released) lease.release();
+        released = true;
+        t.join();
+    };
+
+    // The state pointer is cleared first (no new lease can start) ...
+    var waited_ms: u32 = 0;
+    while (hasGatewayState() and waited_ms < 10_000) : (waited_ms += 1) {
+        std_compat.thread.sleep(std.time.ns_per_ms);
+    }
+    try std.testing.expect(!hasGatewayState());
+    try std.testing.expect(sharedDbBackend() == null);
+    // ... but unregister must still be waiting on the held lease.
+    std_compat.thread.sleep(100 * std.time.ns_per_ms);
+    try std.testing.expect(!done.load(.acquire));
+    try std.testing.expectEqualStrings(fx.db_path, lease.be.db_path);
+
+    lease.release();
+    released = true;
+    t.join();
+    joined = true;
+    try std.testing.expect(done.load(.acquire));
+}
+
+test "enqueueRunJob rejects work once the run queue is stopped" {
+    // Regression: stopRunQueue() tore the list down without run_queue_mutex
+    // while g_state_ptr still pointed at the state, so a scheduled enqueue could
+    // append during or after it (data race, leak or double free).
+    var state = GatewayState.init(std.testing.allocator);
+    defer state.deinit();
+
+    try state.enqueueRunJob(try std.testing.allocator.dupe(u8, "queued-before-stop"));
+    state.stopRunQueue();
+
+    const late = try std.testing.allocator.dupe(u8, "late");
+    defer std.testing.allocator.free(late); // still the caller's: enqueue refused it
+    try std.testing.expectError(error.RunQueueStopped, state.enqueueRunJob(late));
+    try std.testing.expectEqual(@as(usize, 0), state.run_queue.items.len);
+
+    // Same through the daemon-facing entry point while the state is registered.
+    registerGatewayState(&state);
+    defer unregisterGatewayState(&state);
+    try std.testing.expectError(error.RunQueueStopped, enqueueScheduledJob(late));
+    try std.testing.expectEqual(@as(usize, 0), state.run_queue.items.len);
+}
+
+test "stopRunQueue frees every queued job id and is idempotent" {
+    var state = GatewayState.init(std.testing.allocator);
+    defer state.deinit();
+    for (0..5) |i| {
+        const id = try std.fmt.allocPrint(std.testing.allocator, "job-{d}", .{i});
+        try state.enqueueRunJob(id);
+    }
+    try std.testing.expectEqual(@as(usize, 5), state.run_queue.items.len);
+    state.stopRunQueue(); // std.testing.allocator fails the test on any leaked id
+    try std.testing.expectEqual(@as(usize, 0), state.run_queue.items.len);
+    state.stopRunQueue();
+}
+
+test "a stopped run queue accepts work again after startRunQueue" {
+    // The stop flag closes the queue to new work; restarting the worker must
+    // reopen it, or a restarted worker would see a queue that refuses everything.
+    var state = GatewayState.init(std.testing.allocator);
+    defer state.deinit();
+    try state.startRunQueue();
+    state.stopRunQueue();
+    try std.testing.expectError(error.RunQueueStopped, state.enqueueRunJob("x"));
+    try state.startRunQueue();
+    try std.testing.expect(!state.run_queue_stop);
+    state.stopRunQueue();
 }
 
 test "cron handlers use GatewayState scheduler instead of global pointer" {
@@ -10744,36 +11006,42 @@ test "interruptedByShutdown waits for a late flag only after a signal" {
     try std.testing.expectEqual(@as(u32, 0), late_probe_calls);
 }
 
-/// Shutdown flag for the worker tests: set once this file exists.
-var test_shutdown_flag_path: []const u8 = "";
+/// Where the worker tests' job script records its attempts. The shutdown
+/// probe below reads it: "shutdown was requested" is only reported once the
+/// job's child has demonstrably run, so no wall-clock timing is involved.
+var test_attempts_path: []const u8 = "";
+/// Probe looks that report "not yet" after the child has run, to model a
+/// shutdown flag that lands after the child was reaped (systemd's cgroup-wide
+/// SIGTERM). Counted per probe call, not per second.
+var test_probe_late_after: u32 = 0;
+var test_probe_calls_after_run: u32 = 0;
 
-fn probeFlagFile() bool {
-    std_compat.fs.accessAbsolute(test_shutdown_flag_path, .{}) catch return false;
-    return true;
+fn probeAfterChildRan() bool {
+    std_compat.fs.accessAbsolute(test_attempts_path, .{}) catch return false;
+    test_probe_calls_after_run += 1;
+    return test_probe_calls_after_run > test_probe_late_after;
 }
 
 const ShutdownJob = struct { command: []const u8, attempts: []const u8 };
 
-/// A job the way a daemon restart meets it: the script counts its attempts,
-/// raises the shutdown flag `flag_delay` seconds after it starts (in the
-/// background, so the flag can land after the child is reaped, as with
-/// systemd's cgroup-wide SIGTERM) and then runs `ending`. The worker's
-/// shutdown probe watches the flag. Returns the `sh <script>` command (the
-/// cron policy refuses redirects in the command itself).
-fn writeShutdownJob(fx: *OriginWorkerFixture, flag_delay: []const u8, ending: []const u8) !ShutdownJob {
+/// A job the way a daemon restart meets it: the script counts its attempts and
+/// then runs `ending`. The worker's shutdown probe reports the shutdown once
+/// the attempts file exists and `late_after_probes` further looks have gone by
+/// (0: already set when the child is reaped). The production grace
+/// (SHUTDOWN_SIGNAL_GRACE_MS) stays in force. Returns the `sh <script>`
+/// command (the cron policy refuses redirects in the command itself).
+fn writeShutdownJob(fx: *OriginWorkerFixture, late_after_probes: u32, ending: []const u8) !ShutdownJob {
     const a = fx.scratch.allocator();
     const base = try @import("compat").fs.Dir.wrap(fx.tmp.dir).realpathAlloc(a, ".");
     const attempts = try std.fmt.allocPrint(a, "{s}/attempts", .{base});
-    test_shutdown_flag_path = try std.fmt.allocPrint(a, "{s}/shutdown", .{base});
-    fx.state.shutdown_probe = probeFlagFile;
+    test_attempts_path = attempts;
+    test_probe_late_after = late_after_probes;
+    test_probe_calls_after_run = 0;
+    fx.state.shutdown_probe = probeAfterChildRan;
     const script = try std.fmt.allocPrint(a, "{s}/job.sh", .{base});
     const f = try std_compat.fs.cwd().createFile(script, .{});
     defer f.close();
-    try f.writeAll(try std.fmt.allocPrint(
-        a,
-        "#!/bin/sh\necho x >> {s}\n( sleep {s}; touch {s} ) >/dev/null 2>&1 &\n{s}\n",
-        .{ attempts, flag_delay, test_shutdown_flag_path, ending },
-    ));
+    try f.writeAll(try std.fmt.allocPrint(a, "#!/bin/sh\necho x >> {s}\n{s}\n", .{ attempts, ending }));
     return .{ .command = try std.fmt.allocPrint(a, "sh {s}", .{script}), .attempts = attempts };
 }
 
@@ -10821,7 +11089,7 @@ test "run-queue worker records a run cut short by shutdown as interrupted, as a 
     var fx: OriginWorkerFixture = undefined;
     try fx.init(true);
     defer fx.deinit();
-    const job = try writeShutdownJob(&fx, "0", "kill -TERM $$");
+    const job = try writeShutdownJob(&fx, 0, "kill -TERM $$");
     try updateTestJob(&fx, fx.job_id, .{ .command = job.command });
 
     try fx.scheduledFire(std_compat.time.timestamp());
@@ -10845,7 +11113,7 @@ test "run-queue worker keeps a delete_after_run job cut short by shutdown" {
     var fx: OriginWorkerFixture = undefined;
     try fx.init(true);
     defer fx.deinit();
-    const job = try writeShutdownJob(&fx, "0", "kill -TERM $$");
+    const job = try writeShutdownJob(&fx, 0, "kill -TERM $$");
     try updateTestJob(&fx, fx.job_id, .{ .command = job.command, .delete_after_run = true });
 
     try fx.scheduledFire(std_compat.time.timestamp());
@@ -10862,7 +11130,7 @@ test "run-queue worker keeps a one-shot job cut short by shutdown queued for the
     var fx: OriginWorkerFixture = undefined;
     try fx.init(true);
     defer fx.deinit();
-    const job = try writeShutdownJob(&fx, "0", "kill -TERM $$");
+    const job = try writeShutdownJob(&fx, 0, "kill -TERM $$");
     const now = std_compat.time.timestamp();
     const once_id = blk: {
         var be = try cron_db_mod.DbCronBackend.init(std.testing.allocator, fx.db_path_z);
@@ -10901,7 +11169,7 @@ test "run-queue worker does not retry a run cut short by shutdown when the flag 
     var fx: OriginWorkerFixture = undefined;
     try fx.init(true);
     defer fx.deinit();
-    const job = try writeShutdownJob(&fx, "0.3", "kill -TERM $$");
+    const job = try writeShutdownJob(&fx, 3, "kill -TERM $$");
     try updateTestJob(&fx, fx.job_id, .{ .command = job.command, .repair_policy = .retry_once });
 
     try fx.scheduledFire(std_compat.time.timestamp());
@@ -10920,7 +11188,7 @@ test "run-queue worker counts a plain failure during shutdown as a failure" {
     var fx: OriginWorkerFixture = undefined;
     try fx.init(true);
     defer fx.deinit();
-    const job = try writeShutdownJob(&fx, "0", "wait\nexit 1");
+    const job = try writeShutdownJob(&fx, 0, "exit 1");
     try updateTestJob(&fx, fx.job_id, .{ .command = job.command });
 
     try fx.scheduledFire(std_compat.time.timestamp());
@@ -14307,84 +14575,42 @@ test "jsonWrapChallenge escapes malicious challenge value" {
 // ── Port conflict detection tests ─────────────────────────────────────
 
 test "listenGatewayAddress acquires final listener before initialization" {
-    // Windows Zig 0.16 socket reuse/exclusive-bind behavior can permit the
-    // second bind instead of reporting AddressInUse (see the probe test below).
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
 
-    // Pick a free ephemeral port rather than probing port 0: a connect to
-    // 127.0.0.1:0 is not reliably refused everywhere (on some WSL2 hosts it
-    // sits in SYN-SENT until the test timeout).
-    const port = blk: {
-        const any_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
-        var scratch = try any_addr.listen(.{ .reuse_address = true });
-        defer scratch.deinit();
-        break :blk scratch.listen_address.in.getPort();
-    };
-    const test_addr = try std_compat.net.Address.resolveIp("127.0.0.1", port);
+    const test_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
     var listener = try listenGatewayAddress(test_addr, false);
     defer listener.deinit();
 
-    // Regression: the final listener, not only the disposable probe, must be
-    // held before gateway runtime initialization starts.
-    try std.testing.expectEqual(port, listener.listen_address.in.getPort());
-    try std.testing.expectError(error.AddressInUse, probeGatewayAddressAvailable(listener.listen_address));
+    // The bound (not the requested) address is reported, and it is live: a
+    // plain connect is accepted by this listener.
+    const port = listener.listen_address.in.getPort();
+    try std.testing.expect(port != 0);
+    const client = try std_compat.net.tcpConnectToAddress(listener.listen_address);
+    defer client.close();
 }
 
-test "probeGatewayAddressAvailable returns AddressInUse when port is bound" {
-    // Windows Zig 0.16 socket reuse/exclusive-bind behavior can permit another
-    // listener instead of reporting AddressInUse; keep this runtime conflict
-    // regression on platforms where the bind semantics are deterministic.
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
-
-    const test_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
-    var listener = try test_addr.listen(.{ .reuse_address = false });
-    defer listener.deinit();
-
-    // Regression: the gateway probe must not silently treat an active listener
-    // as available before the final listen call.
-    try std.testing.expectError(error.AddressInUse, probeGatewayAddressAvailable(listener.listen_address));
-}
-
-test "probeGatewayAddressAvailable reports AddressInUse for a listener created with reuse_address" {
-    // listenGatewayAddress binds with reuse_address (SO_REUSEADDR + SO_REUSEPORT),
-    // so a second gateway's final listen would succeed next to a live one; the
-    // probe must still see the live listener.
+test "listenGatewayAddress refuses a second listen on the same address with AddressInUse" {
+    // Regression: reuse_address used to set SO_REUSEPORT too, so a second
+    // gateway's final bind/listen succeeded next to a live one.
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
 
-    const test_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
-    var listener = try test_addr.listen(.{ .reuse_address = true });
-    defer listener.deinit();
+    const any_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
+    var first = try listenGatewayAddress(any_addr, false);
+    defer first.deinit();
 
-    try std.testing.expectError(error.AddressInUse, probeGatewayAddressAvailable(listener.listen_address));
+    try std.testing.expectError(error.AddressInUse, listenGatewayAddress(first.listen_address, false));
+    try std.testing.expectError(error.AddressInUse, listenGatewayAddress(first.listen_address, true));
+    // Same for a raw reuse_address listen: no SO_REUSEPORT behind it.
+    try std.testing.expectError(error.AddressInUse, first.listen_address.listen(.{ .reuse_address = true }));
 }
 
-test "probeGatewayAddressAvailable returns promptly on a free port" {
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
-
-    const port = blk: {
-        const any_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
-        var scratch = try any_addr.listen(.{ .reuse_address = true });
-        defer scratch.deinit();
-        break :blk scratch.listen_address.in.getPort();
-    };
-    const addr = try std_compat.net.Address.resolveIp("127.0.0.1", port);
-
-    // A bind probe is local; it must not depend on connect timeouts. (A connect
-    // probe to a port with no listener can block ~2 minutes on WSL2 mirrored
-    // networking, where the SYN is dropped rather than refused.)
-    const started_ns = std_compat.time.nanoTimestamp();
-    try probeGatewayAddressAvailable(addr);
-    const elapsed_ms: i128 = @divTrunc(std_compat.time.nanoTimestamp() - started_ns, std.time.ns_per_ms);
-    try std.testing.expect(elapsed_ms < 1000);
-}
-
-test "probeGatewayAddressAvailable ignores a TIME_WAIT leftover on the port" {
+test "listenGatewayAddress binds over a TIME_WAIT leftover on the port" {
     // A restarting gateway finds the previous run's connections in TIME_WAIT;
-    // that must not look like a conflicting listener.
+    // SO_REUSEADDR must let it bind anyway.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const any_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
-    var listener = try any_addr.listen(.{ .reuse_address = true });
+    var listener = try listenGatewayAddress(any_addr, false);
     const addr = listener.listen_address;
 
     // Server side closes first, so TIME_WAIT lands on the listening port.
@@ -14394,7 +14620,19 @@ test "probeGatewayAddressAvailable ignores a TIME_WAIT leftover on the port" {
     client.close();
     listener.deinit();
 
-    try probeGatewayAddressAvailable(addr);
+    var again = try listenGatewayAddress(addr, false);
+    defer again.deinit();
+    try std.testing.expectEqual(addr.in.getPort(), again.listen_address.in.getPort());
+}
+
+test "listenGatewayAddress daemon mode listener is nonblocking" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    const any_addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
+    var listener = try listenGatewayAddress(any_addr, true);
+    defer listener.deinit();
+    // No pending connection: a nonblocking accept returns instead of hanging.
+    try std.testing.expectError(error.WouldBlock, listener.accept());
 }
 
 test "run returns AddressInUse when port is already bound" {

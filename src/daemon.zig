@@ -670,11 +670,12 @@ fn schedulerThread(allocator: std.mem.Allocator, config: *const Config, state: *
             const cron_ticker_mod = @import("cron/ticker.zig");
             const backend_opt = gateway_mod.sharedDbBackend();
             if (backend_opt) |backend| {
-                // Run the ticker inline on this thread. The backend is owned by
-                // GatewayState.cron_db_backend, which is torn down in runInProcess's
-                // defer after shutdown_requested fires. Running inline guarantees
-                // we observe shutdown before returning control to the caller, so
-                // the gateway's deinit cannot race with an in-flight tick.
+                // Run the ticker inline on this thread. `backend` is a leased
+                // proxy, not a pointer into gateway state: each tick re-resolves
+                // the gateway's DbCronBackend under a lease that gateway.run()'s
+                // teardown waits for, and reports error.BackendUnavailable while
+                // no gateway is registered. So the ticker may outlive a gateway
+                // (error exit, supervisor restart) and picks the next one up.
                 var ticker = cron_ticker_mod.CronTicker.init(backend, poll_secs, &shutdown_requested);
                 log.info("scheduler: CronTicker running inline (DbCronBackend)", .{});
                 ticker.run();

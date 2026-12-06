@@ -249,7 +249,34 @@ pub const Address = extern union {
         force_nonblocking: bool = false,
     };
 
+    pub const ListenError = error{
+        AddressInUse,
+        AddressUnavailable,
+        AccessDenied,
+        AddressFamilyUnsupported,
+        ProcessFdQuotaExceeded,
+        SystemFdQuotaExceeded,
+        SystemResources,
+        Unexpected,
+    };
+
+    /// Create, bind and listen a TCP socket.
+    ///
+    /// `reuse_address` means SO_REUSEADDR only (rebinding over TIME_WAIT
+    /// leftovers). On POSIX the socket is created here, not through
+    /// `std.Io.net.IpAddress.listen`, because that sets SO_REUSEPORT as well
+    /// when `reuse_address` is true, which lets a second listener bind next to a
+    /// live one on the same port. Without SO_REUSEPORT the kernel refuses the
+    /// second bind/listen with AddressInUse, atomically. Windows keeps the std
+    /// path.
     pub fn listen(self: Address, options: ListenOptions) !Server {
+        switch (builtin.os.tag) {
+            .windows, .wasi => return self.listenViaStd(options),
+            else => return self.listenPosix(options),
+        }
+    }
+
+    fn listenViaStd(self: Address, options: ListenOptions) !Server {
         const current = self.toCurrent();
         var server = try current.listen(shared.io(), .{
             .reuse_address = options.reuse_address,
@@ -262,6 +289,86 @@ pub const Address = extern union {
         return .{
             .listen_address = Address.fromCurrent(server.socket.address),
             .stream = .{ .handle = server.socket.handle },
+        };
+    }
+
+    fn listenPosix(self: Address, options: ListenOptions) ListenError!Server {
+        if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) unreachable;
+
+        const family = self.any.family;
+        switch (family) {
+            posix.AF.INET, posix.AF.INET6 => {},
+            else => return error.AddressFamilyUnsupported,
+        }
+
+        // Same rule as std/Io/Threaded.zig: SOCK_CLOEXEC at creation where the
+        // platform has it (atomic, no fork/exec window), fcntl only on the
+        // Darwin family and Haiku.
+        const socket_flags_unsupported = comptime builtin.os.tag.isDarwin() or builtin.os.tag == .haiku;
+        const sock_type: u32 = posix.SOCK.STREAM | if (socket_flags_unsupported) 0 else posix.SOCK.CLOEXEC;
+        const fd: posix.fd_t = while (true) {
+            const sock_rc = posix.system.socket(family, sock_type, 0);
+            switch (posix.errno(sock_rc)) {
+                .SUCCESS => break @intCast(sock_rc),
+                .INTR => continue,
+                .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+                .MFILE => return error.ProcessFdQuotaExceeded,
+                .NFILE => return error.SystemFdQuotaExceeded,
+                .NOBUFS, .NOMEM => return error.SystemResources,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+        };
+        errdefer _ = posix.system.close(fd);
+        if (socket_flags_unsupported) setSocketCloseOnExec(fd) catch return error.Unexpected;
+
+        if (options.reuse_address) {
+            const one: i32 = 1;
+            while (true) {
+                switch (posix.errno(posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32)))) {
+                    .SUCCESS => break,
+                    .INTR => continue,
+                    else => |err| return posix.unexpectedErrno(err),
+                }
+            }
+        }
+
+        var bound: Address = self;
+        var addr_len: posix.socklen_t = self.getOsSockLen();
+        while (true) {
+            switch (posix.errno(posix.system.bind(fd, &bound.any, addr_len))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                .ADDRINUSE => return error.AddressInUse,
+                .ADDRNOTAVAIL => return error.AddressUnavailable,
+                .ACCES, .PERM => return error.AccessDenied,
+                .NOMEM, .NOBUFS => return error.SystemResources,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+        }
+
+        while (true) {
+            switch (posix.errno(posix.system.listen(fd, IoNet.default_kernel_backlog))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                .ADDRINUSE => return error.AddressInUse,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+        }
+
+        // Report the address actually bound (matters for port 0).
+        while (true) {
+            addr_len = @sizeOf(Address);
+            switch (posix.errno(posix.system.getsockname(fd, &bound.any, &addr_len))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+        }
+        setSocketNonblocking(fd, options.force_nonblocking) catch return error.Unexpected;
+
+        return .{
+            .listen_address = bound,
+            .stream = .{ .handle = fd },
         };
     }
 };
@@ -387,63 +494,6 @@ pub fn tcpConnectToAddress(address: Address) !Stream {
     errdefer stream.close(shared.io());
     try setSocketNonblocking(stream.socket.handle, false);
     return .{ .handle = stream.socket.handle };
-}
-
-/// Best-effort "is something already bound here" probe: binds a throwaway
-/// socket to `address` with SO_REUSEADDR only (never SO_REUSEPORT) and closes
-/// it again. Returns `error.AddressInUse` when the bind is refused with
-/// EADDRINUSE.
-///
-/// This is deliberately a bind, not a connect. `Address.listen` with
-/// `reuse_address` also sets SO_REUSEPORT, so a second listener can bind next
-/// to a live one and a connect probe would be the only guard; but a connect to
-/// a port with no listener can block for the ~2 minute kernel connect timeout
-/// (SYN dropped, seen on WSL2 mirrored networking), and treating a short
-/// timeout as "free" would let two gateways share a port when the first is
-/// busy. A bind without SO_REUSEPORT is local, instant, and is refused by any
-/// existing listener (Linux: a listening socket on the same address blocks the
-/// bind; SO_REUSEADDR does not override that, and TIME_WAIT leftovers do not
-/// block it). BSD/macOS: SO_REUSEADDR lets a bind succeed next to a socket
-/// bound to a different (e.g. wildcard vs specific) address, so a wildcard
-/// listener is not detected for a specific-address probe there; an exact
-/// address+port conflict is still refused. Known limitation: this only sees a
-/// listener that already exists. The gateway's final `listen` uses
-/// `reuse_address` (SO_REUSEPORT), so it does not catch two gateways that start
-/// at the same instant, and on macOS/BSD a wildcard/specific mix passes in both
-/// directions. Any other bind error (EACCES, EADDRNOTAVAIL, ...) is left for
-/// that `listen` call to report. No-op on Windows/WASI.
-pub fn probeBindAvailable(address: Address) error{AddressInUse}!void {
-    switch (builtin.os.tag) {
-        .windows, .wasi => return,
-        else => {},
-    }
-
-    const family = address.any.family;
-    const addr_len: posix.socklen_t = switch (family) {
-        posix.AF.INET => @sizeOf(posix.sockaddr.in),
-        posix.AF.INET6 => @sizeOf(posix.sockaddr.in6),
-        else => return,
-    };
-
-    const sock_rc = posix.system.socket(family, posix.SOCK.STREAM, 0);
-    const fd: posix.fd_t = switch (posix.errno(sock_rc)) {
-        .SUCCESS => @intCast(sock_rc),
-        else => return,
-    };
-    defer _ = posix.system.close(fd);
-    setSocketCloseOnExec(fd) catch return;
-
-    const one: i32 = 1;
-    if (posix.errno(posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32))) != .SUCCESS) return;
-
-    while (true) {
-        switch (posix.errno(posix.system.bind(fd, &address.any, addr_len))) {
-            .SUCCESS => return,
-            .INTR => continue,
-            .ADDRINUSE => return error.AddressInUse,
-            else => return,
-        }
-    }
 }
 
 pub fn tcpConnectToHost(allocator: Allocator, host: []const u8, port: u16) !Stream {
@@ -689,6 +739,18 @@ test "compat net normalizes listener and stream blocking mode" {
     defer conn.stream.close();
 
     try std.testing.expect(!socketIsNonblocking(conn.stream.handle));
+}
+
+test "compat net listener fd has FD_CLOEXEC set" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+
+    const addr = try Address.resolveIp("127.0.0.1", 0);
+    var server = try addr.listen(.{});
+    defer server.deinit();
+
+    const rc = posix.system.fcntl(server.stream.handle, posix.F.GETFD, @as(usize, 0));
+    try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(rc));
+    try std.testing.expect((@as(usize, @intCast(rc)) & posix.FD_CLOEXEC) != 0);
 }
 
 test "compat net nonblocking listener accept reports WouldBlock when idle" {

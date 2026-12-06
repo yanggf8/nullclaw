@@ -216,8 +216,14 @@ pub const CronTicker = struct {
             watchdog_state.markTick(std_compat.time.monotonicNanoTimestamp());
             const now = std_compat.time.timestamp();
             const enqueued = self.tick(now) catch |err| blk: {
+                // The gateway-owned backend is gone (shutdown, or between
+                // supervisor restarts); keep polling until a new one registers.
+                if (err == error.BackendUnavailable) {
+                    log.debug("tick skipped: backend unavailable", .{});
+                    break :blk @as(usize, 0);
+                }
                 log.warn("tick failed: {s}", .{@errorName(err)});
-                break :blk 0;
+                break :blk @as(usize, 0);
             };
 
             if (enqueued > 0) {
