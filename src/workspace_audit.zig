@@ -120,7 +120,16 @@ pub fn run(allocator: Allocator, options: Options) !u8 {
 }
 
 pub fn buildReport(allocator: Allocator, workspace_dir: []const u8, options: Options) !Report {
-    const repo_root = try resolveRepoRoot(allocator, workspace_dir);
+    return buildReportWithGitEnv(allocator, workspace_dir, options, null);
+}
+
+/// Git children act on the user's repository, so they inherit the environment
+/// on purpose: a pre-commit hook under `git commit -a` / `git commit <paths>`
+/// gets GIT_INDEX_FILE pointing at the temporary index being committed, and
+/// scrubbing it would make the staged audit read the wrong index.
+/// `git_env` overrides that inherited environment (null = this process's).
+fn buildReportWithGitEnv(allocator: Allocator, workspace_dir: []const u8, options: Options, git_env: ?*std_compat.process.EnvMap) !Report {
+    const repo_root = try resolveRepoRoot(allocator, workspace_dir, git_env);
 
     var findings: std.ArrayListUnmanaged(Finding) = .empty;
     errdefer {
@@ -130,15 +139,15 @@ pub fn buildReport(allocator: Allocator, workspace_dir: []const u8, options: Opt
     }
 
     if (options.commit) |commit| {
-        const diff = try readCommitDiff(allocator, workspace_dir, commit);
+        const diff = try readCommitDiff(allocator, workspace_dir, commit, git_env);
         defer allocator.free(diff);
         try scanGitHistoryDiff(allocator, diff, options, &findings);
     } else if (options.range) |range| {
-        const diff = try readRangeDiff(allocator, workspace_dir, range);
+        const diff = try readRangeDiff(allocator, workspace_dir, range, git_env);
         defer allocator.free(diff);
         try scanGitHistoryDiff(allocator, diff, options, &findings);
     } else if (options.staged) {
-        const diff = try readStagedDiff(allocator, workspace_dir);
+        const diff = try readStagedDiff(allocator, workspace_dir, git_env);
         defer allocator.free(diff);
         try scanStagedDiff(allocator, diff, options, &findings);
     } else {
@@ -167,9 +176,10 @@ pub fn buildReport(allocator: Allocator, workspace_dir: []const u8, options: Opt
     return report;
 }
 
-fn resolveRepoRoot(allocator: Allocator, cwd: []const u8) !?[]u8 {
+fn resolveRepoRoot(allocator: Allocator, cwd: []const u8, env: ?*std_compat.process.EnvMap) !?[]u8 {
     const result = process_util.run(allocator, &.{ "git", "rev-parse", "--show-toplevel" }, .{
         .cwd = cwd,
+        .env_map = env,
         .max_output_bytes = 32 * 1024,
     }) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -191,9 +201,10 @@ fn resolveRepoRoot(allocator: Allocator, cwd: []const u8) !?[]u8 {
     return try allocator.dupe(u8, trimmed);
 }
 
-fn readStagedDiff(allocator: Allocator, cwd: []const u8) ![]u8 {
+fn readStagedDiff(allocator: Allocator, cwd: []const u8, env: ?*std_compat.process.EnvMap) ![]u8 {
     const version = process_util.run(allocator, &.{ "git", "--version" }, .{
         .cwd = cwd,
+        .env_map = env,
         .max_output_bytes = 16 * 1024,
     }) catch |err| switch (err) {
         error.FileNotFound => return AuditError.GitUnavailable,
@@ -204,6 +215,7 @@ fn readStagedDiff(allocator: Allocator, cwd: []const u8) ![]u8 {
 
     const result = process_util.run(allocator, &.{ "git", "diff", "--cached", "--unified=0", "--no-color", "--", "." }, .{
         .cwd = cwd,
+        .env_map = env,
         .max_output_bytes = MAX_DIFF_BYTES,
     }) catch |err| switch (err) {
         error.FileNotFound => return AuditError.GitUnavailable,
@@ -220,10 +232,11 @@ fn readStagedDiff(allocator: Allocator, cwd: []const u8) ![]u8 {
     return result.stdout;
 }
 
-fn readCommitDiff(allocator: Allocator, cwd: []const u8, commit: []const u8) ![]u8 {
+fn readCommitDiff(allocator: Allocator, cwd: []const u8, commit: []const u8, env: ?*std_compat.process.EnvMap) ![]u8 {
     if (commit.len == 0) return AuditError.InvalidHistoryTarget;
     const version = process_util.run(allocator, &.{ "git", "--version" }, .{
         .cwd = cwd,
+        .env_map = env,
         .max_output_bytes = 16 * 1024,
     }) catch |err| switch (err) {
         error.FileNotFound => return AuditError.GitUnavailable,
@@ -234,6 +247,7 @@ fn readCommitDiff(allocator: Allocator, cwd: []const u8, commit: []const u8) ![]
 
     const result = process_util.run(allocator, &.{ "git", "show", "--format=", "--unified=0", "--no-color", commit, "--", "." }, .{
         .cwd = cwd,
+        .env_map = env,
         .max_output_bytes = MAX_DIFF_BYTES,
     }) catch |err| switch (err) {
         error.FileNotFound => return AuditError.GitUnavailable,
@@ -250,10 +264,11 @@ fn readCommitDiff(allocator: Allocator, cwd: []const u8, commit: []const u8) ![]
     return result.stdout;
 }
 
-fn readRangeDiff(allocator: Allocator, cwd: []const u8, range: []const u8) ![]u8 {
+fn readRangeDiff(allocator: Allocator, cwd: []const u8, range: []const u8, env: ?*std_compat.process.EnvMap) ![]u8 {
     if (range.len == 0 or std.mem.indexOf(u8, range, "..") == null) return AuditError.InvalidHistoryTarget;
     const version = process_util.run(allocator, &.{ "git", "--version" }, .{
         .cwd = cwd,
+        .env_map = env,
         .max_output_bytes = 16 * 1024,
     }) catch |err| switch (err) {
         error.FileNotFound => return AuditError.GitUnavailable,
@@ -264,6 +279,7 @@ fn readRangeDiff(allocator: Allocator, cwd: []const u8, range: []const u8) ![]u8
 
     const result = process_util.run(allocator, &.{ "git", "diff", "--unified=0", "--no-color", range, "--", "." }, .{
         .cwd = cwd,
+        .env_map = env,
         .max_output_bytes = MAX_DIFF_BYTES,
     }) catch |err| switch (err) {
         error.FileNotFound => return AuditError.GitUnavailable,
@@ -1400,7 +1416,7 @@ test "workspace audit ignores vendored paths by default" {
 }
 
 fn gitAvailable(allocator: Allocator) bool {
-    const result = process_util.run(allocator, &.{ "git", "--version" }, .{
+    const result = process_util.runGit(allocator, &.{ "git", "--version" }, .{
         .max_output_bytes = 16 * 1024,
     }) catch return false;
     defer result.deinit(allocator);
@@ -1417,7 +1433,7 @@ test "workspace audit staged diff finds raw token in added line" {
     defer std.testing.allocator.free(workspace);
 
     {
-        const init = try process_util.run(std.testing.allocator, &.{ "git", "init" }, .{
+        const init = try process_util.runGit(std.testing.allocator, &.{ "git", "init" }, .{
             .cwd = workspace,
             .max_output_bytes = 64 * 1024,
         });
@@ -1431,7 +1447,7 @@ test "workspace audit staged diff finds raw token in added line" {
     });
 
     {
-        const add = try process_util.run(std.testing.allocator, &.{ "git", "add", "config.txt" }, .{
+        const add = try process_util.runGit(std.testing.allocator, &.{ "git", "add", "config.txt" }, .{
             .cwd = workspace,
             .max_output_bytes = 64 * 1024,
         });
@@ -1439,10 +1455,63 @@ test "workspace audit staged diff finds raw token in added line" {
         if (!add.success) return error.SkipZigTest;
     }
 
-    var report = try buildReport(std.testing.allocator, workspace, .{
+    var scrubbed_env = try process_util.initGitEnvMap(std.testing.allocator);
+    defer scrubbed_env.deinit();
+    var report = try buildReportWithGitEnv(std.testing.allocator, workspace, .{
         .workspace_dir = workspace,
         .staged = true,
+    }, &scrubbed_env);
+    defer report.deinit(std.testing.allocator);
+
+    try std.testing.expect(report.findings.len >= 1);
+    try std.testing.expectEqual(FindingSource.git_staged_diff, report.findings[0].source);
+}
+
+test "workspace audit staged diff honours an inherited GIT_INDEX_FILE" {
+    if (!gitAvailable(std.testing.allocator)) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const workspace = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(workspace);
+
+    {
+        const init = try process_util.runGit(std.testing.allocator, &.{ "git", "init" }, .{
+            .cwd = workspace,
+            .max_output_bytes = 64 * 1024,
+        });
+        defer init.deinit(std.testing.allocator);
+        if (!init.success) return error.SkipZigTest;
+    }
+
+    try std_compat.fs.Dir.wrap(tmp.dir).writeFile(.{
+        .sub_path = "config.txt",
+        .data = "Bearer ghp_abcd1234567890secret\n",
     });
+
+    // What `git commit -a` / `git commit <paths>` exports into a pre-commit
+    // hook: a temporary index that holds exactly what is being committed.
+    const alt_index = try std_compat.fs.path.join(std.testing.allocator, &.{ workspace, "alt-index" });
+    defer std.testing.allocator.free(alt_index);
+    var hook_env = try process_util.initGitEnvMap(std.testing.allocator);
+    defer hook_env.deinit();
+    try hook_env.put("GIT_INDEX_FILE", alt_index);
+
+    {
+        const add = try process_util.run(std.testing.allocator, &.{ "git", "add", "config.txt" }, .{
+            .cwd = workspace,
+            .env_map = &hook_env,
+            .max_output_bytes = 64 * 1024,
+        });
+        defer add.deinit(std.testing.allocator);
+        try std.testing.expect(add.success);
+    }
+
+    var report = try buildReportWithGitEnv(std.testing.allocator, workspace, .{
+        .workspace_dir = workspace,
+        .staged = true,
+    }, &hook_env);
     defer report.deinit(std.testing.allocator);
 
     try std.testing.expect(report.findings.len >= 1);
@@ -1459,7 +1528,7 @@ test "workspace audit commit scan finds token in history diff" {
     defer std.testing.allocator.free(workspace);
 
     {
-        const init = try process_util.run(std.testing.allocator, &.{ "git", "init" }, .{
+        const init = try process_util.runGit(std.testing.allocator, &.{ "git", "init" }, .{
             .cwd = workspace,
             .max_output_bytes = 64 * 1024,
         });
@@ -1468,7 +1537,7 @@ test "workspace audit commit scan finds token in history diff" {
     }
 
     {
-        const email = try process_util.run(std.testing.allocator, &.{ "git", "config", "user.email", "audit-demo@example.test" }, .{
+        const email = try process_util.runGit(std.testing.allocator, &.{ "git", "config", "user.email", "audit-demo@example.test" }, .{
             .cwd = workspace,
             .max_output_bytes = 64 * 1024,
         });
@@ -1476,7 +1545,7 @@ test "workspace audit commit scan finds token in history diff" {
         if (!email.success) return error.SkipZigTest;
     }
     {
-        const name = try process_util.run(std.testing.allocator, &.{ "git", "config", "user.name", "Audit Demo" }, .{
+        const name = try process_util.runGit(std.testing.allocator, &.{ "git", "config", "user.name", "Audit Demo" }, .{
             .cwd = workspace,
             .max_output_bytes = 64 * 1024,
         });
@@ -1490,7 +1559,7 @@ test "workspace audit commit scan finds token in history diff" {
     });
 
     {
-        const add = try process_util.run(std.testing.allocator, &.{ "git", "add", "history.env" }, .{
+        const add = try process_util.runGit(std.testing.allocator, &.{ "git", "add", "history.env" }, .{
             .cwd = workspace,
             .max_output_bytes = 64 * 1024,
         });
@@ -1498,7 +1567,7 @@ test "workspace audit commit scan finds token in history diff" {
         if (!add.success) return error.SkipZigTest;
     }
     {
-        const commit = try process_util.run(std.testing.allocator, &.{ "git", "commit", "-m", "add history secret fixture" }, .{
+        const commit = try process_util.runGit(std.testing.allocator, &.{ "git", "commit", "-m", "add history secret fixture" }, .{
             .cwd = workspace,
             .max_output_bytes = 64 * 1024,
         });
@@ -1506,7 +1575,7 @@ test "workspace audit commit scan finds token in history diff" {
         if (!commit.success) return error.SkipZigTest;
     }
 
-    const rev = try process_util.run(std.testing.allocator, &.{ "git", "rev-parse", "HEAD" }, .{
+    const rev = try process_util.runGit(std.testing.allocator, &.{ "git", "rev-parse", "HEAD" }, .{
         .cwd = workspace,
         .max_output_bytes = 64 * 1024,
     });
@@ -1514,10 +1583,12 @@ test "workspace audit commit scan finds token in history diff" {
     if (!rev.success) return error.SkipZigTest;
 
     const commit_sha = std.mem.trim(u8, rev.stdout, " \r\n\t");
-    var report = try buildReport(std.testing.allocator, workspace, .{
+    var scrubbed_env = try process_util.initGitEnvMap(std.testing.allocator);
+    defer scrubbed_env.deinit();
+    var report = try buildReportWithGitEnv(std.testing.allocator, workspace, .{
         .workspace_dir = workspace,
         .commit = commit_sha,
-    });
+    }, &scrubbed_env);
     defer report.deinit(std.testing.allocator);
 
     try std.testing.expect(report.findings.len >= 1);

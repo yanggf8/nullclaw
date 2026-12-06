@@ -849,6 +849,84 @@ fn normalizeCapturedOutputOwned(allocator: std.mem.Allocator, input: []u8) ![]u8
     return lossy;
 }
 
+/// Repo-local git environment variables, exactly the set
+/// `git rev-parse --local-env-vars` prints. When nullclaw itself runs inside a
+/// git hook (or an alias / `git rebase --exec`), git has exported these for the
+/// OUTER repository; a `git` child that inherits them ignores its own cwd / `-C`
+/// and operates on that outer repository instead.
+const git_local_env_vars = [_][]const u8{
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+};
+
+/// Remove repo-local git variables from `env`, including the numbered
+/// GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> pairs that GIT_CONFIG_COUNT
+/// introduces. User-level selection (HOME, GIT_CONFIG_GLOBAL, GIT_SSH, ...)
+/// is deliberately kept.
+pub fn scrubGitLocalEnv(env: *std_compat.process.EnvMap) !void {
+    for (git_local_env_vars) |name| _ = env.swapRemove(name);
+
+    const allocator = env.allocator;
+    while (true) {
+        var victim: ?[]u8 = null;
+        var it = env.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (std.mem.startsWith(u8, key, "GIT_CONFIG_KEY_") or std.mem.startsWith(u8, key, "GIT_CONFIG_VALUE_")) {
+                victim = try allocator.dupe(u8, key);
+                break;
+            }
+        }
+        const name = victim orelse return;
+        defer allocator.free(name);
+        _ = env.swapRemove(name);
+    }
+}
+
+/// Build a copy of the process environment that is safe to hand to a `git`
+/// child: see `scrubGitLocalEnv`. Caller owns the map (`deinit`).
+pub fn initGitEnvMap(allocator: std.mem.Allocator) !std_compat.process.EnvMap {
+    return initGitEnvMapFrom(allocator, null);
+}
+
+/// `initGitEnvMap` starting from `parent` instead of the process environment
+/// (null = process environment). Lets tests simulate a hook-polluted parent.
+pub fn initGitEnvMapFrom(allocator: std.mem.Allocator, parent: ?*const std_compat.process.EnvMap) !std_compat.process.EnvMap {
+    var env = if (parent) |p| try p.clone(allocator) else try std_compat.process.getEnvMap(allocator);
+    errdefer env.deinit();
+    try scrubGitLocalEnv(&env);
+    return env;
+}
+
+/// `run` for a `git` child: same behaviour, but the child never sees an
+/// inherited repo-local git environment. `opts.env_map` must be unset.
+pub fn runGit(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    opts: RunOptions,
+) !RunResult {
+    std.debug.assert(opts.env_map == null);
+    var env = try initGitEnvMap(allocator);
+    defer env.deinit();
+    var scrubbed = opts;
+    scrubbed.env_map = &env;
+    return run(allocator, argv, scrubbed);
+}
+
 /// Run a child process, capture stdout and stderr, and return the result.
 ///
 /// The caller owns the returned stdout and stderr buffers.
@@ -2025,4 +2103,25 @@ test "signalChildStop grace is wall-clock bounded when every sleep overshoots" {
     const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - start_ns;
     try std.testing.expect(elapsed_ns >= grace_ns);
     try std.testing.expect(elapsed_ns < grace_ns + std.time.ns_per_s);
+}
+
+test "scrubGitLocalEnv removes repo-local git variables and keeps the rest" {
+    var env = std_compat.process.EnvMap.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GIT_DIR", "/outer/.git");
+    try env.put("GIT_INDEX_FILE", "/outer/.git/index");
+    try env.put("GIT_NAMESPACE", "ns");
+    try env.put("GIT_CONFIG_COUNT", "2");
+    try env.put("GIT_CONFIG_KEY_0", "a.b");
+    try env.put("GIT_CONFIG_VALUE_0", "c");
+    try env.put("GIT_CONFIG_KEY_1", "d.e");
+    try env.put("GIT_CONFIG_VALUE_1", "f");
+    try env.put("GIT_SSH_COMMAND", "ssh -i key");
+    try env.put("HOME", "/home/x");
+
+    try scrubGitLocalEnv(&env);
+
+    try std.testing.expectEqual(@as(usize, 2), env.count());
+    try std.testing.expectEqualStrings("ssh -i key", env.get("GIT_SSH_COMMAND").?);
+    try std.testing.expectEqualStrings("/home/x", env.get("HOME").?);
 }

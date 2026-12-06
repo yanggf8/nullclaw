@@ -6,6 +6,11 @@
 # is the binary the systemd service and cron runs execute, and a push must not
 # swap a debug build in under them.
 
+# git exports repo-local variables (GIT_DIR, GIT_INDEX_FILE, ...) into hooks,
+# notably when pushing from a linked worktree. Tests that run `git` in temp
+# dirs would otherwise act on THIS repository (bare=true, staged files).
+unset $(git rev-parse --local-env-vars)
+
 echo "Building exe..."
 zig build -p .zig-cache/pre-push-out 2>&1
 if [ $? -ne 0 ]; then

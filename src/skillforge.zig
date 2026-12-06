@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const std_compat = @import("compat");
 const http_util = @import("http_util.zig");
 const json_miniparse = @import("json_miniparse.zig");
+const process_util = @import("tools/process_util.zig");
 
 // SkillForge -- skill auto-discovery, evaluation, and integration engine.
 //
@@ -406,10 +407,14 @@ fn cloneErrorMessage(err: anyerror) []const u8 {
 }
 
 fn cloneRepoWithGit(allocator: std.mem.Allocator, repo_url: []const u8, target_path: []const u8) !void {
+    // Scrub: clones into a fresh nullclaw-chosen target_path, not the caller's repo.
+    var git_env = process_util.initGitEnvMap(allocator) catch return error.CloneSpawnFailed;
+    defer git_env.deinit();
     var child = std_compat.process.Child.init(
         &.{ "git", "clone", "--depth", "1", repo_url, target_path },
         allocator,
     );
+    child.env_map = &git_env;
     child.stderr_behavior = .Pipe;
     child.stdout_behavior = .Pipe;
 

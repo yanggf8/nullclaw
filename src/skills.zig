@@ -8,6 +8,7 @@ const platform = @import("platform.zig");
 const json_miniparse = @import("json_miniparse.zig");
 const observability = @import("observability.zig");
 const skillforge = @import("skillforge.zig");
+const process_util = @import("tools/process_util.zig");
 
 // Skills — user-defined capabilities loaded from disk.
 //
@@ -2358,6 +2359,18 @@ fn installSkillFromGit(
     workspace_dir: []const u8,
     detail_out: ?*?[]u8,
 ) !void {
+    return installSkillFromGitWithParentEnv(allocator, source, workspace_dir, detail_out, null);
+}
+
+/// `parent_env` is the environment the git child would inherit (null = this
+/// process's). Repo-local git variables in it are always scrubbed.
+fn installSkillFromGitWithParentEnv(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    workspace_dir: []const u8,
+    detail_out: ?*?[]u8,
+    parent_env: ?*const std_compat.process.EnvMap,
+) !void {
     const skills_dir_path = try std.fmt.allocPrint(allocator, "{s}/skills", .{workspace_dir});
     defer allocator.free(skills_dir_path);
     std_compat.fs.makeDirAbsolute(skills_dir_path) catch |err| switch (err) {
@@ -2368,10 +2381,14 @@ fn installSkillFromGit(
     var before = try snapshotSkillChildren(allocator, skills_dir_path);
     defer freePathSnapshot(allocator, &before);
 
+    // Scrub: clone into a fresh nullclaw-created target, never the caller's (hook's) repo.
+    var git_env = try process_util.initGitEnvMapFrom(allocator, parent_env);
+    defer git_env.deinit();
     const clone_result = std_compat.process.Child.run(.{
         .allocator = allocator,
         .argv = &.{ "git", "clone", "--depth", "1", source },
         .cwd = skills_dir_path,
+        .env_map = &git_env,
         .max_output_bytes = 64 * 1024,
     }) catch |err| switch (err) {
         error.FileNotFound => {
@@ -2810,11 +2827,16 @@ pub fn syncCommunitySkills(allocator: std.mem.Allocator, workspace_dir: []const 
         break :blk true;
     };
 
+    // Scrub: the community-skills checkout is nullclaw-managed under its own dir.
+    var git_env = process_util.initGitEnvMap(allocator) catch return;
+    defer git_env.deinit();
+
     if (!dir_exists) {
         // Clone
         _ = std_compat.process.Child.run(.{
             .allocator = allocator,
             .argv = &.{ "git", "clone", "--depth", "1", OPEN_SKILLS_REPO_URL, community_dir },
+            .env_map = &git_env,
             .max_output_bytes = 8192,
         }) catch return; // git unavailable — graceful degradation
     } else {
@@ -2822,6 +2844,7 @@ pub fn syncCommunitySkills(allocator: std.mem.Allocator, workspace_dir: []const 
         _ = std_compat.process.Child.run(.{
             .allocator = allocator,
             .argv = &.{ "git", "-C", community_dir, "pull", "--ff-only" },
+            .env_map = &git_env,
             .max_output_bytes = 8192,
         }) catch return; // git unavailable — graceful degradation
     }
@@ -3003,10 +3026,15 @@ pub fn syncCommunitySkillsResult(allocator: std.mem.Allocator, workspace_dir: []
         break :blk true;
     };
 
+    // Scrub: the community-skills checkout is nullclaw-managed under its own dir.
+    var git_env = try process_util.initGitEnvMap(allocator);
+    defer git_env.deinit();
+
     if (!dir_exists) {
         _ = std_compat.process.Child.run(.{
             .allocator = allocator,
             .argv = &.{ "git", "clone", "--depth", "1", OPEN_SKILLS_REPO_URL, community_dir },
+            .env_map = &git_env,
             .max_output_bytes = 8192,
         }) catch {
             return SyncResult{
@@ -3019,6 +3047,7 @@ pub fn syncCommunitySkillsResult(allocator: std.mem.Allocator, workspace_dir: []
         _ = std_compat.process.Child.run(.{
             .allocator = allocator,
             .argv = &.{ "git", "-C", community_dir, "pull", "--ff-only" },
+            .env_map = &git_env,
             .max_output_bytes = 8192,
         }) catch {
             const count = countMdFiles(community_dir);
@@ -3048,8 +3077,14 @@ pub fn freeSyncResult(allocator: std.mem.Allocator, result: *const SyncResult) v
 
 // ── Tests ───────────────────────────────────────────────────────
 
+/// Test helper: run a fixture command (git) with the repo-local git
+/// environment scrubbed, so a suite started from a git hook cannot write into
+/// the hook's repository.
 fn runCommand(allocator: std.mem.Allocator, argv: []const []const u8) !void {
+    var env = try process_util.initGitEnvMap(allocator);
+    defer env.deinit();
     var child = std_compat.process.Child.init(argv, allocator);
+    child.env_map = &env;
     child.stdout_behavior = .Ignore;
     child.stderr_behavior = .Ignore;
     child.spawn() catch |err| switch (err) {
@@ -4745,6 +4780,74 @@ test "installSkillFromGit installs from local git repository" {
     try std.testing.expectEqualStrings("# Git Skill\nInstalled from git.", normalized_instructions);
 }
 
+test "installSkillFromGit ignores an inherited repo-local git environment" {
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+    const compat_fs = @import("compat").fs;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try compat_fs.Dir.wrap(tmp.dir).makePath("workspace");
+    try compat_fs.Dir.wrap(tmp.dir).makePath("repo");
+    try compat_fs.Dir.wrap(tmp.dir).makePath("outer");
+    try compat_fs.Dir.wrap(tmp.dir).writeFile(.{ .sub_path = "repo/SKILL.md", .data = "# Env Skill\nbody" });
+
+    const base = try compat_fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const workspace = try std_compat.fs.path.join(allocator, &.{ base, "workspace" });
+    defer allocator.free(workspace);
+    const repo = try std_compat.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo);
+    const outer = try std_compat.fs.path.join(allocator, &.{ base, "outer" });
+    defer allocator.free(outer);
+
+    try runCommand(allocator, &.{ "git", "-C", repo, "init" });
+    try runCommand(allocator, &.{ "git", "-C", repo, "add", "SKILL.md" });
+    try runCommand(allocator, &.{ "git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init" });
+    try runCommand(allocator, &.{ "git", "-C", outer, "init" });
+
+    const outer_git = try std_compat.fs.path.join(allocator, &.{ outer, ".git" });
+    defer allocator.free(outer_git);
+    const outer_index = try std_compat.fs.path.join(allocator, &.{ outer_git, "index" });
+    defer allocator.free(outer_index);
+    const outer_config = try std_compat.fs.path.join(allocator, &.{ outer_git, "config" });
+    defer allocator.free(outer_config);
+
+    // Give the outer repo a real index so "untouched" means identical bytes.
+    try compat_fs.Dir.wrap(tmp.dir).writeFile(.{ .sub_path = "outer/tracked.txt", .data = "outer\n" });
+    try runCommand(allocator, &.{ "git", "-C", outer, "add", "tracked.txt" });
+
+    const config_before = try std_compat.fs.cwd().readFileAlloc(allocator, outer_config, 1 << 20);
+    defer allocator.free(config_before);
+    const index_before = try std_compat.fs.cwd().readFileAlloc(allocator, outer_index, 1 << 20);
+    defer allocator.free(index_before);
+
+    // What git exports into a hook: the OUTER repository's local variables,
+    // on top of a scrubbed base so a regressed scrub can only ever reach tmp.
+    var polluted = try process_util.initGitEnvMap(allocator);
+    defer polluted.deinit();
+    try polluted.put("GIT_DIR", outer_git);
+    try polluted.put("GIT_INDEX_FILE", outer_index);
+    try polluted.put("GIT_WORK_TREE", outer);
+    try polluted.put("GIT_CONFIG_COUNT", "1");
+    try polluted.put("GIT_CONFIG_KEY_0", "core.bare");
+    try polluted.put("GIT_CONFIG_VALUE_0", "true");
+
+    try installSkillFromGitWithParentEnv(allocator, repo, workspace, null, &polluted);
+
+    // The clone landed in the workspace, not in the outer repository.
+    const skills = try listSkills(allocator, workspace, null);
+    defer freeSkills(allocator, skills);
+    try std.testing.expectEqual(@as(usize, 1), skills.len);
+
+    const config_after = try std_compat.fs.cwd().readFileAlloc(allocator, outer_config, 1 << 20);
+    defer allocator.free(config_after);
+    try std.testing.expectEqualStrings(config_before, config_after);
+    const index_after = try std_compat.fs.cwd().readFileAlloc(allocator, outer_index, 1 << 20);
+    defer allocator.free(index_after);
+    try std.testing.expectEqualSlices(u8, index_before, index_after);
+}
+
 test "installSkillFromGit supports root markdown-only repository" {
     const allocator = std.testing.allocator;
     if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
@@ -5275,6 +5378,11 @@ test "syncCommunitySkills disabled when env not set" {
     // NULLCLAW_OPEN_SKILLS_ENABLED is not set in test environment,
     // so syncCommunitySkills should return immediately without doing anything
     const allocator = std.testing.allocator;
+    // Ambient env would turn this into a real clone/pull; refuse to run then.
+    if (platform.getEnvOrNull(allocator, "NULLCLAW_OPEN_SKILLS_ENABLED")) |v| {
+        allocator.free(v);
+        return error.SkipZigTest;
+    }
     try syncCommunitySkills(allocator, "/tmp/nullclaw-test-sync-disabled");
     // No error = success (function returned early)
 }
@@ -5757,6 +5865,11 @@ test "SyncResult struct fields" {
 test "syncCommunitySkillsResult disabled when env not set" {
     // NULLCLAW_OPEN_SKILLS_ENABLED is not set in test environment
     const allocator = std.testing.allocator;
+    // Ambient env would turn this into a real clone/pull; refuse to run then.
+    if (platform.getEnvOrNull(allocator, "NULLCLAW_OPEN_SKILLS_ENABLED")) |v| {
+        allocator.free(v);
+        return error.SkipZigTest;
+    }
     const result = try syncCommunitySkillsResult(allocator, "/tmp/nullclaw-test-sync-result-disabled");
     defer freeSyncResult(allocator, &result);
 
