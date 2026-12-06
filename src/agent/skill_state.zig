@@ -277,7 +277,11 @@ test "skill state paths isolate skill and session" {
     const c = try makePaths(arena, "/tmp/workspace", "other", "one");
     try std.testing.expect(!std.mem.eql(u8, a.checkpoint, b.checkpoint));
     try std.testing.expect(!std.mem.eql(u8, a.checkpoint, c.checkpoint));
-    try std.testing.expect(std.mem.startsWith(u8, a.checkpoint, "/tmp/workspace/skill-state/"));
+    // makePaths joins with the platform separator ("\\" on Windows), so build
+    // the expected prefix the same way instead of hardcoding "/".
+    const dir = try std.fs.path.join(arena, &.{ "/tmp/workspace", "skill-state" });
+    const prefix = try std.fmt.allocPrint(arena, "{s}{c}", .{ dir, std.fs.path.sep });
+    try std.testing.expect(std.mem.startsWith(u8, a.checkpoint, prefix));
 }
 
 const TestProvider = struct {

@@ -156,6 +156,34 @@ pub const timeout_term_grace_ns: u64 = 500 * std.time.ns_per_ms;
 const kill_reap_bound_ns: u64 = 1 * std.time.ns_per_s;
 const group_poll_ns: u64 = 10 * std.time.ns_per_ms;
 
+/// Test seam: extra time every `pollSleep` on THIS thread burns on top of the
+/// requested sleep, standing in for a platform whose timer overshoots (macOS
+/// timer coalescing, a loaded CI runner). Threadlocal so a test's overshoot
+/// can't slow watcher threads or concurrently running tests; the tests call
+/// the code under test on their own thread. Always 0 outside tests.
+threadlocal var test_sleep_overshoot_ns: u64 = 0;
+
+/// Sleep one poll step. Bounded waits must NOT sum the requested step into an
+/// elapsed counter — a sleep may last far longer than asked, so the counter
+/// runs behind the wall clock and the wait overruns its bound. They compare
+/// `monotonicNanoTimestamp()` against a deadline instead.
+fn pollSleep(ns: u64) void {
+    std_compat.thread.sleep(ns);
+    if (comptime builtin.is_test) {
+        if (test_sleep_overshoot_ns != 0) std_compat.thread.sleep(test_sleep_overshoot_ns);
+    }
+}
+
+/// Monotonic deadline `after_ns` from now. i128 holds any u64 offset, so the
+/// addition cannot overflow.
+fn deadlineAfter(after_ns: u64) i128 {
+    return std_compat.time.monotonicNanoTimestamp() + @as(i128, after_ns);
+}
+
+fn deadlinePassed(deadline_ns: i128) bool {
+    return std_compat.time.monotonicNanoTimestamp() >= deadline_ns;
+}
+
 /// Give a not-yet-spawned child its own process group (pgid = its pid), so a
 /// timeout can signal the child together with every descendant it spawns —
 /// e.g. the real command behind an `sh -c` wrapper — unless we run
@@ -249,13 +277,12 @@ fn terminateProcessGroupAndReapPosix(child: *std_compat.process.Child, grace_ns:
     signalGroupAndLeader(pid, std.posix.SIG.TERM);
 
     var reaped = false;
-    var waited_ns: u64 = 0;
+    const grace_deadline_ns = deadlineAfter(grace_ns);
     while (true) {
         if (!reaped) reaped = tryReapChild(pid);
         if (reaped and !processGroupAlive(pid)) break;
-        if (waited_ns >= grace_ns) break;
-        std_compat.thread.sleep(group_poll_ns);
-        waited_ns +|= group_poll_ns;
+        if (deadlinePassed(grace_deadline_ns)) break;
+        pollSleep(group_poll_ns);
     }
 
     // Once the child is reaped its pid may be reused, so only the group (whose
@@ -263,12 +290,11 @@ fn terminateProcessGroupAndReapPosix(child: *std_compat.process.Child, grace_ns:
     if (processGroupAlive(pid)) std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
     if (!reaped) {
         std.posix.kill(pid, std.posix.SIG.KILL) catch {};
-        waited_ns = 0;
+        const reap_deadline_ns = deadlineAfter(kill_reap_bound_ns);
         while (true) {
             reaped = tryReapChild(pid);
-            if (reaped or waited_ns >= kill_reap_bound_ns) break;
-            std_compat.thread.sleep(group_poll_ns);
-            waited_ns +|= group_poll_ns;
+            if (reaped or deadlinePassed(reap_deadline_ns)) break;
+            pollSleep(group_poll_ns);
         }
         if (!reaped) {
             std.log.warn("child pid={d} not reaped within {d}ms of SIGKILL; reaping it in the background", .{ pid, kill_reap_bound_ns / std.time.ns_per_ms });
@@ -638,11 +664,10 @@ pub fn signalChildStop(pid: std.posix.pid_t, owner_done: *const AtomicBool, grac
     if (owner_done.load(.acquire)) return;
     signalGroupAndLeader(pid, std.posix.SIG.TERM);
 
-    var waited_ns: u64 = 0;
-    while (waited_ns < grace_ns) {
+    const grace_deadline_ns = deadlineAfter(grace_ns);
+    while (!deadlinePassed(grace_deadline_ns)) {
         if (owner_done.load(.acquire) or childAndGroupGone(pid)) return;
-        std_compat.thread.sleep(group_poll_ns);
-        waited_ns +|= group_poll_ns;
+        pollSleep(group_poll_ns);
     }
     if (owner_done.load(.acquire) or childAndGroupGone(pid)) return;
     signalGroupAndLeader(pid, std.posix.SIG.KILL);
@@ -657,7 +682,7 @@ fn childAndGroupGone(pid: std.posix.pid_t) bool {
 
 fn processWatcherMain(ctx: *ProcessWatcherCtx) void {
     const poll_ns = 20 * std.time.ns_per_ms;
-    var waited_ns: u64 = 0;
+    const deadline_ns: ?i128 = if (ctx.timeout_ns) |limit| deadlineAfter(limit) else null;
 
     while (!ctx.done.load(.acquire)) {
         if (ctx.cancel_flag) |flag| {
@@ -666,15 +691,20 @@ fn processWatcherMain(ctx: *ProcessWatcherCtx) void {
                 break;
             }
         }
-        if (ctx.timeout_ns) |limit| {
-            if (waited_ns >= limit) {
+        if (deadline_ns) |dl| {
+            if (deadlinePassed(dl)) {
                 ctx.timed_out.store(true, .release);
                 terminateChild(ctx.child);
                 break;
             }
         }
-        std_compat.thread.sleep(poll_ns);
-        waited_ns +|= poll_ns;
+        // Don't sleep past the deadline: clamp the last step to what's left.
+        var step_ns: u64 = poll_ns;
+        if (deadline_ns) |dl| {
+            const left_ns = dl - std_compat.time.monotonicNanoTimestamp();
+            step_ns = @intCast(std.math.clamp(left_ns, 0, @as(i128, poll_ns)));
+        }
+        pollSleep(step_ns);
     }
 }
 
@@ -1924,4 +1954,75 @@ test "windows utf8 decoder rejects gbk bytes so ansi fallback can run" {
     const gbk = [_]u8{ 0xD6, 0xD0, 0xCE, 0xC4 }; // "中文" in GBK/CP936
     const decoded = try tryDecodeWindowsCodePageToUtf8(allocator, &gbk, CP_UTF8);
     try std.testing.expect(decoded == null);
+}
+
+/// Test aid: spawn `sh` that ignores TERM, prints "ready" once the trap is in
+/// place, then sleeps; block until "ready" so SIGTERM can't race the trap.
+fn spawnTermIgnoringChildForTest(allocator: std.mem.Allocator) !std_compat.process.Child {
+    var child = std_compat.process.Child.init(&.{ "sh", "-c", "trap '' TERM; echo ready; exec sleep 30" }, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Ignore;
+    try child.spawn();
+    errdefer {
+        std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+        _ = child.wait() catch {};
+    }
+    var line_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("ready", try readLineForTest(child.stdout.?, &line_buf));
+    return child;
+}
+
+test "terminateProcessGroupAndReap grace is wall-clock bounded when every sleep overshoots" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    // Regression: the grace used to be the sum of the requested poll steps, so
+    // a platform whose sleeps overshoot (macOS timer coalescing) ran several
+    // times past it. Each poll here really lasts 10ms + 90ms = 10x its nominal
+    // step; a counted 200ms grace would take ~2s of wall time.
+    test_sleep_overshoot_ns = 90 * std.time.ns_per_ms;
+    defer test_sleep_overshoot_ns = 0;
+
+    var child = try spawnTermIgnoringChildForTest(std.testing.allocator);
+    const pid = child.id;
+    defer {
+        if (child.term == null) {
+            std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+            _ = child.wait() catch {};
+        }
+        // terminateProcessGroupAndReap leaves stdio open and wait() returns
+        // early once term is set, so close the pipes unconditionally.
+        closeChildStdio(&child);
+    }
+
+    const grace_ns: u64 = 200 * std.time.ns_per_ms;
+    const start_ns = std_compat.time.monotonicNanoTimestamp();
+    terminateProcessGroupAndReap(&child, grace_ns);
+    const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - start_ns;
+
+    try std.testing.expectEqual(std_compat.process.Child.Term{ .signal = std.posix.SIG.KILL }, try child.wait());
+    try std.testing.expect(elapsed_ns >= grace_ns); // TERM first, and its grace honoured
+    // Grace + one overshooting poll + the post-KILL reap, plus runner jitter —
+    // still far below the ~2s a counted grace takes.
+    try std.testing.expect(elapsed_ns < grace_ns + std.time.ns_per_s);
+}
+
+test "signalChildStop grace is wall-clock bounded when every sleep overshoots" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    test_sleep_overshoot_ns = 90 * std.time.ns_per_ms;
+    defer test_sleep_overshoot_ns = 0;
+
+    var child = try spawnTermIgnoringChildForTest(std.testing.allocator);
+    const pid = child.id;
+    defer {
+        std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        _ = child.wait() catch {};
+    }
+
+    var owner_done = AtomicBool.init(false);
+    const grace_ns: u64 = 200 * std.time.ns_per_ms;
+    const start_ns = std_compat.time.monotonicNanoTimestamp();
+    signalChildStop(pid, &owner_done, grace_ns);
+    const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - start_ns;
+    try std.testing.expect(elapsed_ns >= grace_ns);
+    try std.testing.expect(elapsed_ns < grace_ns + std.time.ns_per_s);
 }

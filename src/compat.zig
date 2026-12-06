@@ -259,6 +259,17 @@ pub const time = struct {
         return nowNanoseconds();
     }
 
+    /// QueryPerformanceCounter in nanoseconds, or null if the call fails.
+    /// Windows only; callers choose their own failure semantics.
+    pub fn windowsQpcNanoseconds() ?i128 {
+        if (comptime builtin.os.tag != .windows) @compileError("windowsQpcNanoseconds is Windows-only");
+        var count: std.os.windows.LARGE_INTEGER = undefined;
+        var freq: std.os.windows.LARGE_INTEGER = undefined;
+        if (!std.os.windows.ntdll.RtlQueryPerformanceCounter(&count).toBool()) return null;
+        if (!std.os.windows.ntdll.RtlQueryPerformanceFrequency(&freq).toBool() or freq <= 0) return null;
+        return @divTrunc(@as(i128, count) * std.time.ns_per_s, @as(i128, freq));
+    }
+
     pub fn monotonicNanoTimestamp() i128 {
         return switch (builtin.os.tag) {
             .wasi => blk: {
@@ -268,7 +279,11 @@ pub const time = struct {
                 }
                 break :blk nanoTimestamp();
             },
-            .windows => nanoTimestamp(),
+            // The wall clock can step backwards (NTP, manual change), which
+            // would make elapsed-time math negative. QueryPerformanceCounter
+            // is Windows' monotonic clock; fall back to the wall clock only if
+            // it fails.
+            .windows => windowsQpcNanoseconds() orelse nanoTimestamp(),
             else => blk: {
                 var ts: std.posix.timespec = undefined;
                 switch (std.posix.errno(std.posix.system.clock_gettime(.MONOTONIC, &ts))) {

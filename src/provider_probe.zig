@@ -84,13 +84,18 @@ fn runCommandProbe(allocator: std.mem.Allocator, argv: []const []const u8, timeo
             if (ctx.timeout_secs == 0) return;
             const timeout_ns = ctx.timeout_secs * std.time.ns_per_s;
             const tick_ns: u64 = 100 * std.time.ns_per_ms;
-            var elapsed_ns: u64 = 0;
-            while (elapsed_ns < timeout_ns) {
+            // Wall-clock deadline: summing the requested steps would run
+            // behind the clock whenever a sleep overshoots (macOS).
+            const start_ns = std_compat.time.monotonicNanoTimestamp();
+            while (true) {
                 if (ctx.finished.load(.acquire)) return;
-                const remaining = timeout_ns - elapsed_ns;
-                const step = if (remaining < tick_ns) remaining else tick_ns;
-                std_compat.thread.sleep(step);
-                elapsed_ns += step;
+                const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - start_ns;
+                if (elapsed_ns >= timeout_ns) break;
+                // Clamp in i128 so a clock step back (negative elapsed) can't
+                // push the step past tick_ns or out of u64.
+                const remaining_ns: i128 = @as(i128, timeout_ns) - elapsed_ns;
+                const step_ns: u64 = @intCast(std.math.clamp(remaining_ns, 0, @as(i128, tick_ns)));
+                std_compat.thread.sleep(step_ns);
             }
             if (ctx.finished.load(.acquire)) return;
             ctx.timed_out.store(true, .release);
