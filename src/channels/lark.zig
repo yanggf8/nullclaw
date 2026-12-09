@@ -914,6 +914,14 @@ pub const LarkChannel = struct {
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Ignore;
         child.spawn() catch return error.LarkApiError;
+        // Error returns below must not leave curl running: stop and reap it
+        // boundedly, before the header-file defer runs. A no-op once the child
+        // has been reaped (the read catch below aborts first; the wait catch
+        // returns through this errdefer).
+        // NOTE: no unit test for this errdefer — the argv hardcodes curl and a
+        // spawned child sees only the startup environ snapshot
+        // (src/test_env.zig), so a curl stub cannot be substituted hermetically.
+        errdefer process_util.abortChild(&child);
 
         const stdout = child.stdout.?.readToEndAlloc(allocator, LARK_API_MAX_BYTES) catch {
             process_util.abortChild(&child);

@@ -476,6 +476,14 @@ fn curlDelete(allocator: std.mem.Allocator, url: []const u8, auth_header: []cons
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Ignore;
     try child.spawn();
+    // Error returns below (read or wait failure) must not leave curl running:
+    // stop and reap it boundedly, before the header-file defer runs. A no-op
+    // once the child has been reaped (the read catch below aborts first; the
+    // wait catch returns through this errdefer).
+    // NOTE: no unit test for this errdefer — the argv hardcodes curl and a
+    // spawned child sees only the startup environ snapshot (src/test_env.zig),
+    // so a curl stub cannot be substituted hermetically.
+    errdefer process_util.abortChild(&child);
 
     const stdout = child.stdout.?.readToEndAlloc(allocator, 256 * 1024) catch {
         process_util.abortChild(&child);
@@ -534,6 +542,13 @@ fn curlMultipartUpload(
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Ignore;
     try child.spawn();
+    // Error returns below (read or wait failure) must not leave curl running:
+    // stop and reap it boundedly, before the header-file defer runs. A no-op
+    // once the child has been reaped by the wait below.
+    // NOTE: no unit test for this errdefer — the argv hardcodes curl and a
+    // spawned child sees only the startup environ snapshot (src/test_env.zig),
+    // so a curl stub cannot be substituted hermetically.
+    errdefer process_util.abortChild(&child);
 
     const stdout = child.stdout.?.readToEndAlloc(allocator, 1024 * 1024) catch return error.CurlReadError;
     const term = child.wait() catch {

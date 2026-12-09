@@ -498,6 +498,14 @@ pub const DiscordChannel = struct {
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Ignore;
         try child.spawn();
+        // Error returns below must not leave curl running: stop and reap it
+        // boundedly, before the header-file defer runs. A no-op once the child
+        // has been reaped (the write/read catches below abort first; the wait
+        // catch returns through this errdefer).
+        // NOTE: no unit test for this errdefer — the argv hardcodes curl and a
+        // spawned child sees only the startup environ snapshot
+        // (src/test_env.zig), so a curl stub cannot be substituted hermetically.
+        errdefer process_util.abortChild(&child);
 
         if (child.stdin) |stdin_file| {
             stdin_file.writeAll(body) catch {

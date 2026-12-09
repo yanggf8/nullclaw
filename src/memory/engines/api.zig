@@ -18,6 +18,7 @@ const SessionStore = root.SessionStore;
 const DetailedMessageEntry = root.DetailedMessageEntry;
 const config_types = @import("../../config_types.zig");
 const http_util = @import("../../http_util.zig");
+const process_util = @import("../../tools/process_util.zig");
 const net_security = @import("../../net_security.zig");
 const url_percent = @import("../../url_percent.zig");
 const log = std.log.scoped(.api_memory);
@@ -193,6 +194,13 @@ pub const ApiMemory = struct {
         child.stderr_behavior = .Ignore;
 
         child.spawn() catch return error.ApiConnectionError;
+        // Error returns below (read or wait failure) must not leave curl
+        // running: stop and reap it boundedly, before the header-file defer
+        // runs. A no-op once the child has been reaped by the wait below.
+        // NOTE: no unit test for this errdefer — the argv hardcodes curl and a
+        // spawned child sees only the startup environ snapshot
+        // (src/test_env.zig), so a curl stub cannot be substituted hermetically.
+        errdefer process_util.abortChild(&child);
 
         const raw_out = child.stdout.?.readToEndAlloc(alloc, 16 * 1024 * 1024) catch return error.ApiConnectionError;
         defer alloc.free(raw_out);

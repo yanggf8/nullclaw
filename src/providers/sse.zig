@@ -7,6 +7,7 @@ const http_util = @import("../http_util.zig");
 const platform = @import("../platform.zig");
 const error_classify = @import("error_classify.zig");
 const text_helpers = @import("text_helpers.zig");
+const process_util = @import("../tools/process_util.zig");
 const verbose = @import("../verbose.zig");
 const log = std.log.scoped(.provider_sse);
 
@@ -798,7 +799,8 @@ pub fn curlStream(
     // The auth header is a credential regardless of its name: the builder
     // routes it (and any sensitive extra header) through a private header
     // file, so no secret reaches argv. The file is deleted by this defer,
-    // which runs only after curl has exited (every return below waits).
+    // which runs only after curl has exited (every return below waits; error
+    // returns reap curl first via the errdefer at the spawn).
     var header_file: ?http_util.CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
     try buildCurlStreamArgs(allocator, url, prepared_body.arg, prepared_body.uses_temp_file, curlFailFastArg(allocator), timeout_str, auth_header, extra_headers, proxy, resolve_entry, argv_buf[0..], &argc, &header_file);
@@ -836,6 +838,14 @@ pub fn curlStream(
         debug_log.info("spawning curl process...", .{});
     }
     try child.spawn();
+    // Any error return below (an allocation failure while accumulating the
+    // stream, say) must not leave curl running with nobody reading its stdout:
+    // stop and reap it boundedly, before the header/body temp-file defers run.
+    // A no-op once the child has been reaped by the waits below.
+    // NOTE: no unit test for this errdefer — the argv hardcodes curl and a
+    // spawned child sees only the startup environ snapshot (src/test_env.zig),
+    // so a curl stub cannot be substituted hermetically.
+    errdefer process_util.abortChild(&child);
     if (log_enabled) {
         const pid: i64 = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(child.id)) else child.id;
         debug_log.info("curl process spawned, pid={d}", .{pid});
@@ -982,6 +992,8 @@ pub fn curlStream(
         debug_log.info("waiting for curl process to exit...", .{});
     }
     const term = child.wait() catch |err| {
+        // The recovery below returns normally, past the errdefer.
+        process_util.abortChild(&child);
         log.err("curlStream child.wait failed: {}", .{err});
         if (stream_error) |msg| return failStream("stream", msg);
         if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
@@ -1361,6 +1373,14 @@ pub fn curlStreamAnthropic(
     child.stderr_behavior = .Ignore;
 
     try child.spawn();
+    // Any error return below (an allocation failure while accumulating the
+    // stream, say) must not leave curl running with nobody reading its stdout:
+    // stop and reap it boundedly, before the header/body temp-file defers run.
+    // A no-op once the child has been reaped by the wait below.
+    // NOTE: no unit test for this errdefer — the argv hardcodes curl and a
+    // spawned child sees only the startup environ snapshot (src/test_env.zig),
+    // so a curl stub cannot be substituted hermetically.
+    errdefer process_util.abortChild(&child);
 
     // Read stdout line by line, parse Anthropic SSE events
     var stream = AnthropicStream{};
@@ -1387,6 +1407,8 @@ pub fn curlStreamAnthropic(
     // and a recorded error event or error body fails the call whatever curl's
     // exit code.
     const term = child.wait() catch |err| {
+        // The recovery below returns normally, past the errdefer.
+        process_util.abortChild(&child);
         log.err("curlStreamAnthropic child.wait failed: {}", .{err});
         if (stream.failed()) return stream.finish(allocator);
         if (root.shouldRecoverPartialStream(stream.accumulated.items.len, stream.saw_done)) {

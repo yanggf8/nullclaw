@@ -2841,7 +2841,9 @@ pub fn sendTelegramReply(
     curl_child.stderr_behavior = .Pipe;
 
     curl_child.spawn() catch return;
-    _ = curl_child.wait() catch {};
+    _ = curl_child.wait() catch {
+        tools_mod.process_util.abortChild(&curl_child);
+    };
 }
 
 fn userFacingAgentError(err: anyerror) []const u8 {

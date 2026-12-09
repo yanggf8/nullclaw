@@ -395,6 +395,7 @@ fn downloadToFile(allocator: std.mem.Allocator, url: []const u8, file: *std_comp
 
     const term = child.wait() catch |err| {
         logDownloadToFileError("curl wait failed: {}", .{err});
+        process_util.abortChild(&child);
         return error.CurlFailed;
     };
 

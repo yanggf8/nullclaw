@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const platform = @import("platform.zig");
 const json_util = @import("json_util.zig");
 const http_util = @import("http_util.zig");
+const process_util = @import("tools/process_util.zig");
 
 const log = std.log.scoped(.voice);
 
@@ -298,6 +299,13 @@ fn curlPostFromFile(
     child.stderr_behavior = .Ignore;
 
     try child.spawn();
+    // Error returns below (read or wait failure) must not leave curl running:
+    // stop and reap it boundedly, before the header-file defer runs. A no-op
+    // once the child has been reaped by the wait below.
+    // NOTE: no unit test for this errdefer — the argv hardcodes curl and a
+    // spawned child sees only the startup environ snapshot (src/test_env.zig),
+    // so a curl stub cannot be substituted hermetically.
+    errdefer process_util.abortChild(&child);
 
     const stdout = child.stdout.?.readToEndAlloc(allocator, 4 * 1024 * 1024) catch return error.CurlReadError;
 

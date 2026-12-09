@@ -841,6 +841,14 @@ pub const GeminiProvider = struct {
         child.stderr_behavior = .Ignore;
 
         try child.spawn();
+        // Any error return below (an allocation failure while accumulating the
+        // stream, say) must not leave curl running with nobody reading its
+        // stdout: stop and reap it boundedly, before the header-file defer
+        // runs. A no-op once the child has been reaped by the wait below.
+        // NOTE: no unit test for this errdefer — the argv hardcodes curl and a
+        // spawned child sees only the startup environ snapshot
+        // (src/test_env.zig), so a curl stub cannot be substituted hermetically.
+        errdefer process_util.abortChild(&child);
 
         if (child.stdin) |stdin_file| {
             stdin_file.writeAll(body) catch {
@@ -927,6 +935,8 @@ pub const GeminiProvider = struct {
         }
 
         const term = child.wait() catch |err| {
+            // The recovery below returns normally, past the errdefer.
+            process_util.abortChild(&child);
             log.err("curlStreamGemini child.wait failed: {}", .{err});
             if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
                 log.warn("curlStreamGemini proceeding despite wait failure after partial stream output", .{});
