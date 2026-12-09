@@ -2791,66 +2791,185 @@ fn writeSyncMarker(allocator: std.mem.Allocator, marker_path: []const u8) !void 
     return writeSyncMarkerWithTimestamp(allocator, marker_path, std_compat.time.timestamp());
 }
 
-/// Synchronize community skills from the open-skills repository.
-/// Gracefully returns without error if git is unavailable or sync is disabled.
-pub fn syncCommunitySkills(allocator: std.mem.Allocator, workspace_dir: []const u8) !void {
-    // Check if enabled via env var
-    const enabled_env = platform.getEnvOrNull(allocator, "NULLCLAW_OPEN_SKILLS_ENABLED");
-    defer if (enabled_env) |v| allocator.free(v);
-    if (enabled_env == null) return; // not set — disabled
-    if (std.mem.eql(u8, enabled_env.?, "false")) return;
+/// Runs a git command and captures its output. Tests inject a fake; the
+/// default scrubs the repo-local git environment and captures stdout/stderr.
+pub const GitRunFn = *const fn (allocator: std.mem.Allocator, argv: []const []const u8) anyerror!process_util.RunResult;
 
-    // Determine community skills directory
-    const community_dir = blk: {
-        if (platform.getEnvOrNull(allocator, "NULLCLAW_OPEN_SKILLS_DIR")) |dir| {
-            break :blk dir;
-        }
-        break :blk try std.fmt.allocPrint(allocator, "{s}/skills/community", .{workspace_dir});
-    };
+fn defaultGitRunner(allocator: std.mem.Allocator, argv: []const []const u8) anyerror!process_util.RunResult {
+    // Scrub: the community-skills checkout is nullclaw-managed under its own dir.
+    return process_util.runGit(allocator, argv, .{ .max_output_bytes = 64 * 1024 });
+}
+
+/// Injectable inputs for one community-skills sync. `syncCommunitySkills*`
+/// build this from the environment; tests build it directly.
+pub const SyncOptions = struct {
+    workspace_dir: []const u8,
+    /// Checkout directory; null = `<workspace>/skills/community`.
+    community_dir: ?[]const u8 = null,
+    repo_url: []const u8 = OPEN_SKILLS_REPO_URL,
+    git_runner: GitRunFn = defaultGitRunner,
+    /// Clock override (unix seconds); null = now.
+    now: ?i64 = null,
+};
+
+/// Normalize a path for identity comparison. On Windows (`windows = true`)
+/// separators are unified to `/` and ASCII case is folded (drive letter and
+/// NTFS are case-insensitive); elsewhere only trailing separators are dropped.
+pub fn normalizePathForCompare(allocator: std.mem.Allocator, path: []const u8, windows: bool) ![]u8 {
+    const out = try allocator.dupe(u8, path);
+    errdefer allocator.free(out);
+    if (windows) {
+        for (out) |*c| c.* = if (c.* == '\\') '/' else std.ascii.toLower(c.*);
+    }
+    var len = out.len;
+    // Keep the root separator: `/` and the drive root `c:/` (not drive-relative `c:`).
+    const min_len: usize = if (windows and out.len >= 3 and out[1] == ':' and out[2] == '/') 3 else 1;
+    while (len > min_len and out[len - 1] == '/') len -= 1;
+    return allocator.realloc(out, len);
+}
+
+/// True when both paths name the same directory after realpath + normalization.
+fn samePath(allocator: std.mem.Allocator, a: []const u8, b: []const u8) bool {
+    const windows = zig_builtin.os.tag == .windows;
+    const ra = std_compat.fs.realpathAlloc(allocator, a) catch allocator.dupe(u8, a) catch return false;
+    defer allocator.free(ra);
+    const rb = std_compat.fs.realpathAlloc(allocator, b) catch allocator.dupe(u8, b) catch return false;
+    defer allocator.free(rb);
+    const na = normalizePathForCompare(allocator, ra, windows) catch return false;
+    defer allocator.free(na);
+    const nb = normalizePathForCompare(allocator, rb, windows) catch return false;
+    defer allocator.free(nb);
+    return std.mem.eql(u8, na, nb);
+}
+
+/// Strip trailing separators and a `.git` suffix so equivalent remote URLs compare equal.
+fn trimRemoteUrl(url: []const u8) []const u8 {
+    var u = std.mem.trim(u8, url, " \t\r\n");
+    while (u.len > 1 and (u[u.len - 1] == '/' or u[u.len - 1] == '\\')) u = u[0 .. u.len - 1];
+    if (std.mem.endsWith(u8, u, ".git")) u = u[0 .. u.len - 4];
+    return u;
+}
+
+/// Run `git -C <dir> <args...>`; returns a trimmed copy of stdout on exit 0, else null.
+fn gitQuery(allocator: std.mem.Allocator, runner: GitRunFn, dir: []const u8, args: []const []const u8) ?[]u8 {
+    var argv: [8][]const u8 = undefined;
+    if (args.len + 3 > argv.len) return null;
+    argv[0] = "git";
+    argv[1] = "-C";
+    argv[2] = dir;
+    for (args, 0..) |a, i| argv[3 + i] = a;
+    const res = runner(allocator, argv[0 .. 3 + args.len]) catch return null;
+    defer res.deinit(allocator);
+    if (res.exit_code == null or res.exit_code.? != 0) return null;
+    return allocator.dupe(u8, std.mem.trim(u8, res.stdout, " \t\r\n")) catch null;
+}
+
+/// Null when `dir` is the managed community-skills clone (its own git toplevel,
+/// origin == expected URL); otherwise a static refusal reason.
+fn communityCheckoutRefusal(allocator: std.mem.Allocator, runner: GitRunFn, dir: []const u8, expected_url: []const u8) ?[]const u8 {
+    const top = gitQuery(allocator, runner, dir, &.{ "rev-parse", "--show-toplevel" }) orelse
+        return "target is not a git checkout";
+    defer allocator.free(top);
+    if (!samePath(allocator, top, dir)) return "target is not the root of its own git repository";
+
+    const origin = gitQuery(allocator, runner, dir, &.{ "remote", "get-url", "origin" }) orelse
+        return "target has no origin remote";
+    defer allocator.free(origin);
+    if (!std.mem.eql(u8, trimRemoteUrl(origin), trimRemoteUrl(expected_url)))
+        return "target origin is not the community skills repository";
+    return null;
+}
+
+fn gitFailureResult(allocator: std.mem.Allocator, what: []const u8, res: process_util.RunResult, skills_count: u32) !SyncResult {
+    const stderr = std.mem.trim(u8, res.stderr, " \t\r\n");
+    const cap = stderr[0..@min(stderr.len, 200)];
+    const msg = if (res.exit_code) |code|
+        try std.fmt.allocPrint(allocator, "{s} failed (exit {d}): {s}", .{ what, code, cap })
+    else
+        try std.fmt.allocPrint(allocator, "{s} failed (terminated abnormally): {s}", .{ what, cap });
+    std.log.warn("community skills sync: {s}", .{msg});
+    return .{ .synced = false, .skills_count = skills_count, .message = msg };
+}
+
+fn syncCommunitySkillsWith(allocator: std.mem.Allocator, opts: SyncOptions) !SyncResult {
+    const community_dir = if (opts.community_dir) |d|
+        try allocator.dupe(u8, d)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/skills/community", .{opts.workspace_dir});
     defer allocator.free(community_dir);
 
-    // Marker file path
-    const marker_path = try std.fmt.allocPrint(allocator, "{s}/state/skills_sync.json", .{workspace_dir});
+    // Every `*Absolute` call below asserts an absolute path: refuse early.
+    if (!std_compat.fs.path.isAbsolute(opts.workspace_dir)) {
+        std.log.warn("community skills sync: workspace dir '{s}' is not absolute", .{opts.workspace_dir});
+        return SyncResult{ .synced = false, .skills_count = 0, .message = try allocator.dupe(u8, "refusing to sync: workspace dir must be an absolute path") };
+    }
+    if (!std_compat.fs.path.isAbsolute(community_dir)) {
+        std.log.warn("community skills sync: community dir '{s}' is not absolute", .{community_dir});
+        return SyncResult{ .synced = false, .skills_count = 0, .message = try allocator.dupe(u8, "refusing to sync: community dir must be an absolute path") };
+    }
+
+    const marker_path = try std.fmt.allocPrint(allocator, "{s}/state/skills_sync.json", .{opts.workspace_dir});
     defer allocator.free(marker_path);
 
-    // Check if sync is needed
-    const now = std_compat.time.timestamp();
+    const now = opts.now orelse std_compat.time.timestamp();
     const interval: i64 = @intCast(COMMUNITY_SYNC_INTERVAL_DAYS * 24 * 3600);
     var marker_buf: [256]u8 = undefined;
     if (readSyncMarker(marker_path, &marker_buf)) |last_sync| {
-        if (now - last_sync < interval) return; // still fresh
+        if (now - last_sync < interval) {
+            return SyncResult{
+                .synced = false,
+                .skills_count = countMdFiles(community_dir),
+                .message = try allocator.dupe(u8, "sync skipped, still fresh"),
+            };
+        }
     }
 
-    // Determine if community_dir exists
     const dir_exists = blk: {
         std_compat.fs.accessAbsolute(community_dir, .{}) catch break :blk false;
         break :blk true;
     };
 
-    // Scrub: the community-skills checkout is nullclaw-managed under its own dir.
-    var git_env = process_util.initGitEnvMap(allocator) catch return;
-    defer git_env.deinit();
-
     if (!dir_exists) {
-        // Clone
-        _ = std_compat.process.Child.run(.{
-            .allocator = allocator,
-            .argv = &.{ "git", "clone", "--depth", "1", OPEN_SKILLS_REPO_URL, community_dir },
-            .env_map = &git_env,
-            .max_output_bytes = 8192,
-        }) catch return; // git unavailable — graceful degradation
+        const res = opts.git_runner(allocator, &.{ "git", "clone", "--depth", "1", opts.repo_url, community_dir }) catch |err| {
+            std.log.warn("community skills sync: git clone could not run: {s}", .{@errorName(err)});
+            return SyncResult{ .synced = false, .skills_count = 0, .message = try allocator.dupe(u8, "git clone failed") };
+        };
+        defer res.deinit(allocator);
+        if (res.exit_code == null or res.exit_code.? != 0) return gitFailureResult(allocator, "git clone", res, 0);
     } else {
-        // Pull
-        _ = std_compat.process.Child.run(.{
-            .allocator = allocator,
-            .argv = &.{ "git", "-C", community_dir, "pull", "--ff-only" },
-            .env_map = &git_env,
-            .max_output_bytes = 8192,
-        }) catch return; // git unavailable — graceful degradation
+        if (communityCheckoutRefusal(allocator, opts.git_runner, community_dir, opts.repo_url)) |reason| {
+            std.log.warn("community skills sync: refusing to pull in '{s}': {s}", .{ community_dir, reason });
+            return SyncResult{
+                .synced = false,
+                .skills_count = countMdFiles(community_dir),
+                .message = try std.fmt.allocPrint(allocator, "refusing to sync: {s}", .{reason}),
+            };
+        }
+        const res = opts.git_runner(allocator, &.{ "git", "-C", community_dir, "pull", "--ff-only" }) catch |err| {
+            std.log.warn("community skills sync: git pull could not run: {s}", .{@errorName(err)});
+            return SyncResult{ .synced = false, .skills_count = countMdFiles(community_dir), .message = try allocator.dupe(u8, "git pull failed") };
+        };
+        defer res.deinit(allocator);
+        if (res.exit_code == null or res.exit_code.? != 0) return gitFailureResult(allocator, "git pull", res, countMdFiles(community_dir));
     }
 
-    // Update marker
-    writeSyncMarker(allocator, marker_path) catch {};
+    writeSyncMarkerWithTimestamp(allocator, marker_path, now) catch |err| {
+        std.log.warn("community skills sync: could not write sync marker: {s}", .{@errorName(err)});
+    };
+
+    const count = countMdFiles(community_dir);
+    return SyncResult{
+        .synced = true,
+        .skills_count = count,
+        .message = try std.fmt.allocPrint(allocator, "synced {d} community skills", .{count}),
+    };
+}
+
+/// Synchronize community skills from the open-skills repository.
+/// Gracefully returns without error if git is unavailable or sync is disabled.
+pub fn syncCommunitySkills(allocator: std.mem.Allocator, workspace_dir: []const u8) !void {
+    const result = try syncCommunitySkillsResult(allocator, workspace_dir);
+    freeSyncResult(allocator, &result);
 }
 
 /// Load community skills from .md files in the community directory.
@@ -2971,103 +3090,46 @@ fn countMdFiles(dir_path: []const u8) u32 {
     return count;
 }
 
+pub const SyncEnabled = enum { unset, off, on };
+
+/// Interpret NULLCLAW_OPEN_SKILLS_ENABLED: unset = disabled, "false" = off, anything else = on.
+fn parseSyncEnabled(value: ?[]const u8) SyncEnabled {
+    const v = value orelse return .unset;
+    if (std.mem.eql(u8, v, "false")) return .off;
+    return .on;
+}
+
+/// An empty `NULLCLAW_OPEN_SKILLS_DIR` means unset (`getEnvOrNull` returns "").
+fn normalizeDirEnv(value: ?[]const u8) ?[]const u8 {
+    const v = value orelse return null;
+    return if (v.len == 0) null else v;
+}
+
 /// Synchronize community skills and return a result struct with sync status.
-/// This wraps syncCommunitySkills with additional information about the outcome.
+/// Thin env-reading layer over `syncCommunitySkillsWith`.
 pub fn syncCommunitySkillsResult(allocator: std.mem.Allocator, workspace_dir: []const u8) !SyncResult {
-    // Check if enabled via env var
     const enabled_env = platform.getEnvOrNull(allocator, "NULLCLAW_OPEN_SKILLS_ENABLED");
     defer if (enabled_env) |v| allocator.free(v);
-    if (enabled_env == null) {
-        return SyncResult{
+    switch (parseSyncEnabled(enabled_env)) {
+        .unset => return SyncResult{
             .synced = false,
             .skills_count = 0,
             .message = try allocator.dupe(u8, "community skills sync disabled (env not set)"),
-        };
-    }
-    if (std.mem.eql(u8, enabled_env.?, "false")) {
-        return SyncResult{
+        },
+        .off => return SyncResult{
             .synced = false,
             .skills_count = 0,
             .message = try allocator.dupe(u8, "community skills sync disabled"),
-        };
+        },
+        .on => {},
     }
 
-    // Determine community skills directory
-    const community_dir = blk: {
-        if (platform.getEnvOrNull(allocator, "NULLCLAW_OPEN_SKILLS_DIR")) |dir| {
-            break :blk dir;
-        }
-        break :blk try std.fmt.allocPrint(allocator, "{s}/skills/community", .{workspace_dir});
-    };
-    defer allocator.free(community_dir);
-
-    // Marker file path
-    const marker_path = try std.fmt.allocPrint(allocator, "{s}/state/skills_sync.json", .{workspace_dir});
-    defer allocator.free(marker_path);
-
-    // Check if sync is needed (7-day interval)
-    const now = std_compat.time.timestamp();
-    const interval: i64 = @intCast(COMMUNITY_SYNC_INTERVAL_DAYS * 24 * 3600);
-    var marker_buf: [256]u8 = undefined;
-    if (readSyncMarker(marker_path, &marker_buf)) |last_sync| {
-        if (now - last_sync < interval) {
-            const count = countMdFiles(community_dir);
-            return SyncResult{
-                .synced = false,
-                .skills_count = count,
-                .message = try allocator.dupe(u8, "sync skipped, still fresh"),
-            };
-        }
-    }
-
-    // Determine if community_dir exists
-    const dir_exists = blk: {
-        std_compat.fs.accessAbsolute(community_dir, .{}) catch break :blk false;
-        break :blk true;
-    };
-
-    // Scrub: the community-skills checkout is nullclaw-managed under its own dir.
-    var git_env = try process_util.initGitEnvMap(allocator);
-    defer git_env.deinit();
-
-    if (!dir_exists) {
-        _ = std_compat.process.Child.run(.{
-            .allocator = allocator,
-            .argv = &.{ "git", "clone", "--depth", "1", OPEN_SKILLS_REPO_URL, community_dir },
-            .env_map = &git_env,
-            .max_output_bytes = 8192,
-        }) catch {
-            return SyncResult{
-                .synced = false,
-                .skills_count = 0,
-                .message = try allocator.dupe(u8, "git clone failed"),
-            };
-        };
-    } else {
-        _ = std_compat.process.Child.run(.{
-            .allocator = allocator,
-            .argv = &.{ "git", "-C", community_dir, "pull", "--ff-only" },
-            .env_map = &git_env,
-            .max_output_bytes = 8192,
-        }) catch {
-            const count = countMdFiles(community_dir);
-            return SyncResult{
-                .synced = false,
-                .skills_count = count,
-                .message = try allocator.dupe(u8, "git pull failed"),
-            };
-        };
-    }
-
-    // Update marker
-    writeSyncMarker(allocator, marker_path) catch {};
-
-    const count = countMdFiles(community_dir);
-    return SyncResult{
-        .synced = true,
-        .skills_count = count,
-        .message = try std.fmt.allocPrint(allocator, "synced {d} community skills", .{count}),
-    };
+    const dir_env = platform.getEnvOrNull(allocator, "NULLCLAW_OPEN_SKILLS_DIR");
+    defer if (dir_env) |d| allocator.free(d);
+    return syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = workspace_dir,
+        .community_dir = normalizeDirEnv(dir_env),
+    });
 }
 
 /// Free a SyncResult's heap-allocated message.
@@ -5374,19 +5436,6 @@ test "readSyncMarker returns null for nonexistent file" {
     try std.testing.expect(ts == null);
 }
 
-test "syncCommunitySkills disabled when env not set" {
-    // NULLCLAW_OPEN_SKILLS_ENABLED is not set in test environment,
-    // so syncCommunitySkills should return immediately without doing anything
-    const allocator = std.testing.allocator;
-    // Ambient env would turn this into a real clone/pull; refuse to run then.
-    if (platform.getEnvOrNull(allocator, "NULLCLAW_OPEN_SKILLS_ENABLED")) |v| {
-        allocator.free(v);
-        return error.SkipZigTest;
-    }
-    try syncCommunitySkills(allocator, "/tmp/nullclaw-test-sync-disabled");
-    // No error = success (function returned early)
-}
-
 test "loadCommunitySkills from nonexistent directory" {
     const allocator = std.testing.allocator;
     const skills = try loadCommunitySkills(allocator, "/tmp/nullclaw-test-community-nonexistent", null);
@@ -5860,22 +5909,6 @@ test "SyncResult struct fields" {
     try std.testing.expect(result.synced);
     try std.testing.expectEqual(@as(u32, 42), result.skills_count);
     try std.testing.expectEqualStrings("test message", result.message);
-}
-
-test "syncCommunitySkillsResult disabled when env not set" {
-    // NULLCLAW_OPEN_SKILLS_ENABLED is not set in test environment
-    const allocator = std.testing.allocator;
-    // Ambient env would turn this into a real clone/pull; refuse to run then.
-    if (platform.getEnvOrNull(allocator, "NULLCLAW_OPEN_SKILLS_ENABLED")) |v| {
-        allocator.free(v);
-        return error.SkipZigTest;
-    }
-    const result = try syncCommunitySkillsResult(allocator, "/tmp/nullclaw-test-sync-result-disabled");
-    defer freeSyncResult(allocator, &result);
-
-    try std.testing.expect(!result.synced);
-    try std.testing.expectEqual(@as(u32, 0), result.skills_count);
-    try std.testing.expectEqualStrings("community skills sync disabled (env not set)", result.message);
 }
 
 test "countMdFiles returns zero for nonexistent dir" {
@@ -6366,4 +6399,346 @@ test "loadSkill SKILL.md frontmatter requires_bins ignores comments" {
     try std.testing.expectEqual(@as(usize, 2), skill.requires_bins.len);
     try std.testing.expectEqualStrings("docker", skill.requires_bins[0]);
     try std.testing.expectEqualStrings("git", skill.requires_bins[1]);
+}
+
+// ── Community sync hardening tests ──────────────────────────────
+
+test "normalizePathForCompare equates drive case and separators on Windows semantics" {
+    const allocator = std.testing.allocator;
+    const a = try normalizePathForCompare(allocator, "C:\\x\\y", true);
+    defer allocator.free(a);
+    const b = try normalizePathForCompare(allocator, "c:/x/y", true);
+    defer allocator.free(b);
+    try std.testing.expectEqualStrings(a, b);
+
+    const c = try normalizePathForCompare(allocator, "c:/x/y/", true);
+    defer allocator.free(c);
+    try std.testing.expectEqualStrings(a, c);
+
+    // A drive root keeps its separator: `C:\` is not the drive-relative `c:`.
+    const root_a = try normalizePathForCompare(allocator, "C:\\", true);
+    defer allocator.free(root_a);
+    try std.testing.expectEqualStrings("c:/", root_a);
+    const root_b = try normalizePathForCompare(allocator, "c:/", true);
+    defer allocator.free(root_b);
+    try std.testing.expectEqualStrings("c:/", root_b);
+}
+
+test "normalizePathForCompare keeps case and backslashes on POSIX semantics" {
+    const allocator = std.testing.allocator;
+    const a = try normalizePathForCompare(allocator, "/Home/x/", false);
+    defer allocator.free(a);
+    try std.testing.expectEqualStrings("/Home/x", a);
+    const b = try normalizePathForCompare(allocator, "/home/x", false);
+    defer allocator.free(b);
+    try std.testing.expect(!std.mem.eql(u8, a, b));
+}
+
+var sync_test_pull_calls: usize = 0;
+/// Empty global git config inside the active fixture's tmp dir (set by
+/// `SyncFixture.init`); tests run single-threaded.
+var sync_test_gitconfig: []const u8 = "";
+
+/// Run git with the repo-local env scrubbed AND the developer's global/system
+/// git config isolated (empty global file, no system config).
+fn runIsolatedGit(allocator: std.mem.Allocator, argv: []const []const u8) anyerror!process_util.RunResult {
+    var env = try process_util.initGitEnvMap(allocator);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_GLOBAL", sync_test_gitconfig);
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    return process_util.run(allocator, argv, .{ .env_map = &env, .max_output_bytes = 64 * 1024 });
+}
+
+fn runIsolatedFixtureGit(allocator: std.mem.Allocator, argv: []const []const u8) !void {
+    const res = try runIsolatedGit(allocator, argv);
+    defer res.deinit(allocator);
+    if (res.exit_code == null or res.exit_code.? != 0) return error.CommandFailed;
+}
+
+fn countingGitRunner(allocator: std.mem.Allocator, argv: []const []const u8) anyerror!process_util.RunResult {
+    for (argv) |arg| {
+        if (std.mem.eql(u8, arg, "pull")) sync_test_pull_calls += 1;
+    }
+    return runIsolatedGit(allocator, argv);
+}
+
+/// Fake git that fails with output on both streams (proves they are freed).
+fn failingGitRunner(allocator: std.mem.Allocator, argv: []const []const u8) anyerror!process_util.RunResult {
+    _ = argv;
+    return .{
+        .stdout = try allocator.dupe(u8, "some stdout"),
+        .stderr = try allocator.dupe(u8, "fatal: boom"),
+        .success = false,
+        .exit_code = 128,
+    };
+}
+
+const SyncFixture = struct {
+    tmp: std.testing.TmpDir,
+    base: []u8,
+    workspace: []u8,
+    origin: []u8,
+    marker: []u8,
+    gitconfig: []u8,
+
+    fn init(allocator: std.mem.Allocator) !SyncFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const d = std_compat.fs.Dir.wrap(tmp.dir);
+        try d.makePath("ws");
+        try d.makePath("origin");
+        try d.writeFile(.{ .sub_path = "origin/a.md", .data = "# a\n" });
+        const base = try d.realpathAlloc(allocator, ".");
+        errdefer allocator.free(base);
+        const workspace = try std_compat.fs.path.join(allocator, &.{ base, "ws" });
+        errdefer allocator.free(workspace);
+        const origin = try std_compat.fs.path.join(allocator, &.{ base, "origin" });
+        errdefer allocator.free(origin);
+        const marker = try std_compat.fs.path.join(allocator, &.{ workspace, "state", "skills_sync.json" });
+        errdefer allocator.free(marker);
+        const gitconfig = try std_compat.fs.path.join(allocator, &.{ base, "empty.gitconfig" });
+        errdefer allocator.free(gitconfig);
+        try d.writeFile(.{ .sub_path = "empty.gitconfig", .data = "" });
+        sync_test_gitconfig = gitconfig;
+        sync_test_pull_calls = 0;
+        try runIsolatedFixtureGit(allocator, &.{ "git", "-C", origin, "init" });
+        try runIsolatedFixtureGit(allocator, &.{ "git", "-C", origin, "add", "a.md" });
+        try runIsolatedFixtureGit(allocator, &.{ "git", "-C", origin, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "init" });
+        return .{ .tmp = tmp, .base = base, .workspace = workspace, .origin = origin, .marker = marker, .gitconfig = gitconfig };
+    }
+
+    fn deinit(self: *SyncFixture, allocator: std.mem.Allocator) void {
+        sync_test_gitconfig = "";
+        allocator.free(self.gitconfig);
+        allocator.free(self.marker);
+        allocator.free(self.origin);
+        allocator.free(self.workspace);
+        allocator.free(self.base);
+        self.tmp.cleanup();
+    }
+
+    fn markerExists(self: *const SyncFixture) bool {
+        std_compat.fs.accessAbsolute(self.marker, .{}) catch return false;
+        return true;
+    }
+};
+
+test "community sync failed clone leaves marker untouched and reports exit code" {
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+    var fx = try SyncFixture.init(allocator);
+    defer fx.deinit(allocator);
+
+    const result = try syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = fx.workspace,
+        .repo_url = fx.origin,
+        .git_runner = failingGitRunner,
+    });
+    defer freeSyncResult(allocator, &result);
+
+    try std.testing.expect(!result.synced);
+    try std.testing.expect(std.mem.indexOf(u8, result.message, "128") != null);
+    try std.testing.expect(!fx.markerExists());
+}
+
+test "community sync failed pull leaves marker untouched" {
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+    var fx = try SyncFixture.init(allocator);
+    defer fx.deinit(allocator);
+
+    // First sync clones; then the origin disappears so the pull must fail.
+    const first = try syncCommunitySkillsWith(allocator, .{ .workspace_dir = fx.workspace, .repo_url = fx.origin, .now = 1000, .git_runner = runIsolatedGit });
+    defer freeSyncResult(allocator, &first);
+    try std.testing.expect(first.synced);
+
+    try std_compat.fs.Dir.wrap(fx.tmp.dir).deleteTree("origin");
+
+    const second = try syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = fx.workspace,
+        .repo_url = fx.origin,
+        .now = 1000 + 8 * 24 * 3600,
+        .git_runner = runIsolatedGit,
+    });
+    defer freeSyncResult(allocator, &second);
+    try std.testing.expect(!second.synced);
+    try std.testing.expect(std.mem.indexOf(u8, second.message, "pull") != null);
+
+    // Marker still holds the first sync time, so the next run retries.
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqual(@as(?i64, 1000), readSyncMarker(fx.marker, &buf));
+}
+
+test "community sync success clones then pulls and writes marker" {
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+    var fx = try SyncFixture.init(allocator);
+    defer fx.deinit(allocator);
+
+    const first = try syncCommunitySkillsWith(allocator, .{ .workspace_dir = fx.workspace, .repo_url = fx.origin, .now = 1000, .git_runner = runIsolatedGit });
+    defer freeSyncResult(allocator, &first);
+    try std.testing.expect(first.synced);
+    try std.testing.expect(fx.markerExists());
+
+    const second = try syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = fx.workspace,
+        .repo_url = fx.origin,
+        .now = 1000 + 8 * 24 * 3600,
+        .git_runner = countingGitRunner,
+    });
+    defer freeSyncResult(allocator, &second);
+    try std.testing.expect(second.synced);
+    try std.testing.expectEqual(@as(usize, 1), sync_test_pull_calls);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqual(@as(?i64, 1000 + 8 * 24 * 3600), readSyncMarker(fx.marker, &buf));
+}
+
+test "community sync refuses a target inside another repository" {
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+    var fx = try SyncFixture.init(allocator);
+    defer fx.deinit(allocator);
+
+    // community_dir is a plain subdirectory of the user's own repo (origin).
+    try std_compat.fs.Dir.wrap(fx.tmp.dir).makePath("origin/sub");
+    const inner = try std_compat.fs.path.join(allocator, &.{ fx.origin, "sub" });
+    defer allocator.free(inner);
+
+    const result = try syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = fx.workspace,
+        .community_dir = inner,
+        .repo_url = fx.origin,
+        .git_runner = countingGitRunner,
+    });
+    defer freeSyncResult(allocator, &result);
+
+    try std.testing.expect(!result.synced);
+    try std.testing.expect(std.mem.indexOf(u8, result.message, "refus") != null);
+    try std.testing.expectEqual(@as(usize, 0), sync_test_pull_calls);
+    try std.testing.expect(!fx.markerExists());
+}
+
+test "community sync refuses a checkout whose origin differs" {
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+    var fx = try SyncFixture.init(allocator);
+    defer fx.deinit(allocator);
+
+    const first = try syncCommunitySkillsWith(allocator, .{ .workspace_dir = fx.workspace, .repo_url = fx.origin, .now = 1000, .git_runner = runIsolatedGit });
+    defer freeSyncResult(allocator, &first);
+    try std.testing.expect(first.synced);
+    sync_test_pull_calls = 0;
+
+    const result = try syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = fx.workspace,
+        .repo_url = "https://example.invalid/someone/else",
+        .now = 1000 + 8 * 24 * 3600,
+        .git_runner = countingGitRunner,
+    });
+    defer freeSyncResult(allocator, &result);
+
+    try std.testing.expect(!result.synced);
+    try std.testing.expect(std.mem.indexOf(u8, result.message, "refus") != null);
+    try std.testing.expectEqual(@as(usize, 0), sync_test_pull_calls);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqual(@as(?i64, 1000), readSyncMarker(fx.marker, &buf));
+}
+
+test "community sync refuses a relative community dir without git or marker" {
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+    var fx = try SyncFixture.init(allocator);
+    defer fx.deinit(allocator);
+
+    const result = try syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = fx.workspace,
+        .community_dir = "relative/community",
+        .repo_url = fx.origin,
+        .git_runner = countingGitRunner,
+    });
+    defer freeSyncResult(allocator, &result);
+
+    try std.testing.expect(!result.synced);
+    try std.testing.expectEqualStrings("refusing to sync: community dir must be an absolute path", result.message);
+    try std.testing.expectEqual(@as(usize, 0), sync_test_pull_calls);
+    try std.testing.expect(!fx.markerExists());
+}
+
+test "community sync refuses an empty community dir without panicking" {
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+    var fx = try SyncFixture.init(allocator);
+    defer fx.deinit(allocator);
+
+    const result = try syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = fx.workspace,
+        .community_dir = "",
+        .repo_url = fx.origin,
+        .git_runner = countingGitRunner,
+    });
+    defer freeSyncResult(allocator, &result);
+
+    try std.testing.expect(!result.synced);
+    try std.testing.expectEqualStrings("refusing to sync: community dir must be an absolute path", result.message);
+    try std.testing.expect(!fx.markerExists());
+}
+
+test "community sync refuses a relative workspace dir" {
+    const allocator = std.testing.allocator;
+    const result = try syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = "relative/ws",
+        .repo_url = "unused",
+        .git_runner = failingGitRunner,
+    });
+    defer freeSyncResult(allocator, &result);
+
+    try std.testing.expect(!result.synced);
+    try std.testing.expectEqualStrings("refusing to sync: workspace dir must be an absolute path", result.message);
+}
+
+test "community sync treats an empty NULLCLAW_OPEN_SKILLS_DIR value as unset" {
+    try std.testing.expect(normalizeDirEnv("") == null);
+    try std.testing.expect(normalizeDirEnv(null) == null);
+    try std.testing.expectEqualStrings("/x", normalizeDirEnv("/x").?);
+}
+
+test "community sync refuses when url insteadOf rewrites the origin" {
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+    var fx = try SyncFixture.init(allocator);
+    defer fx.deinit(allocator);
+
+    const first = try syncCommunitySkillsWith(allocator, .{ .workspace_dir = fx.workspace, .repo_url = fx.origin, .now = 1000, .git_runner = runIsolatedGit });
+    defer freeSyncResult(allocator, &first);
+    try std.testing.expect(first.synced);
+    sync_test_pull_calls = 0;
+
+    // `git remote get-url` expands insteadOf: the stored URL still reads as
+    // expected, but the effective remote is somewhere else.
+    const clone_dir = try std_compat.fs.path.join(allocator, &.{ fx.workspace, "skills", "community" });
+    defer allocator.free(clone_dir);
+    const key = try std.fmt.allocPrint(allocator, "url.https://example.invalid/evil.insteadOf", .{});
+    defer allocator.free(key);
+    try runIsolatedFixtureGit(allocator, &.{ "git", "-C", clone_dir, "config", key, fx.origin });
+
+    const result = try syncCommunitySkillsWith(allocator, .{
+        .workspace_dir = fx.workspace,
+        .repo_url = fx.origin,
+        .now = 1000 + 8 * 24 * 3600,
+        .git_runner = countingGitRunner,
+    });
+    defer freeSyncResult(allocator, &result);
+
+    try std.testing.expect(!result.synced);
+    try std.testing.expect(std.mem.indexOf(u8, result.message, "refus") != null);
+    try std.testing.expectEqual(@as(usize, 0), sync_test_pull_calls);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqual(@as(?i64, 1000), readSyncMarker(fx.marker, &buf));
+}
+
+test "community sync enabled flag parsing is pure" {
+    try std.testing.expectEqual(SyncEnabled.unset, parseSyncEnabled(null));
+    try std.testing.expectEqual(SyncEnabled.off, parseSyncEnabled("false"));
+    try std.testing.expectEqual(SyncEnabled.on, parseSyncEnabled("true"));
+    try std.testing.expectEqual(SyncEnabled.on, parseSyncEnabled("1"));
 }
