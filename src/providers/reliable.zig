@@ -9,6 +9,8 @@ const Provider = root.Provider;
 const ChatRequest = root.ChatRequest;
 const ChatResponse = root.ChatResponse;
 
+const log = std.log.scoped(.reliable);
+
 /// Check if an error message indicates a non-retryable client error (4xx except 429/408).
 pub fn isNonRetryable(err_msg: []const u8) bool {
     if (std.mem.eql(u8, err_msg, "AuthenticationFailed") or
@@ -143,6 +145,122 @@ const ResolvedProviderTarget = struct {
     provider: Provider,
     model: []const u8,
     explicit: bool,
+};
+
+/// Buffer large enough for any fallback log line with realistic provider and
+/// model names; longer names degrade to a name-free line instead of truncating.
+const FALLBACK_LINE_BUF_LEN = 512;
+
+/// Format the line logged when a provider/model target is given up on and a
+/// later target takes over. Pure formatting so tests can pin the exact string.
+fn fallbackSwitchLine(buf: []u8, provider: []const u8, model: []const u8, err_name: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "model fallback: {s} / {s} failed ({s}), trying the next fallback", .{ provider, model, err_name }) catch
+        "model fallback: a target failed, trying the next fallback";
+}
+
+/// Format the line logged when a request is answered by a target other than
+/// the first one tried. The count is of TARGETS (provider/model pairs), not
+/// HTTP requests: each target can retry up to provider_retries times.
+fn fallbackAnsweredLine(buf: []u8, provider: []const u8, model: []const u8, failed_targets: usize, requested: []const u8) []const u8 {
+    const noun = if (failed_targets == 1) "target" else "targets";
+    return std.fmt.bufPrint(buf, "model fallback: answered by {s} / {s} after {d} failed {s} (requested {s})", .{ provider, model, failed_targets, noun, requested }) catch
+        "model fallback: answered by a fallback target";
+}
+
+/// Format the line logged when the whole fallback chain failed.
+fn fallbackAllFailedLine(buf: []u8, targets: usize, requested: []const u8, err_name: []const u8) []const u8 {
+    if (targets == 1) {
+        return std.fmt.bufPrint(buf, "model fallback: the only target failed for {s}, last error {s}", .{ requested, err_name }) catch
+            "model fallback: all targets failed";
+    }
+    return std.fmt.bufPrint(buf, "model fallback: all {d} targets failed for {s}, last error {s}", .{ targets, requested, err_name }) catch
+        "model fallback: all targets failed";
+}
+
+/// Format the line logged when a failed stream is retried through chatChain.
+fn streamFallbackLine(buf: []u8, provider: []const u8, model: []const u8, err_name: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "model fallback: stream on {s} / {s} failed ({s}), retrying through the fallback chain", .{ provider, model, err_name }) catch
+        "model fallback: stream failed, retrying through the fallback chain";
+}
+
+/// Tracks one walk of the provider/model fallback chain and produces its log
+/// lines. The walk records which target is being attempted and what happened
+/// to the previous one; lines are returned to the caller to log, keeping the
+/// trace itself pure and unit-testable. Only targets that are actually
+/// attempted count (vision-gated or skipped targets do not), except failures
+/// that happened before the walk: those arrive via `prior_failures`.
+const FallbackTrace = struct {
+    /// The model the caller asked for (named in answered/all-failed lines).
+    requested_model: []const u8,
+    /// Targets that failed before this walk started: the stream on the first
+    /// target when chatChain runs with `skip_first`. They count toward the
+    /// answered/all-failed totals but get no switch line — the stream already
+    /// logged its own failure line for them.
+    prior_failures: usize = 0,
+    /// Targets actually attempted so far.
+    attempts: usize = 0,
+    /// Targets this walk gave up on so far (each backed by a noteFailure
+    /// call in the walk). Together with `prior_failures` this is the count
+    /// the answered line reports.
+    failures: usize = 0,
+    /// The target currently being attempted.
+    cur_provider: []const u8 = "",
+    cur_model: []const u8 = "",
+    /// Set when the current target was given up on. Its switch line is held
+    /// back until a later target actually starts — the last failure is
+    /// reported by the all-failed line instead.
+    cur_failed: bool = false,
+    err_buf: [64]u8 = undefined,
+    err_len: usize = 0,
+    line_buf: [FALLBACK_LINE_BUF_LEN]u8 = undefined,
+
+    /// Trace for a fresh chain walk. `skip_first` is set when the first
+    /// target already failed before the walk (a failed stream): that one
+    /// failure counts toward the totals.
+    fn initial(model: []const u8, skip_first: bool) FallbackTrace {
+        return .{ .requested_model = model, .prior_failures = if (skip_first) 1 else 0 };
+    }
+
+    /// Record that `provider` / `model` is about to be attempted. Returns the
+    /// switch line for the previously failed target, if any.
+    fn noteAttempt(self: *FallbackTrace, provider: []const u8, model: []const u8) ?[]const u8 {
+        var line: ?[]const u8 = null;
+        if (self.cur_failed) {
+            line = fallbackSwitchLine(&self.line_buf, self.cur_provider, self.cur_model, self.err_buf[0..self.err_len]);
+        }
+        self.cur_provider = provider;
+        self.cur_model = model;
+        self.cur_failed = false;
+        self.attempts += 1;
+        return line;
+    }
+
+    /// Record that the current target was given up on with `err_name` (the
+    /// last error name, `lastErrorSlice()` at the call site).
+    fn noteFailure(self: *FallbackTrace, err_name: []const u8) void {
+        self.cur_failed = true;
+        self.failures += 1;
+        const copy_len = @min(err_name.len, self.err_buf.len);
+        @memcpy(self.err_buf[0..copy_len], err_name[0..copy_len]);
+        self.err_len = copy_len;
+    }
+
+    /// Line for a target that answered; null when nothing failed before it
+    /// (the happy first-target path). Counted from `failures` (not derived
+    /// from `attempts`) so a walk that skips a noteFailure call reports the
+    /// wrong count instead of silently looking right.
+    fn noteAnswered(self: *FallbackTrace) ?[]const u8 {
+        const failed_targets = self.prior_failures + self.failures;
+        if (failed_targets == 0) return null;
+        return fallbackAnsweredLine(&self.line_buf, self.cur_provider, self.cur_model, failed_targets, self.requested_model);
+    }
+
+    /// Line for a fully failed chain; null when nothing was attempted.
+    fn noteAllFailed(self: *FallbackTrace, err_name: []const u8) ?[]const u8 {
+        const targets = self.prior_failures + self.attempts;
+        if (targets == 0) return null;
+        return fallbackAllFailedLine(&self.line_buf, targets, self.requested_model, err_name);
+    }
 };
 
 /// Provider wrapper with retry, multi-provider fallback, and model failover.
@@ -520,16 +638,37 @@ pub const ReliableProvider = struct {
     ) anyerror![]const u8 {
         const self: *ReliableProvider = @ptrCast(@alignCast(ptr));
         _ = temperature;
+        var trace = FallbackTrace.initial(model, false);
+        return self.chatWithSystemWithTrace(allocator, system_prompt, message, model, &trace);
+    }
+
+    /// chatWithSystem with the trace supplied by the caller, so tests can
+    /// observe the walk's noteAttempt/noteFailure wiring and the lines it
+    /// produced. The trace must already reflect the walk's prior failures
+    /// (`FallbackTrace.initial`); there is no stream-skip case here, so
+    /// production callers pass a fresh trace with no prior failures.
+    fn chatWithSystemWithTrace(
+        self: *ReliableProvider,
+        allocator: std.mem.Allocator,
+        system_prompt: ?[]const u8,
+        message: []const u8,
+        model: []const u8,
+        trace: *FallbackTrace,
+    ) anyerror![]const u8 {
         root.clearLastApiErrorDetail();
 
         const models = try self.modelChain(allocator, model);
         defer allocator.free(models);
         const chain_has_fallbacks = self.hasModelChain(model);
 
+        // NOTE: No unit test captures the log lines in this walk directly —
+        // the test runner owns logFn. The FallbackTrace walk tests pin the
+        // trace state (attempts/failures/lines) that produces their content.
         for (models) |current_model| {
             const target = self.resolveProviderTarget(current_model);
 
             if (target.explicit) {
+                if (trace.noteAttempt(target.provider.getName(), target.model)) |line| log.warn("{s}", .{line});
                 if (self.tryChatWithSystemProvider(
                     target.provider,
                     allocator,
@@ -537,12 +676,15 @@ pub const ReliableProvider = struct {
                     message,
                     target.model,
                 )) |result| {
+                    if (trace.noteAnswered()) |line| log.info("{s}", .{line});
                     return result;
                 }
+                trace.noteFailure(self.lastErrorSlice());
                 continue;
             }
 
             // Try primary provider
+            if (trace.noteAttempt(self.inner.getName(), current_model)) |line| log.warn("{s}", .{line});
             if (self.tryChatWithSystemProvider(
                 self.inner,
                 allocator,
@@ -550,12 +692,15 @@ pub const ReliableProvider = struct {
                 message,
                 current_model,
             )) |result| {
+                if (trace.noteAnswered()) |line| log.info("{s}", .{line});
                 return result;
             }
+            trace.noteFailure(self.lastErrorSlice());
 
             // Try extra providers
             for (self.extras) |entry| {
                 if (!extraMayServeModel(entry, chain_has_fallbacks)) continue;
+                if (trace.noteAttempt(entry.provider.getName(), current_model)) |line| log.warn("{s}", .{line});
                 if (self.tryChatWithSystemProvider(
                     entry.provider,
                     allocator,
@@ -563,11 +708,14 @@ pub const ReliableProvider = struct {
                     message,
                     current_model,
                 )) |result| {
+                    if (trace.noteAnswered()) |line| log.info("{s}", .{line});
                     return result;
                 }
+                trace.noteFailure(self.lastErrorSlice());
             }
         }
 
+        if (trace.noteAllFailed(self.lastErrorSlice())) |line| log.warn("{s}", .{line});
         return self.finalFailureError();
     }
 
@@ -593,6 +741,23 @@ pub const ReliableProvider = struct {
         model: []const u8,
         skip_first: bool,
     ) anyerror!ChatResponse {
+        var trace = FallbackTrace.initial(model, skip_first);
+        return self.chatChainWithTrace(allocator, request, model, &trace);
+    }
+
+    /// chatChain with the trace supplied by the caller, so tests can observe
+    /// the walk's noteAttempt/noteFailure wiring and the lines it produced.
+    /// The trace must already carry the walk's prior failures
+    /// (`FallbackTrace.initial`); `skip_first` is derived from them, so the
+    /// trace is the single source of truth for what happened before the walk.
+    fn chatChainWithTrace(
+        self: *ReliableProvider,
+        allocator: std.mem.Allocator,
+        request: ChatRequest,
+        model: []const u8,
+        trace: *FallbackTrace,
+    ) anyerror!ChatResponse {
+        const skip_first = trace.prior_failures > 0;
         root.clearLastApiErrorDetail();
 
         const needs_vision = hasImageParts(request);
@@ -601,6 +766,9 @@ pub const ReliableProvider = struct {
         defer allocator.free(models);
         const chain_has_fallbacks = self.hasModelChain(model);
 
+        // NOTE: No unit test captures the log lines in this walk directly —
+        // the test runner owns logFn. The FallbackTrace walk tests pin the
+        // trace state (attempts/failures/lines) that produces their content.
         for (models, 0..) |current_model, model_index| {
             const target = self.resolveProviderTarget(current_model);
             const skip_this = skip_first and model_index == 0;
@@ -609,14 +777,17 @@ pub const ReliableProvider = struct {
                 if (skip_this) continue;
                 if (!needs_vision or target.provider.supportsVisionForModel(target.model)) {
                     if (needs_vision) attempted_vision_provider = true;
+                    if (trace.noteAttempt(target.provider.getName(), target.model)) |line| log.warn("{s}", .{line});
                     if (self.tryChatProvider(
                         target.provider,
                         allocator,
                         request,
                         target.model,
                     )) |result| {
+                        if (trace.noteAnswered()) |line| log.info("{s}", .{line});
                         return result;
                     }
+                    trace.noteFailure(self.lastErrorSlice());
                 }
                 continue;
             }
@@ -624,14 +795,17 @@ pub const ReliableProvider = struct {
             // Try primary provider (skip if it lacks vision and request needs it)
             if (!skip_this and (!needs_vision or self.inner.supportsVisionForModel(current_model))) {
                 if (needs_vision) attempted_vision_provider = true;
+                if (trace.noteAttempt(self.inner.getName(), current_model)) |line| log.warn("{s}", .{line});
                 if (self.tryChatProvider(
                     self.inner,
                     allocator,
                     request,
                     current_model,
                 )) |result| {
+                    if (trace.noteAnswered()) |line| log.info("{s}", .{line});
                     return result;
                 }
+                trace.noteFailure(self.lastErrorSlice());
             }
 
             // Try extra providers
@@ -639,14 +813,17 @@ pub const ReliableProvider = struct {
                 if (!extraMayServeModel(entry, chain_has_fallbacks)) continue;
                 if (!needs_vision or entry.provider.supportsVisionForModel(current_model)) {
                     if (needs_vision) attempted_vision_provider = true;
+                    if (trace.noteAttempt(entry.provider.getName(), current_model)) |line| log.warn("{s}", .{line});
                     if (self.tryChatProvider(
                         entry.provider,
                         allocator,
                         request,
                         current_model,
                     )) |result| {
+                        if (trace.noteAnswered()) |line| log.info("{s}", .{line});
                         return result;
                     }
+                    trace.noteFailure(self.lastErrorSlice());
                 }
             }
         }
@@ -658,6 +835,7 @@ pub const ReliableProvider = struct {
             return error.ProviderDoesNotSupportVision;
         }
 
+        if (trace.noteAllFailed(self.lastErrorSlice())) |line| log.warn("{s}", .{line});
         return self.finalFailureError();
     }
 
@@ -743,6 +921,10 @@ pub const ReliableProvider = struct {
             // No eligible attempt left: keep the stream's error and its recorded
             // provider message (chatChain would clear it and report nothing).
             if (!try self.chainHasFallback(allocator, model, hasImageParts(request))) return err;
+            // NOTE: No unit test captures this log line directly — the test
+            // runner owns logFn. The streamFallbackLine tests pin its content.
+            var line_buf: [FALLBACK_LINE_BUF_LEN]u8 = undefined;
+            log.warn("{s}", .{streamFallbackLine(&line_buf, prov.getName(), prov_model, @errorName(err))});
             var response = try self.chatChain(allocator, request, model, true);
             return root.emitChatResponseAsStream(allocator, &response, callback, callback_ctx);
         }
@@ -2133,5 +2315,411 @@ test "explicit non-vision target without a chain says no for probe and stream" {
     try std.testing.expectError(
         error.ProviderDoesNotSupportVision,
         prov.streamChat(std.testing.allocator, .{ .messages = &msgs }, "blind/m1", 0.7, StreamRecorder.onChunk, @ptrCast(&rec)),
+    );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Fallback logging tests
+// ════════════════════════════════════════════════════════════════════════════
+
+test "fallback switch line names provider model and error" {
+    var buf: [FALLBACK_LINE_BUF_LEN]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "model fallback: minimax-anthropic / MiniMax-M3.1-Flash failed (RateLimited), trying the next fallback",
+        fallbackSwitchLine(&buf, "minimax-anthropic", "MiniMax-M3.1-Flash", "RateLimited"),
+    );
+}
+
+test "fallback answered line counts failed targets" {
+    var buf: [FALLBACK_LINE_BUF_LEN]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by openrouter / meta/muse-ember-1.1:free after 1 failed target (requested MiniMax-M3.1-Flash)",
+        fallbackAnsweredLine(&buf, "openrouter", "meta/muse-ember-1.1:free", 1, "MiniMax-M3.1-Flash"),
+    );
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by openrouter / meta/muse-ember-1.1:free after 2 failed targets (requested MiniMax-M3.1-Flash)",
+        fallbackAnsweredLine(&buf, "openrouter", "meta/muse-ember-1.1:free", 2, "MiniMax-M3.1-Flash"),
+    );
+}
+
+test "fallback all failed line counts targets and names last error" {
+    var buf: [FALLBACK_LINE_BUF_LEN]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "model fallback: all 3 targets failed for MiniMax-M3.1-Flash, last error RateLimited",
+        fallbackAllFailedLine(&buf, 3, "MiniMax-M3.1-Flash", "RateLimited"),
+    );
+}
+
+test "fallback all failed line uses the singular for one target" {
+    var buf: [FALLBACK_LINE_BUF_LEN]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "model fallback: the only target failed for MiniMax-M3.1-Flash, last error RateLimited",
+        fallbackAllFailedLine(&buf, 1, "MiniMax-M3.1-Flash", "RateLimited"),
+    );
+}
+
+test "stream fallback line names provider model and error" {
+    var buf: [FALLBACK_LINE_BUF_LEN]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "model fallback: stream on openrouter / model-a failed (RateLimited), retrying through the fallback chain",
+        streamFallbackLine(&buf, "openrouter", "model-a", "RateLimited"),
+    );
+}
+
+test "fallback lines degrade without names when the buffer is too small" {
+    var tiny: [8]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "model fallback: a target failed, trying the next fallback",
+        fallbackSwitchLine(&tiny, "p", "m", "RateLimited"),
+    );
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by a fallback target",
+        fallbackAnsweredLine(&tiny, "p", "m", 1, "req"),
+    );
+    try std.testing.expectEqualStrings(
+        "model fallback: all targets failed",
+        fallbackAllFailedLine(&tiny, 3, "req", "RateLimited"),
+    );
+    try std.testing.expectEqualStrings(
+        "model fallback: stream failed, retrying through the fallback chain",
+        streamFallbackLine(&tiny, "p", "m", "RateLimited"),
+    );
+}
+
+test "fallback trace reports the serving target after one failure" {
+    var trace = FallbackTrace{ .requested_model = "MiniMax-M3.1-Flash" };
+
+    // First target starts: nothing to switch away from yet.
+    try std.testing.expect(trace.noteAttempt("minimax-anthropic", "MiniMax-M3.1-Flash") == null);
+    trace.noteFailure("RateLimited");
+
+    // The switch line fires only once a later target actually starts.
+    const switch_line = trace.noteAttempt("openrouter", "meta/muse-ember-1.1:free").?;
+    try std.testing.expectEqualStrings(
+        "model fallback: minimax-anthropic / MiniMax-M3.1-Flash failed (RateLimited), trying the next fallback",
+        switch_line,
+    );
+
+    const answered = trace.noteAnswered().?;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by openrouter / meta/muse-ember-1.1:free after 1 failed target (requested MiniMax-M3.1-Flash)",
+        answered,
+    );
+    try std.testing.expect(trace.attempts == 2);
+}
+
+test "fallback trace stays silent on the happy path" {
+    var trace = FallbackTrace{ .requested_model = "model-a" };
+    try std.testing.expect(trace.noteAttempt("primary", "model-a") == null);
+    try std.testing.expect(trace.noteAnswered() == null);
+    try std.testing.expect(trace.attempts == 1);
+}
+
+test "fallback trace reports all failures without a switch line for the last target" {
+    var trace = FallbackTrace{ .requested_model = "model-a" };
+
+    try std.testing.expect(trace.noteAttempt("p1", "model-a") == null);
+    trace.noteFailure("RateLimited");
+    try std.testing.expect(trace.noteAttempt("p2", "model-b") != null);
+    trace.noteFailure("ApiError");
+    const last_switch = trace.noteAttempt("p3", "model-c").?;
+    try std.testing.expectEqualStrings(
+        "model fallback: p2 / model-b failed (ApiError), trying the next fallback",
+        last_switch,
+    );
+    trace.noteFailure("ContextLengthExceeded");
+
+    // The last failure has no later target: only the all-failed line covers it.
+    const all_failed = trace.noteAllFailed("ContextLengthExceeded").?;
+    try std.testing.expectEqualStrings(
+        "model fallback: all 3 targets failed for model-a, last error ContextLengthExceeded",
+        all_failed,
+    );
+}
+
+test "fallback trace with a prior failure reports the fallback that answered" {
+    var trace = FallbackTrace.initial("model-a", true);
+    try std.testing.expect(trace.prior_failures == 1);
+
+    // The skipped first target gets no switch line: the failed stream on it
+    // already logged its own line before chatChain started.
+    try std.testing.expect(trace.noteAttempt("ModelAwareMock", "model-b") == null);
+    const answered = trace.noteAnswered().?;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by ModelAwareMock / model-b after 1 failed target (requested model-a)",
+        answered,
+    );
+    try std.testing.expect(trace.attempts == 1);
+}
+
+test "fallback trace with a prior failure counts it in the all failed total" {
+    var trace = FallbackTrace.initial("model-a", true);
+    try std.testing.expect(trace.noteAttempt("p1", "model-b") == null);
+    trace.noteFailure("RateLimited");
+    try std.testing.expect(trace.noteAttempt("p2", "model-c") != null);
+    trace.noteFailure("ApiError");
+    const all_failed = trace.noteAllFailed("ApiError").?;
+    try std.testing.expectEqualStrings(
+        "model fallback: all 3 targets failed for model-a, last error ApiError",
+        all_failed,
+    );
+}
+
+test "fallback trace single target failure reports only all failed" {
+    var trace = FallbackTrace{ .requested_model = "model-a" };
+    try std.testing.expect(trace.noteAttempt("primary", "model-a") == null);
+    trace.noteFailure("RateLimited");
+    const all_failed = trace.noteAllFailed("RateLimited").?;
+    try std.testing.expectEqualStrings(
+        "model fallback: the only target failed for model-a, last error RateLimited",
+        all_failed,
+    );
+}
+
+test "fallback trace all failed stays silent when nothing was attempted" {
+    var trace = FallbackTrace{ .requested_model = "model-a" };
+    try std.testing.expect(trace.noteAllFailed("RateLimited") == null);
+}
+
+test "chatChain with skip_first counts the failed stream and names the fallback that answered" {
+    const fail_models = [_][]const u8{"model-a"};
+    var mock = ModelAwareMock.initWithFailModels(&fail_models, "ok from model-b");
+    const fb = [_]ModelFallbackEntry{.{ .model = "model-a", .fallbacks = &.{"model-b"} }};
+    var reliable = ReliableProvider.initWithProvider(mock.toProvider(), 0, 50).withModelFallbacks(&fb);
+
+    // The walk streamWithFallback starts after a failed stream on model-a:
+    // chatChain skips that target, and the trace it builds must count it.
+    // skip_first itself is derived from trace.prior_failures.
+    var trace = FallbackTrace.initial("model-a", true);
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    const response = try reliable.chatChainWithTrace(std.testing.allocator, .{ .messages = &msgs }, "model-a", &trace);
+    defer if (response.content) |c| std.testing.allocator.free(c);
+    defer if (response.provider.len > 0) std.testing.allocator.free(response.provider);
+    defer if (response.model.len > 0) std.testing.allocator.free(response.model);
+    try std.testing.expectEqualStrings("ok from model-b", response.content.?);
+    try std.testing.expectEqual(@as(usize, 1), mock.call_count);
+
+    // model-b is the first in-chain target, yet it is a fallback: the line
+    // names it and counts the failed stream as the one failed target.
+    const answered = trace.noteAnswered().?;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by ModelAwareMock / model-b after 1 failed target (requested model-a)",
+        answered,
+    );
+    try std.testing.expect(trace.attempts == 1);
+    try std.testing.expect(trace.failures == 0);
+}
+
+// Walk tests through chatChainWithTrace: they pin the noteAttempt/noteFailure
+// wiring inside the walk itself — `attempts` only advances when the walk calls
+// noteAttempt for the target it is about to try, and `failures` (and with it
+// the answered/all-failed lines) only when it calls noteFailure for a target
+// it gave up on. Deleting any of those calls makes the matching test fail.
+
+test "chatChainWithTrace counts both chain targets when the first model fails" {
+    const fail_models = [_][]const u8{"model-a"};
+    var mock = ModelAwareMock.initWithFailModels(&fail_models, "ok from model-b");
+    const fb = [_]ModelFallbackEntry{.{ .model = "model-a", .fallbacks = &.{"model-b"} }};
+    var reliable = ReliableProvider.initWithProvider(mock.toProvider(), 0, 50).withModelFallbacks(&fb);
+
+    var trace = FallbackTrace.initial("model-a", false);
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    const response = try reliable.chatChainWithTrace(std.testing.allocator, .{ .messages = &msgs }, "model-a", &trace);
+    defer if (response.content) |c| std.testing.allocator.free(c);
+    defer if (response.provider.len > 0) std.testing.allocator.free(response.provider);
+    defer if (response.model.len > 0) std.testing.allocator.free(response.model);
+    try std.testing.expectEqualStrings("ok from model-b", response.content.?);
+
+    // model-a was attempted and given up on, model-b answered.
+    try std.testing.expect(trace.attempts == 2);
+    try std.testing.expect(trace.failures == 1);
+    const answered = trace.noteAnswered().?;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by ModelAwareMock / model-b after 1 failed target (requested model-a)",
+        answered,
+    );
+}
+
+test "chatChainWithTrace counts an explicit target failure and the fallback that answers" {
+    var inner = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "primary" };
+    var extra = MockInnerProvider{ .call_count = 0, .fail_until = 1, .supports_tools = false, .name = "fb-extra" };
+    const extras = [_]ProviderEntry{
+        .{ .name = "fb-extra", .provider = extra.toProvider() },
+    };
+    const fb = [_]ModelFallbackEntry{.{ .model = "fb-extra/model-x", .fallbacks = &.{"model-y"} }};
+    var reliable = ReliableProvider.initWithProvider(inner.toProvider(), 0, 50).withExtras(&extras).withModelFallbacks(&fb);
+
+    // The requested model is a provider/model ref that resolves to an
+    // explicit extra target; it fails and the chain's plain model answers.
+    var trace = FallbackTrace.initial("fb-extra/model-x", false);
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    const response = try reliable.chatChainWithTrace(std.testing.allocator, .{ .messages = &msgs }, "fb-extra/model-x", &trace);
+    defer if (response.content) |c| std.testing.allocator.free(c);
+    defer if (response.provider.len > 0) std.testing.allocator.free(response.provider);
+    defer if (response.model.len > 0) std.testing.allocator.free(response.model);
+    try std.testing.expectEqualStrings("mock chat", response.content.?);
+    try std.testing.expectEqual(@as(u32, 1), extra.call_count);
+
+    try std.testing.expect(trace.attempts == 2);
+    try std.testing.expect(trace.failures == 1);
+    const answered = trace.noteAnswered().?;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by primary / model-y after 1 failed target (requested fb-extra/model-x)",
+        answered,
+    );
+}
+
+test "chatChainWithTrace counts the primary failure and the extra that answers" {
+    var inner = MockInnerProvider{ .call_count = 0, .fail_until = 100, .supports_tools = false, .name = "primary" };
+    var extra = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "extra" };
+    const extras = [_]ProviderEntry{
+        .{ .name = "extra", .provider = extra.toProvider() },
+    };
+    var reliable = ReliableProvider.initWithProvider(inner.toProvider(), 0, 50).withExtras(&extras);
+
+    var trace = FallbackTrace.initial("model-a", false);
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    const response = try reliable.chatChainWithTrace(std.testing.allocator, .{ .messages = &msgs }, "model-a", &trace);
+    defer if (response.content) |c| std.testing.allocator.free(c);
+    defer if (response.provider.len > 0) std.testing.allocator.free(response.provider);
+    defer if (response.model.len > 0) std.testing.allocator.free(response.model);
+    try std.testing.expectEqualStrings("mock chat", response.content.?);
+    try std.testing.expectEqual(@as(u32, 1), inner.call_count);
+    try std.testing.expectEqual(@as(u32, 1), extra.call_count);
+
+    try std.testing.expect(trace.attempts == 2);
+    try std.testing.expect(trace.failures == 1);
+    const answered = trace.noteAnswered().?;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by extra / model-a after 1 failed target (requested model-a)",
+        answered,
+    );
+}
+
+test "chatChainWithTrace all failed line counts attempted targets plus prior failures" {
+    var inner = MockInnerProvider{ .call_count = 0, .fail_until = 100, .supports_tools = false, .name = "primary" };
+    var extra = MockInnerProvider{ .call_count = 0, .fail_until = 100, .supports_tools = false, .name = "extra" };
+    const extras = [_]ProviderEntry{
+        .{ .name = "extra", .provider = extra.toProvider() },
+    };
+    var reliable = ReliableProvider.initWithProvider(inner.toProvider(), 0, 50).withExtras(&extras);
+
+    // prior_failures = 1 stands for the failed stream on model-a: the walk
+    // skips the primary for it and only the extra is attempted, yet the
+    // all-failed total must count both targets.
+    var trace = FallbackTrace.initial("model-a", true);
+    const msgs = [_]root.ChatMessage{root.ChatMessage.user("hello")};
+    const result = reliable.chatChainWithTrace(std.testing.allocator, .{ .messages = &msgs }, "model-a", &trace);
+    try std.testing.expectError(error.AllProvidersFailed, result);
+    try std.testing.expectEqual(@as(u32, 0), inner.call_count);
+    try std.testing.expectEqual(@as(u32, 1), extra.call_count);
+
+    try std.testing.expect(trace.attempts == 1);
+    try std.testing.expect(trace.failures == 1);
+    try std.testing.expect(trace.cur_failed);
+    const all_failed = trace.noteAllFailed(reliable.lastErrorSlice()).?;
+    try std.testing.expectEqualStrings(
+        "model fallback: all 2 targets failed for model-a, last error ProviderError",
+        all_failed,
+    );
+}
+
+// Walk tests through chatWithSystemWithTrace: same pinning rationale as the
+// chatChainWithTrace tests above — `attempts` only advances when the walk
+// calls noteAttempt for the target it is about to try, and `failures` (and
+// with it the answered/all-failed lines) only when it calls noteFailure for
+// a target it gave up on. Deleting any of those calls makes the matching
+// test fail.
+
+test "chatWithSystemWithTrace counts both chain targets when the first model fails" {
+    const fail_models = [_][]const u8{"model-a"};
+    var mock = ModelAwareMock.initWithFailModels(&fail_models, "ok from model-b");
+    const fb = [_]ModelFallbackEntry{.{ .model = "model-a", .fallbacks = &.{"model-b"} }};
+    var reliable = ReliableProvider.initWithProvider(mock.toProvider(), 0, 50).withModelFallbacks(&fb);
+
+    var trace = FallbackTrace.initial("model-a", false);
+    const result = try reliable.chatWithSystemWithTrace(std.testing.allocator, null, "hello", "model-a", &trace);
+    try std.testing.expectEqualStrings("ok from model-b", result);
+
+    // model-a was attempted and given up on, model-b answered.
+    try std.testing.expect(trace.attempts == 2);
+    try std.testing.expect(trace.failures == 1);
+    const answered = trace.noteAnswered().?;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by ModelAwareMock / model-b after 1 failed target (requested model-a)",
+        answered,
+    );
+}
+
+test "chatWithSystemWithTrace counts an explicit target failure and the fallback that answers" {
+    var inner = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "primary" };
+    var extra = MockInnerProvider{ .call_count = 0, .fail_until = 1, .supports_tools = false, .name = "fb-extra" };
+    const extras = [_]ProviderEntry{
+        .{ .name = "fb-extra", .provider = extra.toProvider() },
+    };
+    const fb = [_]ModelFallbackEntry{.{ .model = "fb-extra/model-x", .fallbacks = &.{"model-y"} }};
+    var reliable = ReliableProvider.initWithProvider(inner.toProvider(), 0, 50).withExtras(&extras).withModelFallbacks(&fb);
+
+    // The requested model is a provider/model ref that resolves to an
+    // explicit extra target; it fails and the chain's plain model answers.
+    var trace = FallbackTrace.initial("fb-extra/model-x", false);
+    const result = try reliable.chatWithSystemWithTrace(std.testing.allocator, null, "hello", "fb-extra/model-x", &trace);
+    try std.testing.expectEqualStrings("mock response", result);
+    try std.testing.expectEqual(@as(u32, 1), extra.call_count);
+    try std.testing.expectEqual(@as(u32, 1), inner.call_count);
+
+    try std.testing.expect(trace.attempts == 2);
+    try std.testing.expect(trace.failures == 1);
+    const answered = trace.noteAnswered().?;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by primary / model-y after 1 failed target (requested fb-extra/model-x)",
+        answered,
+    );
+}
+
+test "chatWithSystemWithTrace counts the primary failure and the extra that answers" {
+    var inner = MockInnerProvider{ .call_count = 0, .fail_until = 100, .supports_tools = false, .name = "primary" };
+    var extra = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "extra" };
+    const extras = [_]ProviderEntry{
+        .{ .name = "extra", .provider = extra.toProvider() },
+    };
+    var reliable = ReliableProvider.initWithProvider(inner.toProvider(), 0, 50).withExtras(&extras);
+
+    var trace = FallbackTrace.initial("model-a", false);
+    const result = try reliable.chatWithSystemWithTrace(std.testing.allocator, null, "hello", "model-a", &trace);
+    try std.testing.expectEqualStrings("mock response", result);
+    try std.testing.expectEqual(@as(u32, 1), inner.call_count);
+    try std.testing.expectEqual(@as(u32, 1), extra.call_count);
+
+    try std.testing.expect(trace.attempts == 2);
+    try std.testing.expect(trace.failures == 1);
+    const answered = trace.noteAnswered().?;
+    try std.testing.expectEqualStrings(
+        "model fallback: answered by extra / model-a after 1 failed target (requested model-a)",
+        answered,
+    );
+}
+
+test "chatWithSystemWithTrace all failed line counts both attempted targets" {
+    var inner = MockInnerProvider{ .call_count = 0, .fail_until = 100, .supports_tools = false, .name = "primary" };
+    var extra = MockInnerProvider{ .call_count = 0, .fail_until = 100, .supports_tools = false, .name = "extra" };
+    const extras = [_]ProviderEntry{
+        .{ .name = "extra", .provider = extra.toProvider() },
+    };
+    var reliable = ReliableProvider.initWithProvider(inner.toProvider(), 0, 50).withExtras(&extras);
+
+    var trace = FallbackTrace.initial("model-a", false);
+    const result = reliable.chatWithSystemWithTrace(std.testing.allocator, null, "hello", "model-a", &trace);
+    try std.testing.expectError(error.AllProvidersFailed, result);
+    try std.testing.expectEqual(@as(u32, 1), inner.call_count);
+    try std.testing.expectEqual(@as(u32, 1), extra.call_count);
+
+    try std.testing.expect(trace.attempts == 2);
+    try std.testing.expect(trace.failures == 2);
+    try std.testing.expect(trace.cur_failed);
+    const all_failed = trace.noteAllFailed(reliable.lastErrorSlice()).?;
+    try std.testing.expectEqualStrings(
+        "model fallback: all 2 targets failed for model-a, last error ProviderError",
+        all_failed,
     );
 }
