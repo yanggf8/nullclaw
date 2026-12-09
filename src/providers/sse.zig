@@ -535,6 +535,121 @@ pub fn extractDeltaContent(allocator: std.mem.Allocator, json_str: []const u8) !
     return null;
 }
 
+/// Header-name fragments whose values must never reach the debug log.
+/// Matched case-insensitively as substrings of the header name.
+const sensitive_header_name_fragments = [_][]const u8{
+    "authorization", "api-key", "apikey", "token", "secret", "password", "cookie",
+};
+
+fn isSensitiveHeaderName(name: []const u8) bool {
+    for (sensitive_header_name_fragments) |fragment| {
+        if (std.ascii.indexOfIgnoreCase(name, fragment) != null) return true;
+    }
+    return false;
+}
+
+/// curl flags whose value carries the request body.
+const curl_data_flags = [_][]const u8{ "-d", "--data", "--data-binary", "--data-raw" };
+
+fn isCurlDataFlag(arg: []const u8) bool {
+    for (curl_data_flags) |flag| {
+        if (std.mem.eql(u8, arg, flag)) return true;
+    }
+    return false;
+}
+
+/// Append a `Name: value` header argument with the value redacted, keeping
+/// the name so the log stays useful. An argument with no colon is not a
+/// parseable header: fail closed and redact it entirely.
+fn appendRedactedHeaderValue(cmd_buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, arg: []const u8) !void {
+    if (std.mem.indexOfScalar(u8, arg, ':')) |colon| {
+        // ": ***REDACTED***" always contains a space, so the quoted form
+        // matches the generic quoting rule in formatCurlCommandForLog.
+        try cmd_buf.append(allocator, '"');
+        try cmd_buf.appendSlice(allocator, arg[0..colon]);
+        try cmd_buf.appendSlice(allocator, ": ***REDACTED***");
+        try cmd_buf.append(allocator, '"');
+    } else {
+        try cmd_buf.appendSlice(allocator, "***REDACTED***");
+    }
+}
+
+/// Append a proxy URL with its userinfo (`scheme://user:pass@host`) redacted.
+/// The last `@` after the scheme is treated as the userinfo delimiter, so an
+/// `@` in the path fails closed by redacting too much, never too little.
+/// URLs without userinfo are appended verbatim.
+fn appendRedactedProxyUrl(cmd_buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, url: []const u8) !void {
+    const after_scheme: usize = if (std.mem.indexOf(u8, url, "://")) |scheme| scheme + 3 else 0;
+    const rest = url[after_scheme..];
+    const at = std.mem.lastIndexOfScalar(u8, rest, '@') orelse {
+        try cmd_buf.appendSlice(allocator, url);
+        return;
+    };
+    try cmd_buf.appendSlice(allocator, url[0..after_scheme]);
+    try cmd_buf.appendSlice(allocator, "***REDACTED***");
+    try cmd_buf.appendSlice(allocator, rest[at..]);
+}
+
+/// Render a curl argv as a single space-joined, quoted string for the debug
+/// log. Credentials never reach the log: the auth header slot
+/// (`auth_arg_index` — always a credential whatever its name, see the custom
+/// auth style in compatible.zig), values of sensitive `-H` headers, proxy
+/// userinfo, and inline request bodies are all redacted. `@file` body
+/// references carry no payload and stay visible.
+/// Pure helper: allocates only the output. Caller owns the returned slice.
+fn formatCurlCommandForLog(allocator: std.mem.Allocator, argv: []const []const u8, auth_arg_index: ?usize) ![]u8 {
+    var cmd_buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer cmd_buf.deinit(allocator);
+    for (argv, 0..) |arg, i| {
+        if (i > 0) try cmd_buf.append(allocator, ' ');
+
+        // The auth header slot is always a credential, whatever its name.
+        if (auth_arg_index != null and auth_arg_index.? == i) {
+            try appendRedactedHeaderValue(&cmd_buf, allocator, arg);
+            continue;
+        }
+
+        // The argument after -H is a header. Redact by NAME so a neutral
+        // header whose value merely mentions a secret stays useful; a -H
+        // value with no colon is not a parseable header and fails closed.
+        if (i > 0 and std.mem.eql(u8, argv[i - 1], "-H")) {
+            const sensitive = if (std.mem.indexOfScalar(u8, arg, ':')) |colon|
+                isSensitiveHeaderName(arg[0..colon])
+            else
+                true;
+            if (sensitive) {
+                try appendRedactedHeaderValue(&cmd_buf, allocator, arg);
+                continue;
+            }
+        }
+
+        // A proxy URL may embed credentials as userinfo; redact them.
+        if (i > 0 and (std.mem.eql(u8, argv[i - 1], "--proxy") or std.mem.eql(u8, argv[i - 1], "-x"))) {
+            try appendRedactedProxyUrl(&cmd_buf, allocator, arg);
+            continue;
+        }
+
+        // Inline request bodies (full prompts) must never reach the log;
+        // print the size instead. `@...` file references stay visible.
+        if (i > 0 and isCurlDataFlag(argv[i - 1]) and !std.mem.startsWith(u8, arg, "@")) {
+            var size_buf: [32]u8 = undefined;
+            const size_str = std.fmt.bufPrint(&size_buf, "<{d} bytes>", .{arg.len}) catch unreachable;
+            try cmd_buf.appendSlice(allocator, size_str);
+            continue;
+        }
+
+        // Quote arguments that contain spaces or special chars for easy copy-paste
+        if (std.mem.indexOfAny(u8, arg, " \t\"'") != null or std.mem.startsWith(u8, arg, "@")) {
+            try cmd_buf.append(allocator, '"');
+            try cmd_buf.appendSlice(allocator, arg);
+            try cmd_buf.append(allocator, '"');
+        } else {
+            try cmd_buf.appendSlice(allocator, arg);
+        }
+    }
+    return cmd_buf.toOwnedSlice(allocator);
+}
+
 /// Run curl in SSE streaming mode and parse output line by line.
 ///
 /// Spawns `curl -s --no-buffer` with the strongest supported fail-fast flag:
@@ -606,9 +721,13 @@ pub fn curlStream(
     defer if (resolve_entry) |entry| allocator.free(entry);
     http_util.appendCurlResolveArgs(argv_buf[0..], &argc, resolve_entry);
 
+    // The auth header slot is a credential regardless of its name; remember
+    // its argv index so the debug formatter can redact it unconditionally.
+    var auth_arg_index: ?usize = null;
     if (auth_header) |auth| {
         argv_buf[argc] = "-H";
         argc += 1;
+        auth_arg_index = argc;
         argv_buf[argc] = auth;
         argc += 1;
     }
@@ -637,26 +756,28 @@ pub fn curlStream(
     argv_buf[argc] = url;
     argc += 1;
 
-    // Debug: log the curl command
+    // Debug: log the request shape. The body argument is printed only when
+    // it is a temp-file reference (`@...`); inline bodies never reach the
+    // log — body_len is the only body signal.
+    // NOTE: no unit test for this log line (curlStream spawns a real curl);
+    // the `@` predicate and the formatter below are covered by the
+    // formatCurlCommandForLog tests.
     if (log_enabled) {
-        debug_log.info("curl argc={d}, body_len={d}, used_temp_file={}, body_arg={s}", .{ argc, body.len, prepared_body.uses_temp_file, prepared_body.arg });
-    }
-
-    var cmd_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer cmd_buf.deinit(allocator);
-    for (argv_buf[0..argc], 0..) |arg, i| {
-        if (i > 0) cmd_buf.append(allocator, ' ') catch {};
-        // Quote arguments that contain spaces or special chars for easy copy-paste
-        if (std.mem.indexOfAny(u8, arg, " \t\"'") != null or std.mem.startsWith(u8, arg, "@")) {
-            cmd_buf.append(allocator, '"') catch {};
-            cmd_buf.appendSlice(allocator, arg) catch {};
-            cmd_buf.append(allocator, '"') catch {};
+        if (std.mem.startsWith(u8, prepared_body.arg, "@")) {
+            debug_log.info("curl argc={d}, body_len={d}, used_temp_file={}, body_arg={s}", .{ argc, body.len, prepared_body.uses_temp_file, prepared_body.arg });
         } else {
-            cmd_buf.appendSlice(allocator, arg) catch {};
+            debug_log.info("curl argc={d}, body_len={d}, used_temp_file={}", .{ argc, body.len, prepared_body.uses_temp_file });
         }
     }
+
+    // Debug: log the full curl command. Built only when logging is enabled;
+    // the formatter redacts credentials (auth header slot, sensitive
+    // headers, proxy userinfo) and renders inline bodies as a byte count.
     if (log_enabled) {
-        debug_log.info("curl command: {s}", .{cmd_buf.items});
+        if (formatCurlCommandForLog(allocator, argv_buf[0..argc], auth_arg_index) catch null) |cmd_str| {
+            defer allocator.free(cmd_str);
+            debug_log.info("curl command: {s}", .{cmd_str});
+        }
     }
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
@@ -2114,4 +2235,119 @@ test "recordApiErrorDetail stores a placeholder, never the raw text, when saniti
     const detail = (try root.snapshotLastApiErrorDetail(std.testing.allocator)).?;
     defer std.testing.allocator.free(detail);
     try std.testing.expectEqualStrings("anthropic: " ++ API_ERROR_DETAIL_UNAVAILABLE, detail);
+}
+
+test "formatCurlCommandForLog redacts the Authorization header value" {
+    const allocator = std.testing.allocator;
+    const out = try formatCurlCommandForLog(allocator, &.{ "curl", "-H", "Authorization: Bearer sk-test-123", "https://api.example.com/v1/chat" }, null);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Authorization: ***REDACTED***") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "sk-test-123") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Bearer") == null);
+}
+
+test "formatCurlCommandForLog redacts sensitive header names case-insensitively" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { header: []const u8, want: []const u8 }{
+        .{ .header = "x-api-key: abc", .want = "curl -H \"x-api-key: ***REDACTED***\"" },
+        .{ .header = "AUTHORIZATION: x", .want = "curl -H \"AUTHORIZATION: ***REDACTED***\"" },
+        .{ .header = "X-Api-Key: mixed", .want = "curl -H \"X-Api-Key: ***REDACTED***\"" },
+        .{ .header = "X-Auth-Token: t0k3n", .want = "curl -H \"X-Auth-Token: ***REDACTED***\"" },
+        .{ .header = "Apikey: k3y", .want = "curl -H \"Apikey: ***REDACTED***\"" },
+        .{ .header = "Client-Secret: s3cr3t", .want = "curl -H \"Client-Secret: ***REDACTED***\"" },
+        .{ .header = "X-Password: pw", .want = "curl -H \"X-Password: ***REDACTED***\"" },
+        .{ .header = "Cookie: session=1", .want = "curl -H \"Cookie: ***REDACTED***\"" },
+    };
+    for (cases) |case| {
+        const out = try formatCurlCommandForLog(allocator, &.{ "curl", "-H", case.header }, null);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+}
+
+test "formatCurlCommandForLog keeps non-sensitive headers verbatim" {
+    const allocator = std.testing.allocator;
+    const out = try formatCurlCommandForLog(allocator, &.{ "curl", "-H", "Content-Type: application/json" }, null);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("curl -H \"Content-Type: application/json\"", out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "***REDACTED***") == null);
+}
+
+test "formatCurlCommandForLog fully redacts a -H value without a colon" {
+    const allocator = std.testing.allocator;
+    const out = try formatCurlCommandForLog(allocator, &.{ "curl", "-H", "looks-like-a-bearer-token-no-colon" }, null);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("curl -H ***REDACTED***", out);
+}
+
+test "formatCurlCommandForLog keeps existing quoting for non-header arguments" {
+    const allocator = std.testing.allocator;
+    const out = try formatCurlCommandForLog(allocator, &.{ "curl", "-X", "POST", "-d", "@/tmp/body.json", "https://api.example.com/v1/chat" }, null);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("curl -X POST -d \"@/tmp/body.json\" https://api.example.com/v1/chat", out);
+}
+
+test "formatCurlCommandForLog redacts the auth header slot regardless of its name" {
+    const allocator = std.testing.allocator;
+    // compatible.zig's custom auth style can name this header anything
+    // (e.g. "X-Custom-Key"), so name matching must not gate its redaction.
+    const out = try formatCurlCommandForLog(allocator, &.{ "curl", "-H", "X-Custom-Key: sk-abc", "https://api.example.com/v1/chat" }, 2);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("curl -H \"X-Custom-Key: ***REDACTED***\" https://api.example.com/v1/chat", out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "sk-abc") == null);
+
+    // A colon-less auth value is not a parseable header: fail closed.
+    const no_colon = try formatCurlCommandForLog(allocator, &.{ "curl", "-H", "raw-token-no-colon" }, 2);
+    defer allocator.free(no_colon);
+    try std.testing.expectEqualStrings("curl -H ***REDACTED***", no_colon);
+}
+
+test "formatCurlCommandForLog redacts proxy credentials but keeps credential-free proxies" {
+    const allocator = std.testing.allocator;
+    const with_creds = try formatCurlCommandForLog(allocator, &.{ "curl", "--proxy", "http://user:pass@corp:3128", "https://api.example.com/v1/chat" }, null);
+    defer allocator.free(with_creds);
+    try std.testing.expectEqualStrings("curl --proxy http://***REDACTED***@corp:3128 https://api.example.com/v1/chat", with_creds);
+    try std.testing.expect(std.mem.indexOf(u8, with_creds, "user:pass") == null);
+
+    const short_flag = try formatCurlCommandForLog(allocator, &.{ "curl", "-x", "http://user:pass@corp:3128", "https://api.example.com" }, null);
+    defer allocator.free(short_flag);
+    try std.testing.expectEqualStrings("curl -x http://***REDACTED***@corp:3128 https://api.example.com", short_flag);
+
+    const no_creds = try formatCurlCommandForLog(allocator, &.{ "curl", "--proxy", "http://corp:3128", "https://api.example.com" }, null);
+    defer allocator.free(no_creds);
+    try std.testing.expectEqualStrings("curl --proxy http://corp:3128 https://api.example.com", no_creds);
+}
+
+test "formatCurlCommandForLog renders inline request bodies as a byte count" {
+    const allocator = std.testing.allocator;
+    const body = "{\"messages\":\"secret prompt\"}"; // 28 bytes
+    const out = try formatCurlCommandForLog(allocator, &.{ "curl", "-d", body, "https://api.example.com/v1/chat" }, null);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("curl -d <28 bytes> https://api.example.com/v1/chat", out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "secret prompt") == null);
+
+    const raw = try formatCurlCommandForLog(allocator, &.{ "curl", "--data-raw", "abc", "https://api.example.com" }, null);
+    defer allocator.free(raw);
+    try std.testing.expectEqualStrings("curl --data-raw <3 bytes> https://api.example.com", raw);
+
+    const data = try formatCurlCommandForLog(allocator, &.{ "curl", "--data", "abc", "https://api.example.com" }, null);
+    defer allocator.free(data);
+    try std.testing.expectEqualStrings("curl --data <3 bytes> https://api.example.com", data);
+}
+
+test "formatCurlCommandForLog keeps file-reference data arguments unchanged" {
+    const allocator = std.testing.allocator;
+    const out = try formatCurlCommandForLog(allocator, &.{ "curl", "--data-binary", "@/tmp/x", "https://api.example.com" }, null);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("curl --data-binary \"@/tmp/x\" https://api.example.com", out);
+}
+
+test "formatCurlCommandForLog matches sensitive names, not values" {
+    const allocator = std.testing.allocator;
+    // The header NAME is neutral; only the value mentions a token. Name-only
+    // matching must keep the argument verbatim.
+    const out = try formatCurlCommandForLog(allocator, &.{ "curl", "-H", "X-Note: session token abc", "https://api.example.com" }, null);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("curl -H \"X-Note: session token abc\" https://api.example.com", out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "***REDACTED***") == null);
 }
