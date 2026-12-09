@@ -483,10 +483,9 @@ pub const DiscordChannel = struct {
         var auth_buf: [512]u8 = undefined;
         var auth_writer: std.Io.Writer = .fixed(&auth_buf);
         try auth_writer.print("Authorization: Bot {s}", .{self.token});
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = auth_writer.buffered();
-        argc += 1;
+        var header_file: ?root.http_util.CurlHeaderFile = null;
+        defer if (header_file) |*f| f.deinit();
+        try root.http_util.appendCurlHeaderArgs(self.allocator, argv_buf[0 .. argv_buf.len - 3], &argc, &.{}, auth_writer.buffered(), &header_file);
         argv_buf[argc] = "--data-binary";
         argc += 1;
         argv_buf[argc] = "@-";

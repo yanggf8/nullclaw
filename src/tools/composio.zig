@@ -1,5 +1,6 @@
 const std = @import("std");
 const appendJsonEscaped = @import("../util.zig").appendJsonEscaped;
+const http_util = @import("../http_util.zig");
 const root = @import("root.zig");
 const Tool = root.Tool;
 const ToolResult = root.ToolResult;
@@ -237,10 +238,9 @@ pub const ComposioTool = struct {
         argc += 1;
         argv_buf[argc] = "POST";
         argc += 1;
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = auth_header;
-        argc += 1;
+        var header_file: ?http_util.CurlHeaderFile = null;
+        defer if (header_file) |*f| f.deinit();
+        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 5], &argc, &.{}, auth_header, &header_file);
         argv_buf[argc] = "-H";
         argc += 1;
         argv_buf[argc] = "Content-Type: application/json";
@@ -271,10 +271,9 @@ pub const ComposioTool = struct {
         argc += 1;
         argv_buf[argc] = "15";
         argc += 1;
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = auth_header;
-        argc += 1;
+        var header_file: ?http_util.CurlHeaderFile = null;
+        defer if (header_file) |*f| f.deinit();
+        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 1], &argc, &.{}, auth_header, &header_file);
         argv_buf[argc] = url;
         argc += 1;
 
@@ -299,10 +298,9 @@ pub const ComposioTool = struct {
         argc += 1;
         argv_buf[argc] = "POST";
         argc += 1;
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = auth_header;
-        argc += 1;
+        var header_file: ?http_util.CurlHeaderFile = null;
+        defer if (header_file) |*f| f.deinit();
+        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 5], &argc, &.{}, auth_header, &header_file);
         argv_buf[argc] = "-H";
         argc += 1;
         argv_buf[argc] = "Content-Type: application/json";

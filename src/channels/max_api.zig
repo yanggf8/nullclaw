@@ -9,6 +9,7 @@ const std = @import("std");
 const std_compat = @import("compat");
 const builtin = @import("builtin");
 const root = @import("root.zig");
+const http_util = @import("../http_util.zig");
 const url_percent = @import("../url_percent.zig");
 const process_util = @import("../tools/process_util.zig");
 
@@ -457,10 +458,9 @@ fn curlDelete(allocator: std.mem.Allocator, url: []const u8, auth_header: []cons
     argc += 1;
     argv_buf[argc] = "10";
     argc += 1;
-    argv_buf[argc] = "-H";
-    argc += 1;
-    argv_buf[argc] = auth_header;
-    argc += 1;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - (if (proxy != null) @as(usize, 3) else @as(usize, 1))], &argc, &.{}, auth_header, &header_file);
 
     if (proxy) |p| {
         argv_buf[argc] = "-x";
@@ -520,10 +520,9 @@ fn curlMultipartUpload(
         argc += 1;
     }
 
-    argv_buf[argc] = "-H";
-    argc += 1;
-    argv_buf[argc] = auth_header;
-    argc += 1;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], &argc, &.{}, auth_header, &header_file);
     argv_buf[argc] = "-F";
     argc += 1;
     argv_buf[argc] = file_arg;

@@ -397,10 +397,6 @@ fn codexStreamRequest(
     argc += 1;
     argv_buf[argc] = "Content-Type: application/json";
     argc += 1;
-    argv_buf[argc] = "-H";
-    argc += 1;
-    argv_buf[argc] = auth_header;
-    argc += 1;
 
     // Add proxy from environment if set
     const proxy = http_util.getProxyFromEnv(allocator) catch null;
@@ -435,12 +431,9 @@ fn codexStreamRequest(
     defer if (resolve_entry) |entry| allocator.free(entry);
     http_util.appendCurlResolveArgs(argv_buf[0..], &argc, resolve_entry);
 
-    for (extra_headers) |hdr| {
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = hdr;
-        argc += 1;
-    }
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], &argc, extra_headers, auth_header, &header_file);
 
     argv_buf[argc] = "--data-binary";
     argc += 1;

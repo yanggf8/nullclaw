@@ -17,6 +17,7 @@ const SessionInfo = root.SessionInfo;
 const SessionStore = root.SessionStore;
 const DetailedMessageEntry = root.DetailedMessageEntry;
 const config_types = @import("../../config_types.zig");
+const http_util = @import("../../http_util.zig");
 const net_security = @import("../../net_security.zig");
 const url_percent = @import("../../url_percent.zig");
 const log = std.log.scoped(.api_memory);
@@ -165,12 +166,11 @@ pub const ApiMemory = struct {
         argv_buf[argc] = "Content-Type: application/json";
         argc += 1;
 
+        var header_file: ?http_util.CurlHeaderFile = null;
+        defer if (header_file) |*f| f.deinit();
         if (self.api_key) |key| {
             auth_header = try std.fmt.allocPrint(alloc, "Authorization: Bearer {s}", .{key});
-            argv_buf[argc] = "--header";
-            argc += 1;
-            argv_buf[argc] = auth_header.?;
-            argc += 1;
+            try http_util.appendCurlHeaderArgs(alloc, argv_buf[0 .. argv_buf.len - (if (payload != null) @as(usize, 5) else @as(usize, 3))], &argc, &.{}, auth_header.?, &header_file);
         }
 
         if (payload) |body| {

@@ -281,15 +281,28 @@ fn runCurlRequestWithStatus(
     }
 
     for (headers) |h| {
-        // Reserve room for trailing args:
-        // -w "\n%{http_code}" <url> and optional --data-binary @-
-        if (argc + 2 + reserved_tail_args > argv_buf.len) break;
         const line = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ h[0], h[1] });
         try header_lines.append(allocator, line);
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = line;
-        argc += 1;
+    }
+
+    // Route headers through the private-file helper (credentials must not
+    // reach argv), reserving room for trailing args (-w "<code>" <url> and
+    // optional --data-binary @-) by capping the visible argv slice. On
+    // overflow the helper has appended nothing, so retry with fewer
+    // headers — the previous break-on-full truncation semantics.
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var used_headers = header_lines.items;
+    retry_headers: while (true) {
+        http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - reserved_tail_args], &argc, used_headers, null, &header_file) catch |err| switch (err) {
+            error.ArgvBufferTooSmall => {
+                if (used_headers.len == 0) return error.CurlArgsOverflow;
+                used_headers = used_headers[0 .. used_headers.len - 1];
+                continue :retry_headers;
+            },
+            else => return err,
+        };
+        break;
     }
 
     if (body != null) {

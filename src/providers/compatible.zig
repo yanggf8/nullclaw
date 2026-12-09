@@ -819,14 +819,17 @@ pub const OpenAiCompatibleProvider = struct {
             if (a.needs_free) allocator.free(a.value);
         };
 
+        // The auth header is a credential whatever its name (custom
+        // styles may match no sensitive fragment): keep it out of
+        // `headers` and pass it as the forced secret so it reaches curl
+        // only via the private header file, never argv.
+        var auth_hdr_buf: [512]u8 = undefined;
+        const auth_hdr: ?[]const u8 = if (auth) |a|
+            std.fmt.bufPrint(&auth_hdr_buf, "{s}: {s}", .{ a.name, a.value }) catch return error.CompatibleApiError
+        else
+            null;
         var headers_buf: [2][]const u8 = undefined;
         var header_count: usize = 0;
-        if (auth) |a| {
-            var auth_hdr_buf: [512]u8 = undefined;
-            const auth_hdr = std.fmt.bufPrint(&auth_hdr_buf, "{s}: {s}", .{ a.name, a.value }) catch return error.CompatibleApiError;
-            headers_buf[header_count] = auth_hdr;
-            header_count += 1;
-        }
         var user_agent_hdr: ?[]u8 = null;
         defer if (user_agent_hdr) |h| allocator.free(h);
         if (self.user_agent) |ua| {
@@ -836,7 +839,7 @@ pub const OpenAiCompatibleProvider = struct {
             header_count += 1;
         }
 
-        const resp_body = root.curlPostTimed(allocator, url, body, headers_buf[0..header_count], timeout_secs) catch |err| return root.preserveCurlTransportError(err, error.CompatibleApiError);
+        const resp_body = root.curlPostTimedWithAuth(allocator, url, body, headers_buf[0..header_count], timeout_secs, auth_hdr) catch |err| return root.preserveCurlTransportError(err, error.CompatibleApiError);
         defer allocator.free(resp_body);
 
         return parseResponsesResponse(allocator, resp_body) catch |err| {
@@ -1375,14 +1378,17 @@ pub const OpenAiCompatibleProvider = struct {
         };
 
         // Build headers (auth + optional User-Agent)
+        // The auth header is a credential whatever its name (custom
+        // styles may match no sensitive fragment): keep it out of
+        // `headers` and pass it as the forced secret so it reaches curl
+        // only via the private header file, never argv.
+        var auth_hdr_buf: [512]u8 = undefined;
+        const auth_hdr: ?[]const u8 = if (auth) |a|
+            std.fmt.bufPrint(&auth_hdr_buf, "{s}: {s}", .{ a.name, a.value }) catch return error.CompatibleApiError
+        else
+            null;
         var headers_buf: [2][]const u8 = undefined;
         var header_count: usize = 0;
-        if (auth) |a| {
-            var auth_hdr_buf: [512]u8 = undefined;
-            const auth_hdr = std.fmt.bufPrint(&auth_hdr_buf, "{s}: {s}", .{ a.name, a.value }) catch return error.CompatibleApiError;
-            headers_buf[header_count] = auth_hdr;
-            header_count += 1;
-        }
         var user_agent_hdr: ?[]u8 = null;
         defer if (user_agent_hdr) |h| allocator.free(h);
         if (self.user_agent) |ua| {
@@ -1392,7 +1398,7 @@ pub const OpenAiCompatibleProvider = struct {
             header_count += 1;
         }
 
-        const resp_body = root.curlPostTimed(allocator, url, body, headers_buf[0..header_count], 0) catch |err| return root.preserveCurlTransportError(err, error.CompatibleApiError);
+        const resp_body = root.curlPostTimedWithAuth(allocator, url, body, headers_buf[0..header_count], 0, auth_hdr) catch |err| return root.preserveCurlTransportError(err, error.CompatibleApiError);
         defer allocator.free(resp_body);
 
         return parseTextResponse(allocator, resp_body) catch |err| {
@@ -1467,14 +1473,17 @@ pub const OpenAiCompatibleProvider = struct {
         };
 
         // Build headers (auth + optional User-Agent)
+        // The auth header is a credential whatever its name (custom
+        // styles may match no sensitive fragment): keep it out of
+        // `headers` and pass it as the forced secret so it reaches curl
+        // only via the private header file, never argv.
+        var auth_hdr_buf: [512]u8 = undefined;
+        const auth_hdr: ?[]const u8 = if (auth) |a|
+            std.fmt.bufPrint(&auth_hdr_buf, "{s}: {s}", .{ a.name, a.value }) catch return error.CompatibleApiError
+        else
+            null;
         var headers_buf: [2][]const u8 = undefined;
         var header_count: usize = 0;
-        if (auth) |a| {
-            var auth_hdr_buf: [512]u8 = undefined;
-            const auth_hdr = std.fmt.bufPrint(&auth_hdr_buf, "{s}: {s}", .{ a.name, a.value }) catch return error.CompatibleApiError;
-            headers_buf[header_count] = auth_hdr;
-            header_count += 1;
-        }
         var user_agent_hdr: ?[]u8 = null;
         defer if (user_agent_hdr) |h| allocator.free(h);
         if (self.user_agent) |ua| {
@@ -1484,7 +1493,7 @@ pub const OpenAiCompatibleProvider = struct {
             header_count += 1;
         }
 
-        const resp_body = root.curlPostTimed(allocator, url, body, headers_buf[0..header_count], request.timeout_secs) catch |err| return root.preserveCurlTransportError(err, error.CompatibleApiError);
+        const resp_body = root.curlPostTimedWithAuth(allocator, url, body, headers_buf[0..header_count], request.timeout_secs, auth_hdr) catch |err| return root.preserveCurlTransportError(err, error.CompatibleApiError);
         defer allocator.free(resp_body);
 
         return parseNativeResponse(allocator, resp_body) catch |err| {

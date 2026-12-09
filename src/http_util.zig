@@ -5,9 +5,11 @@
 
 const std = @import("std");
 const std_compat = @import("compat");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const AtomicBool = std.atomic.Value(bool);
 const net_security = @import("net_security.zig");
+const platform = @import("platform.zig");
 const process_util = @import("tools/process_util.zig");
 
 const log = std.log.scoped(.http_util);
@@ -266,6 +268,292 @@ pub fn appendCurlResolveArgs(argv_buf: []([]const u8), argc: *usize, resolve_ent
     }
 }
 
+/// Header-name fragments whose values are credentials. Matched
+/// case-insensitively as substrings of the header name. Single source of
+/// truth for both argv hygiene (below) and log redaction (sse.zig).
+const sensitive_header_name_fragments = [_][]const u8{
+    "authorization", "api-key", "apikey", "token", "secret", "password", "cookie",
+};
+
+pub fn isSensitiveHeaderName(name: []const u8) bool {
+    for (sensitive_header_name_fragments) |fragment| {
+        if (std.ascii.indexOfIgnoreCase(name, fragment) != null) return true;
+    }
+    return false;
+}
+
+/// A full `Name: value` header is sensitive when its name matches
+/// `isSensitiveHeaderName`. A header with no colon is not parseable:
+/// fail closed and treat it as sensitive.
+fn headerIsSensitive(header: []const u8) bool {
+    const colon = std.mem.indexOfScalar(u8, header, ':') orelse return true;
+    return isSensitiveHeaderName(header[0..colon]);
+}
+
+/// An exclusively-created temp file in the platform temp dir, owner-only
+/// (mode 0600) on POSIX. The caller writes through `file`, then calls
+/// `deinit` after any child process using the file has exited; `deinit`
+/// closes (if still open), deletes the file, and frees `path`. Idempotent
+/// so a `defer` plus an explicit call never double-frees.
+pub const PrivateTempFile = struct {
+    allocator: Allocator,
+    path: []u8,
+    file: std_compat.fs.File,
+    closed: bool = false,
+
+    pub fn close(self: *PrivateTempFile) void {
+        if (self.closed) return;
+        self.file.close();
+        self.closed = true;
+    }
+
+    pub fn deinit(self: *PrivateTempFile) void {
+        self.close();
+        if (self.path.len == 0) return;
+        std_compat.fs.deleteFileAbsolute(self.path) catch {};
+        self.allocator.free(self.path);
+        self.path = "";
+    }
+};
+
+/// Create a private temp file named `<prefix><16 random hex chars>.tmp`
+/// in `platform.getTempDir`, exclusively (retrying with a fresh name when
+/// the candidate already exists) and with mode 0600 on POSIX; the mode
+/// step is skipped on Windows. Returns the file open for writing plus its
+/// absolute path; the caller owns both via the returned struct.
+pub fn createPrivateTempFile(allocator: Allocator, prefix: []const u8) !PrivateTempFile {
+    const tmp_dir_path = platform.getTempDir(allocator) catch return error.TempDirNotFound;
+    defer allocator.free(tmp_dir_path);
+
+    var tmp_dir = std_compat.fs.openDirAbsolute(tmp_dir_path, .{}) catch return error.TempDirNotFound;
+    defer tmp_dir.close();
+
+    const needs_sep = tmp_dir_path.len == 0 or !std_compat.fs.path.isSep(tmp_dir_path[tmp_dir_path.len - 1]);
+    const hex_digits = "0123456789abcdef";
+    var attempt: usize = 0;
+    while (attempt < 8) : (attempt += 1) {
+        var rand_bytes: [8]u8 = undefined;
+        std_compat.crypto.random.bytes(&rand_bytes);
+        var hex: [16]u8 = undefined;
+        for (rand_bytes, 0..) |byte, i| {
+            hex[i * 2] = hex_digits[byte >> 4];
+            hex[i * 2 + 1] = hex_digits[byte & 0xf];
+        }
+        const filename = std.fmt.allocPrint(allocator, "{s}{s}.tmp", .{ prefix, hex[0..] }) catch return error.OutOfMemory;
+        defer allocator.free(filename);
+        const path = if (needs_sep)
+            std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ tmp_dir_path, std_compat.fs.path.sep_str, filename }) catch return error.OutOfMemory
+        else
+            std.fmt.allocPrint(allocator, "{s}{s}", .{ tmp_dir_path, filename }) catch return error.OutOfMemory;
+
+        var file = tmp_dir.createFile(filename, .{
+            .truncate = false,
+            .exclusive = true,
+            .permissions = if (comptime builtin.os.tag == .windows) .default_file else std_compat.fs.permissionsFromMode(0o600),
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                allocator.free(path);
+                continue;
+            },
+            else => {
+                allocator.free(path);
+                return error.TempFileCreateFailed;
+            },
+        };
+        if (comptime builtin.os.tag != .windows) {
+            // The create permissions are umask-masked; pin the exact mode.
+            file.chmod(0o600) catch {
+                file.close();
+                std_compat.fs.deleteFileAbsolute(path) catch {};
+                allocator.free(path);
+                return error.TempFileCreateFailed;
+            };
+        }
+        return .{ .allocator = allocator, .path = path, .file = file };
+    }
+    return error.TempFileCreateFailed;
+}
+
+/// Owner of the private curl header file created by
+/// `appendCurlHeaderArgs`. `deinit` deletes the file and frees both owned
+/// slices; it must run only after the curl child has exited (callers
+/// `defer` it, which also covers every error path after the spawn).
+pub const CurlHeaderFile = struct {
+    allocator: Allocator,
+    path: []u8,
+    arg: []u8,
+
+    pub fn deinit(self: *CurlHeaderFile) void {
+        if (self.path.len == 0 and self.arg.len == 0) return;
+        if (self.path.len > 0) std_compat.fs.deleteFileAbsolute(self.path) catch {};
+        self.allocator.free(self.path);
+        self.allocator.free(self.arg);
+        self.path = "";
+        self.arg = "";
+    }
+};
+
+fn validateCurlHeader(header: []const u8) error{InvalidHeader}!void {
+    if (std.mem.indexOfAny(u8, header, "\r\n") != null) return error.InvalidHeader;
+}
+
+/// Append curl `-H` arguments for `headers` plus an optional
+/// always-secret `forced_secret` (e.g. an auth header whose name does not
+/// look sensitive). Sensitive headers and `forced_secret` never reach
+/// argv — any local user could read them via `ps` — they are written one
+/// per line to a single private temp file passed as one `-H @<path>`
+/// (curl >= 7.55) at the position of the first sensitive header;
+/// non-sensitive headers stay inline. A header with no colon counts as
+/// sensitive (fail closed). No sensitive header means no file is created
+/// and `*out` stays null. Headers containing CR or LF are rejected with
+/// `error.InvalidHeader` before anything is appended or created. When a
+/// file is created it is stored in `*out` (which must start null) before
+/// any argv is appended; the caller must `defer` its `deinit` so the file
+/// is removed after the curl child exits, on success and error alike.
+pub fn appendCurlHeaderArgs(
+    allocator: Allocator,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    headers: []const []const u8,
+    forced_secret: ?[]const u8,
+    out: *?CurlHeaderFile,
+) !void {
+    if (forced_secret) |secret| try validateCurlHeader(secret);
+    for (headers) |hdr| try validateCurlHeader(hdr);
+
+    var any_sensitive = forced_secret != null;
+    var slots_needed: usize = 0;
+    for (headers) |hdr| {
+        if (headerIsSensitive(hdr)) {
+            any_sensitive = true;
+        } else {
+            slots_needed += 2;
+        }
+    }
+    if (any_sensitive) slots_needed += 2;
+    if (argc.* + slots_needed > argv_buf.len) return error.ArgvBufferTooSmall;
+
+    if (any_sensitive) {
+        var temp = try createPrivateTempFile(allocator, "nullclaw_curl_headers_");
+        const write_result = blk: {
+            if (forced_secret) |secret| {
+                temp.file.writeAll(secret) catch break :blk error.TempFileWriteFailed;
+                temp.file.writeAll("\n") catch break :blk error.TempFileWriteFailed;
+            }
+            for (headers) |hdr| {
+                if (!headerIsSensitive(hdr)) continue;
+                temp.file.writeAll(hdr) catch break :blk error.TempFileWriteFailed;
+                temp.file.writeAll("\n") catch break :blk error.TempFileWriteFailed;
+            }
+            break :blk void{};
+        };
+        write_result catch |err| {
+            temp.deinit();
+            return err;
+        };
+        temp.close();
+        const arg = std.fmt.allocPrint(allocator, "@{s}", .{temp.path}) catch |err| {
+            temp.deinit();
+            return err;
+        };
+        if (comptime builtin.os.tag == .windows) {
+            for (arg) |*c| {
+                if (c.* == '\\') c.* = '/';
+            }
+        }
+        out.* = .{
+            .allocator = allocator,
+            .path = temp.path,
+            .arg = arg,
+        };
+        temp.path = "";
+    }
+
+    var file_appended = false;
+    const append_file_arg = struct {
+        fn append(argv: [][]const u8, argc_ptr: *usize, header_file: *?CurlHeaderFile, appended: *bool) void {
+            if (appended.*) return;
+            argv[argc_ptr.*] = "-H";
+            argc_ptr.* += 1;
+            argv[argc_ptr.*] = header_file.*.?.arg;
+            argc_ptr.* += 1;
+            appended.* = true;
+        }
+    }.append;
+    if (forced_secret != null) append_file_arg(argv_buf, argc, out, &file_appended);
+    for (headers) |hdr| {
+        if (headerIsSensitive(hdr)) {
+            append_file_arg(argv_buf, argc, out, &file_appended);
+        } else {
+            argv_buf[argc.*] = "-H";
+            argc.* += 1;
+            argv_buf[argc.*] = hdr;
+            argc.* += 1;
+        }
+    }
+}
+
+/// Build the argv for `curlRequestWithProxy` (extracted so tests can
+/// assert no credential reaches argv without spawning curl). A created
+/// header file is handed back through `header_file` for the caller to
+/// `defer`-deinit after the child exits.
+fn buildCurlRequestWithProxyArgs(
+    allocator: Allocator,
+    method: []const u8,
+    content_type_header: []const u8,
+    url: []const u8,
+    headers: []const []const u8,
+    forced_secret: ?[]const u8,
+    proxy: ?[]const u8,
+    max_time: ?[]const u8,
+    resolve_entry: ?[]const u8,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    header_file: *?CurlHeaderFile,
+) !void {
+    argv_buf[argc.*] = "curl";
+    argc.* += 1;
+    argv_buf[argc.*] = "-s";
+    argc.* += 1;
+    argv_buf[argc.*] = "-X";
+    argc.* += 1;
+    argv_buf[argc.*] = method;
+    argc.* += 1;
+    argv_buf[argc.*] = "-H";
+    argc.* += 1;
+    argv_buf[argc.*] = content_type_header;
+    argc.* += 1;
+
+    if (proxy) |p| {
+        argv_buf[argc.*] = "--proxy";
+        argc.* += 1;
+        argv_buf[argc.*] = p;
+        argc.* += 1;
+    }
+
+    appendCurlResolveArgs(argv_buf, argc, resolve_entry);
+
+    if (max_time) |mt| {
+        argv_buf[argc.*] = "--max-time";
+        argc.* += 1;
+        argv_buf[argc.*] = mt;
+        argc.* += 1;
+    }
+
+    // Reserve the 3 tail slots (--data-binary @- <url>) so the header
+    // bounds check cannot pass and then write past the buffer.
+    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], argc, headers, forced_secret, header_file);
+
+    // Pass payload via stdin to avoid OS argv length limits for large JSON
+    // bodies (e.g. multimodal base64 images).
+    argv_buf[argc.*] = "--data-binary";
+    argc.* += 1;
+    argv_buf[argc.*] = "@-";
+    argc.* += 1;
+    argv_buf[argc.*] = url;
+    argc.* += 1;
+}
+
 /// HTTP POST via curl subprocess with optional proxy and timeout.
 ///
 /// `headers` is a slice of header strings (e.g. `"Authorization: Bearer xxx"`).
@@ -292,6 +580,23 @@ pub fn curlPostWithProxyAndResolve(
     max_time: ?[]const u8,
     resolve_entry: ?[]const u8,
 ) ![]u8 {
+    return curlPostWithProxyAndResolveWithAuth(allocator, url, body, headers, null, proxy, max_time, resolve_entry);
+}
+
+/// Like `curlPostWithProxyAndResolve`, but `auth_header` (a full
+/// `Name: value` auth header) is always treated as a secret and routed
+/// through the private header file, whatever its name — custom header
+/// names may match no sensitive fragment yet still carry a credential.
+pub fn curlPostWithProxyAndResolveWithAuth(
+    allocator: Allocator,
+    url: []const u8,
+    body: []const u8,
+    headers: []const []const u8,
+    auth_header: ?[]const u8,
+    proxy: ?[]const u8,
+    max_time: ?[]const u8,
+    resolve_entry: ?[]const u8,
+) ![]u8 {
     return curlRequestWithProxy(
         allocator,
         "POST",
@@ -299,6 +604,7 @@ pub fn curlPostWithProxyAndResolve(
         url,
         body,
         headers,
+        auth_header,
         proxy,
         max_time,
         resolve_entry,
@@ -332,6 +638,7 @@ pub fn curlPostFormWithProxyAndResolve(
         url,
         body,
         &.{},
+        null,
         proxy,
         max_time,
         resolve_entry,
@@ -345,58 +652,16 @@ fn curlRequestWithProxy(
     url: []const u8,
     body: []const u8,
     headers: []const []const u8,
+    auth_header: ?[]const u8,
     proxy: ?[]const u8,
     max_time: ?[]const u8,
     resolve_entry: ?[]const u8,
 ) ![]u8 {
     var argv_buf: [40][]const u8 = undefined;
     var argc: usize = 0;
-
-    argv_buf[argc] = "curl";
-    argc += 1;
-    argv_buf[argc] = "-s";
-    argc += 1;
-    argv_buf[argc] = "-X";
-    argc += 1;
-    argv_buf[argc] = method;
-    argc += 1;
-    argv_buf[argc] = "-H";
-    argc += 1;
-    argv_buf[argc] = content_type_header;
-    argc += 1;
-
-    if (proxy) |p| {
-        argv_buf[argc] = "--proxy";
-        argc += 1;
-        argv_buf[argc] = p;
-        argc += 1;
-    }
-
-    appendCurlResolveArgs(argv_buf[0..], &argc, resolve_entry);
-
-    if (max_time) |mt| {
-        argv_buf[argc] = "--max-time";
-        argc += 1;
-        argv_buf[argc] = mt;
-        argc += 1;
-    }
-
-    for (headers) |hdr| {
-        if (argc + 2 > argv_buf.len) break;
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = hdr;
-        argc += 1;
-    }
-
-    // Pass payload via stdin to avoid OS argv length limits for large JSON
-    // bodies (e.g. multimodal base64 images).
-    argv_buf[argc] = "--data-binary";
-    argc += 1;
-    argv_buf[argc] = "@-";
-    argc += 1;
-    argv_buf[argc] = url;
-    argc += 1;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try buildCurlRequestWithProxyArgs(allocator, method, content_type_header, url, headers, auth_header, proxy, max_time, resolve_entry, argv_buf[0..], &argc, &header_file);
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdin_behavior = .Pipe;
@@ -544,13 +809,9 @@ pub fn curlPostWithStatusAndTimeoutAndResolve(
     argv_buf[argc] = "Content-Type: application/json";
     argc += 1;
 
-    for (headers) |hdr| {
-        if (argc + 2 > argv_buf.len) break;
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = hdr;
-        argc += 1;
-    }
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 5], &argc, headers, null, &header_file);
 
     argv_buf[argc] = "--data-binary";
     argc += 1;
@@ -684,13 +945,9 @@ pub fn curlPostWithStatusHeadersAndTimeoutAndResolve(
     argv_buf[argc] = "Content-Type: application/json";
     argc += 1;
 
-    for (headers) |hdr| {
-        if (argc + 2 > argv_buf.len) break;
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = hdr;
-        argc += 1;
-    }
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 7], &argc, headers, null, &header_file);
 
     // Dump response headers to stdout so we can capture session IDs.
     argv_buf[argc] = "-D";
@@ -835,13 +1092,9 @@ pub fn curlGetWithStatusAndTimeoutAndResolve(
 
     appendCurlResolveArgs(argv_buf[0..], &argc, resolve_entry);
 
-    for (headers) |hdr| {
-        if (argc + 2 > argv_buf.len) break;
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = hdr;
-        argc += 1;
-    }
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], &argc, headers, null, &header_file);
 
     argv_buf[argc] = "-w";
     argc += 1;
@@ -921,6 +1174,7 @@ pub fn curlPut(allocator: Allocator, url: []const u8, body: []const u8, headers:
         null,
         null,
         null,
+        null,
     );
 }
 
@@ -963,13 +1217,9 @@ fn curlGetWithProxyAndResolve(
         argc += 1;
     }
 
-    for (headers) |hdr| {
-        if (argc + 2 > argv_buf.len) break;
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = hdr;
-        argc += 1;
-    }
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 1], &argc, headers, null, &header_file);
 
     argv_buf[argc] = url;
     argc += 1;
@@ -1275,14 +1525,16 @@ pub fn curlGetSSE(
 // ── Tests ───────────────────────────────────────────────────────────
 
 test "curlPostWithProxy header guard allows at most (argv_buf_len - base_args) / 2 headers" {
-    // argv_buf is [40][]const u8. Base args consume 8 slots (curl -s -X POST -H
-    // Content-Type --data-binary @- url), leaving 32 slots = 16 header pairs.
-    // The guard `argc + 2 > argv_buf.len` stops additions before overflow.
-    // We verify the guard constant is consistent: remaining = 40 - 8 = 32, max headers = 16.
+    // argv_buf is [40][]const u8. With no proxy/resolve/max-time options the
+    // fixed args consume 9 slots: 6 before the headers (curl -s -X POST -H
+    // <ct>) and 3 reserved tail slots after them (--data-binary @- <url>).
+    // That leaves 31 slots = 15 header pairs. (With every option set the
+    // pre-header args grow to 12, leaving only 12 pairs; see the
+    // "reserves tail slots" regression test below.)
     const argv_buf_len = 40;
-    const base_args = 8; // curl -s -X POST -H <ct> --data-binary @- <url>
+    const base_args = 9; // curl -s -X POST -H <ct> --data-binary @- <url>
     const max_header_pairs = (argv_buf_len - base_args) / 2;
-    try std.testing.expectEqual(@as(usize, 16), max_header_pairs);
+    try std.testing.expectEqual(@as(usize, 15), max_header_pairs);
 }
 
 test "curlPostWithStatus compiles and is callable" {
@@ -1351,6 +1603,226 @@ test "appendCurlResolveArgs skips null entry" {
     var argc: usize = 0;
     appendCurlResolveArgs(argv_buf[0..], &argc, null);
     try std.testing.expectEqual(@as(usize, 0), argc);
+}
+
+// Regression: credential headers must never reach curl argv (visible in
+// `ps`); they go to a private temp file passed as `-H @<path>` instead.
+test "appendCurlHeaderArgs keeps sensitive headers out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [16][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try appendCurlHeaderArgs(alloc, argv_buf[0..], &argc, &.{
+        "X-Trace: abc",
+        "Authorization: Bearer sk-test-secret",
+        "Accept: application/json",
+        "x-api-key: key-123",
+    }, null, &header_file);
+
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "sk-test-secret") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "key-123") == null);
+    }
+    try std.testing.expect(header_file != null);
+    // Non-sensitive headers stay inline in order around the single file slot.
+    try std.testing.expectEqual(@as(usize, 6), argc);
+    try std.testing.expectEqualStrings("-H", argv_buf[0]);
+    try std.testing.expectEqualStrings("X-Trace: abc", argv_buf[1]);
+    try std.testing.expectEqualStrings("-H", argv_buf[2]);
+    try std.testing.expectEqualStrings(header_file.?.arg, argv_buf[3]);
+    try std.testing.expect(std.mem.startsWith(u8, argv_buf[3], "@"));
+    try std.testing.expectEqualStrings("-H", argv_buf[4]);
+    try std.testing.expectEqualStrings("Accept: application/json", argv_buf[5]);
+
+    const content = blk: {
+        const f = try std_compat.fs.openFileAbsolute(header_file.?.path, .{});
+        defer f.close();
+        break :blk try f.readToEndAlloc(alloc, 4096);
+    };
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings("Authorization: Bearer sk-test-secret\nx-api-key: key-123\n", content);
+}
+
+test "appendCurlHeaderArgs creates no file when no header is sensitive" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try appendCurlHeaderArgs(alloc, argv_buf[0..], &argc, &.{
+        "Accept: application/json",
+        "Content-Type: text/plain",
+    }, null, &header_file);
+    try std.testing.expect(header_file == null);
+    try std.testing.expectEqual(@as(usize, 4), argc);
+    try std.testing.expectEqualStrings("Accept: application/json", argv_buf[1]);
+    try std.testing.expectEqualStrings("Content-Type: text/plain", argv_buf[3]);
+}
+
+test "appendCurlHeaderArgs puts forced_secret in the file regardless of name" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try appendCurlHeaderArgs(alloc, argv_buf[0..], &argc, &.{"Accept: application/json"}, "X-Custom: forced-secret-value", &header_file);
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "forced-secret-value") == null);
+    }
+    try std.testing.expect(header_file != null);
+    try std.testing.expectEqualStrings("-H", argv_buf[0]);
+    try std.testing.expectEqualStrings(header_file.?.arg, argv_buf[1]);
+    const content = blk: {
+        const f = try std_compat.fs.openFileAbsolute(header_file.?.path, .{});
+        defer f.close();
+        break :blk try f.readToEndAlloc(alloc, 4096);
+    };
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings("X-Custom: forced-secret-value\n", content);
+}
+
+test "appendCurlHeaderArgs treats a colon-less header as sensitive" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try appendCurlHeaderArgs(alloc, argv_buf[0..], &argc, &.{"rawtokenvalue"}, null, &header_file);
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "rawtokenvalue") == null);
+    }
+    try std.testing.expect(header_file != null);
+    const content = blk: {
+        const f = try std_compat.fs.openFileAbsolute(header_file.?.path, .{});
+        defer f.close();
+        break :blk try f.readToEndAlloc(alloc, 4096);
+    };
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings("rawtokenvalue\n", content);
+}
+
+test "appendCurlHeaderArgs rejects CR/LF in headers" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try std.testing.expectError(error.InvalidHeader, appendCurlHeaderArgs(alloc, argv_buf[0..], &argc, &.{"Authorization: Bearer a\r\nInjected: x"}, null, &header_file));
+    try std.testing.expect(header_file == null);
+    try std.testing.expectError(error.InvalidHeader, appendCurlHeaderArgs(alloc, argv_buf[0..], &argc, &.{"Accept: a\nb"}, null, &header_file));
+    try std.testing.expectError(error.InvalidHeader, appendCurlHeaderArgs(alloc, argv_buf[0..], &argc, &.{}, "X-Custom: a\rb", &header_file));
+    try std.testing.expect(header_file == null);
+}
+
+test "CurlHeaderFile deinit deletes the header file" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    try appendCurlHeaderArgs(alloc, argv_buf[0..], &argc, &.{"Authorization: Bearer sk-test-secret"}, null, &header_file);
+    try std.testing.expect(header_file != null);
+    const path_copy = try alloc.dupe(u8, header_file.?.path);
+    defer alloc.free(path_copy);
+    try std_compat.fs.accessAbsolute(path_copy, .{});
+    header_file.?.deinit();
+    header_file = null;
+    try std.testing.expectError(error.FileNotFound, std_compat.fs.accessAbsolute(path_copy, .{}));
+}
+
+test "appendCurlHeaderArgs header file has mode 0600 on POSIX" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var argv_buf: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try appendCurlHeaderArgs(alloc, argv_buf[0..], &argc, &.{"Authorization: Bearer sk-test-secret"}, null, &header_file);
+    try std.testing.expect(header_file != null);
+    const f = try std_compat.fs.openFileAbsolute(header_file.?.path, .{});
+    defer f.close();
+    const st = try f.stat();
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, st.mode) & 0o777);
+}
+
+test "createPrivateTempFile returns distinct existing paths and cleans up" {
+    const alloc = std.testing.allocator;
+    var first = try createPrivateTempFile(alloc, "nullclaw_test_");
+    defer first.deinit();
+    var second = try createPrivateTempFile(alloc, "nullclaw_test_");
+    defer second.deinit();
+    try std.testing.expect(!std.mem.eql(u8, first.path, second.path));
+    try std_compat.fs.accessAbsolute(first.path, .{});
+    try std_compat.fs.accessAbsolute(second.path, .{});
+    if (@import("builtin").os.tag != .windows) {
+        const st = try first.file.stat();
+        try std.testing.expectEqual(@as(u32, 0o600), @as(u32, st.mode) & 0o777);
+    }
+    const first_path = try alloc.dupe(u8, first.path);
+    first.deinit();
+    defer alloc.free(first_path);
+    try std.testing.expectError(error.FileNotFound, std_compat.fs.accessAbsolute(first_path, .{}));
+}
+
+test "isSensitiveHeaderName matches credential fragments case-insensitively" {
+    try std.testing.expect(isSensitiveHeaderName("Authorization"));
+    try std.testing.expect(isSensitiveHeaderName("x-api-key"));
+    try std.testing.expect(isSensitiveHeaderName("X-Custom-Token"));
+    try std.testing.expect(isSensitiveHeaderName("Cookie"));
+    try std.testing.expect(!isSensitiveHeaderName("Content-Type"));
+    try std.testing.expect(!isSensitiveHeaderName("Accept"));
+}
+
+test "buildCurlRequestWithProxyArgs keeps Authorization out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [40][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", &.{"Authorization: Bearer sk-test-secret"}, null, null, null, null, argv_buf[0..], &argc, &header_file);
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "sk-test-secret") == null);
+    }
+    try std.testing.expect(header_file != null);
+    try std.testing.expectEqualStrings("https://api.example.com/v1/chat", argv_buf[argc - 1]);
+}
+
+// Regression (round 2 item 1): a custom auth header whose name matches no
+// sensitive fragment must still never reach argv when passed on the
+// non-streaming compatible path.
+test "buildCurlRequestWithProxyArgs keeps custom auth header out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [40][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    try buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", &.{}, "X-Custom-Key: sk-test-secret", null, null, null, argv_buf[0..], &argc, &header_file);
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "sk-test-secret") == null);
+    }
+    try std.testing.expect(header_file != null);
+}
+
+// Regression (round 2 item 2): tail args after the headers must be
+// reserved, so a builder that would fill the buffer exactly with headers
+// returns error.ArgvBufferTooSmall instead of writing past the end.
+// Base args with every option set: curl -s -X POST -H <ct> (6) + proxy (2)
+// + resolve (2) + max-time (2) = 12; 14 header pairs = 28 -> 12+28 = 40
+// fills a [40] buffer exactly, leaving no room for the 3 tail args.
+test "buildCurlRequestWithProxyArgs reserves tail slots after headers" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [40][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    const headers = [_][]const u8{
+        "X-A: 1", "X-B: 2", "X-C: 3",  "X-D: 4",  "X-E: 5",  "X-F: 6",  "X-G: 7",
+        "X-H: 8", "X-I: 9", "X-J: 10", "X-K: 11", "X-L: 12", "X-M: 13", "X-N: 14",
+    };
+    try std.testing.expectError(
+        error.ArgvBufferTooSmall,
+        buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", &headers, null, "socks5://127.0.0.1:1080", "30", "example.com:443:127.0.0.1", argv_buf[0..], &argc, &header_file),
+    );
 }
 
 test "curl post max bytes is increased for large provider responses" {
