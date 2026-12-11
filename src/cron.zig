@@ -3238,7 +3238,7 @@ fn dbLoadAllJobs(db: *c.sqlite3, allocator: std.mem.Allocator, scheduler: *CronS
         "delivery_account_id, delivery_to, created_at_s, last_output, timeout_secs, " ++
         "skill_name, skill_args, delivery_best_effort, tz_offset_s, " ++
         "session_target, delivery_peer_kind, delivery_peer_id, delivery_thread_id, " ++
-        "last_stderr " ++
+        "last_stderr, verification_mode, repair_policy " ++
         "FROM cron_jobs ORDER BY rowid ASC";
 
     var stmt: ?*c.sqlite3_stmt = null;
@@ -3350,6 +3350,18 @@ fn dbLoadAllJobs(db: *c.sqlite3, allocator: std.mem.Allocator, scheduler: *CronS
         const delivery_peer_id = try dbColumnTextOpt(stmt, 27, allocator);
         const delivery_thread_id = try dbColumnTextOpt(stmt, 28, allocator);
         const last_stderr_opt = try dbColumnTextOpt(stmt, 29, allocator);
+        // saveJobs() rewrites whole rows from these structs, so a column that is
+        // not read here is reset to its default by the next save.
+        const verification_mode: VerificationMode = blk: {
+            const raw = try dbColumnTextOpt(stmt, 30, allocator) orelse break :blk .none;
+            defer allocator.free(raw);
+            break :blk VerificationMode.parse(raw);
+        };
+        const repair_policy: RepairPolicy = blk: {
+            const raw = try dbColumnTextOpt(stmt, 31, allocator) orelse break :blk .none;
+            defer allocator.free(raw);
+            break :blk RepairPolicy.parse(raw);
+        };
 
         // Normalize last_status to a static literal ("ok"/"error"/null).
         // freeJobOwned does NOT free last_status, so we must never heap-allocate it.
@@ -3397,6 +3409,8 @@ fn dbLoadAllJobs(db: *c.sqlite3, allocator: std.mem.Allocator, scheduler: *CronS
                 .best_effort = delivery_best_effort,
             },
             .tz_offset_s = tz_offset_s,
+            .verification_mode = verification_mode,
+            .repair_policy = repair_policy,
         });
     }
 }
@@ -7584,10 +7598,15 @@ pub fn cliExportSeed(allocator: std.mem.Allocator) !void {
     defer allocator.free(dir);
     const seed_path = try std.fs.path.join(allocator, &.{ dir, "cron-seed.json" });
     defer allocator.free(seed_path);
+    try cliExportSeedAtPath(allocator, seed_path, null);
+}
 
+/// `db_path_z` null = the default cron DB.
+fn cliExportSeedAtPath(allocator: std.mem.Allocator, seed_path: []const u8, db_path_z: ?[:0]const u8) !void {
     // Load all jobs from DB
     var scheduler = CronScheduler.init(allocator, 65535, true);
     defer scheduler.deinit();
+    scheduler.db_path = db_path_z;
     try loadJobsForRead(&scheduler);
 
     // Build JSON array of enabled jobs (seed format: definition only, no runtime state)
@@ -7630,6 +7649,9 @@ pub fn cliExportSeed(allocator: std.mem.Allocator) !void {
         if (job.delivery.best_effort) try w.writeAll(",\"delivery_best_effort\":true");
         if (job.session_target != .isolated) try w.print(",\"session_target\":\"{s}\"", .{job.session_target.asStr()});
         if (job.tz_offset_s != 0) try w.print(",\"tz_offset_s\":{d}", .{job.tz_offset_s});
+        // init-seed reads a missing key as `none`, so a set policy must be written.
+        if (job.verification_mode != .none) try w.print(",\"verification_mode\":\"{s}\"", .{job.verification_mode.asStr()});
+        if (job.repair_policy != .none) try w.print(",\"repair_policy\":\"{s}\"", .{job.repair_policy.asStr()});
         try w.writeAll("}");
         count += 1;
     }
@@ -11386,6 +11408,48 @@ test "db save and load agent job with delivery" {
     try std.testing.expectEqualStrings("chat-42", lj.delivery.to.?);
 }
 
+test "db load keeps verification and repair policy across a full save" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(base);
+
+    const db_path_str = try std.fmt.allocPrint(std.testing.allocator, "{s}/cron.db", .{base});
+    defer std.testing.allocator.free(db_path_str);
+    const db_path_z = try std.testing.allocator.dupeZ(u8, db_path_str);
+    defer std.testing.allocator.free(db_path_z);
+
+    var seed = CronScheduler.init(std.testing.allocator, 10, true);
+    seed.db_path = db_path_z;
+    defer seed.deinit();
+    const contract_job = try seed.addSkillJob("0 7 * * 5", "ainews", "write", .{}, 3600);
+    contract_job.verification_mode = .skill_contract;
+    contract_job.repair_policy = .retry_once;
+    _ = try seed.addJob("*/5 * * * *", "echo plain");
+    try saveJobs(&seed);
+
+    // Any whole-store save (scheduler tick merge, legacy gateway handlers, CLI
+    // fallback) is load-all then save-all: it must not reset either column.
+    var pass: usize = 0;
+    while (pass < 2) : (pass += 1) {
+        var loaded = CronScheduler.init(std.testing.allocator, 10, true);
+        loaded.db_path = db_path_z;
+        defer loaded.deinit();
+        try loadJobsStrict(&loaded);
+
+        try std.testing.expectEqual(@as(usize, 2), loaded.jobs.items.len);
+        for (loaded.jobs.items) |j| {
+            const is_contract = j.job_type == .skill;
+            try std.testing.expectEqual(if (is_contract) VerificationMode.skill_contract else VerificationMode.none, j.verification_mode);
+            try std.testing.expectEqual(if (is_contract) RepairPolicy.retry_once else RepairPolicy.none, j.repair_policy);
+        }
+        try saveJobs(&loaded);
+    }
+}
+
 test "dbDeleteJob removes a row" {
     if (!build_options.enable_sqlite) return error.SkipZigTest;
 
@@ -11744,6 +11808,42 @@ test "init-seed on empty DB requires single confirmation" {
 
     try std.testing.expectEqual(@as(usize, 1), confirms.index);
     try std.testing.expectEqual(@as(usize, 1), try countInitSeedJobs(iso.db_path_buf));
+}
+
+test "export-seed then init-seed --rebuild keeps verification and repair policy" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+
+    var iso = try makeIsolatedTestScheduler();
+    defer iso.deinit();
+
+    const seed_dir = std.fs.path.dirname(iso.db_path_buf).?;
+    const seed_path = try std.fs.path.join(std.testing.allocator, &.{ seed_dir, "export-seed.json" });
+    defer std.testing.allocator.free(seed_path);
+
+    var seed = CronScheduler.init(std.testing.allocator, 10, true);
+    seed.db_path = iso.db_path_buf;
+    defer seed.deinit();
+    const contract_job = try seed.addSkillJob("0 7 * * 5", "ainews", "write", .{}, 3600);
+    contract_job.verification_mode = .skill_contract;
+    contract_job.repair_policy = .retry_once;
+    _ = try seed.addJob("*/5 * * * *", "echo plain");
+    try saveJobs(&seed);
+
+    try cliExportSeedAtPath(std.testing.allocator, seed_path, iso.db_path_buf);
+    const answers = [_]bool{ true, true, true };
+    var confirms = FakeInitSeedConfirms{ .answers = &answers };
+    try cliInitSeedAtPath(std.testing.allocator, seed_path, iso.db_path_buf, true, &confirms, fakeInitSeedConfirm);
+
+    var loaded = CronScheduler.init(std.testing.allocator, 10, true);
+    loaded.db_path = iso.db_path_buf;
+    defer loaded.deinit();
+    try loadJobsStrict(&loaded);
+    try std.testing.expectEqual(@as(usize, 2), loaded.jobs.items.len);
+    for (loaded.jobs.items) |j| {
+        const is_contract = j.job_type == .skill;
+        try std.testing.expectEqual(if (is_contract) VerificationMode.skill_contract else VerificationMode.none, j.verification_mode);
+        try std.testing.expectEqual(if (is_contract) RepairPolicy.retry_once else RepairPolicy.none, j.repair_policy);
+    }
 }
 
 test "default-store isolation: two schedulers on separate DBs do not share jobs" {

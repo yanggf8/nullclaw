@@ -522,6 +522,8 @@ fn upsertSchedulerRuntimeJob(
         .enabled = runtime_job.enabled,
         .delete_after_run = runtime_job.delete_after_run,
         .created_at_s = runtime_job.created_at_s,
+        .verification_mode = runtime_job.verification_mode,
+        .repair_policy = runtime_job.repair_policy,
         .delivery = .{
             .mode = runtime_job.delivery.mode,
             .channel = if (runtime_job.delivery.channel) |c| try allocator.dupe(u8, c) else null,
@@ -3467,6 +3469,8 @@ test "mergeSchedulerTickChangesAndSave preserves runtime agent fields" {
     defer runtime.deinit();
     _ = try runtime.addAgentJob("* * * * *", "summarize merge state", "openrouter/anthropic/claude-sonnet-4", .{});
     runtime.jobs.items[runtime.jobs.items.len - 1].next_run_secs = 0;
+    runtime.jobs.items[runtime.jobs.items.len - 1].verification_mode = .content_nonempty;
+    runtime.jobs.items[runtime.jobs.items.len - 1].repair_policy = .retry_once;
     try cron.saveJobs(&runtime);
 
     var loaded = CronScheduler.init(allocator, 32, true);
@@ -3503,6 +3507,8 @@ test "mergeSchedulerTickChangesAndSave preserves runtime agent fields" {
     try std.testing.expectEqualStrings("summarize merge state", job.prompt.?);
     try std.testing.expect(job.model != null);
     try std.testing.expectEqualStrings("openrouter/anthropic/claude-sonnet-4", job.model.?);
+    try std.testing.expectEqual(cron.VerificationMode.content_nonempty, job.verification_mode);
+    try std.testing.expectEqual(cron.RepairPolicy.retry_once, job.repair_policy);
 }
 
 test "mergeSchedulerTickChangesAndSave preserves routing fields on existing job update" {
