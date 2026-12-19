@@ -326,6 +326,36 @@ nullclaw --probe-provider-health --provider grok-cli \
   --model grok-composer-2.5-fast --timeout-secs 30
 ```
 
+#### Muse CLI 备援
+
+`muse-cli` 通过本机 `muse exec` 命令运行，因此可以用 Muse Code 订阅作为备援模型，不需要 API 密钥。先运行 `muse login` 登录，再把 `muse-cli` 加进 `fallback_providers`，并以 `muse-cli/` 前缀把模型放进 `model_fallbacks`。两处都要写：缺少 `fallback_providers` 这一项时，整串名称会被当成模型名送给主 provider。
+
+```json
+{
+  "reliability": {
+    "fallback_providers": ["muse-cli"],
+    "model_fallbacks": [
+      {
+        "model": "MiniMax-M3",
+        "fallbacks": ["muse-cli/muse-ember-1.1"]
+      }
+    ]
+  }
+}
+```
+
+provider 会依次查找 `MUSE_BIN`、`PATH` 中的 `muse`，以及 `~/.local/bin/muse`。只有以 `muse-` 开头的请求模型名才会被采用；其他名称（例如进入备援的主模型名）会换成 `muse-ember-1.1`。
+
+每次调用都在全新、空白、私有的工作目录中运行，结束后即删除；提示词通过私有临时文件传递，而不是命令行。Muse 的 shell、写文件、网页和提醒工具，以及个人上下文与会话日志功能均被禁用，审批一律不放行，并固定传入 `--contributor-mode off`。子进程环境会移除 `META_API_KEY`、`META_MODEL_API_KEY`、`MODEL_API_KEY` 和 `MUSE_PLAYGROUND_API_KEY`，避免这些变量让调用从订阅登录改用计量计费的密钥，并设置 `MUSE_NO_AUTO_UPDATE=1`。单次运行 120 秒后会被终止（请求超时更短时以较短者为准），不会重试，直接换下一个备援。
+
+注意：
+
+- 一次实测显示每次调用约有 29k 输入 token 的固定开销，适合当备援，不适合高频主力。
+- Meta 文档建议脚本使用 API 密钥，并未说明无人值守地使用订阅登录是否在许可范围内。依赖前请先确认方案条款。
+- 回复不是流式的。主 provider 的流在输出任何文字之前失败时，其余备援链（包括 `muse-cli`）会以非流式运行，并把答案一次性送出；一旦已经输出文字，该回合就无法切换 provider。
+- Muse 的读取类工具无法完全关闭，因此 `--no-tools` 运行会跳过 `muse-cli`。
+- 订阅额度用尽会被视为速率限制，未登录会被视为认证失败。
+
 ### `identity`（AIEOS v1.1）
 
 如果你希望运行时身份来自 AIEOS 文档，可以使用这一节。配置后，nullclaw 会把解析后的 AIEOS 内容连同 `AGENTS.md`、`IDENTITY.md` 等工作区身份文件一起注入 system prompt：

@@ -69,7 +69,7 @@ fn providerHasStartupCredentials(
 
     return switch (holder) {
         .ollama => true,
-        .claude_cli, .codex_cli, .gemini_cli => true,
+        .claude_cli, .codex_cli, .gemini_cli, .muse_cli => true,
         .openai_codex => |provider| provider.access_token != null,
         .gemini => |provider| provider.auth != null,
         .vertex => |provider| provider.auth != null and provider.base != null,
@@ -2689,6 +2689,17 @@ test "ProviderHolder tagged union fields" {
     try std.testing.expect(@hasField(ProviderHolder, "ollama"));
     try std.testing.expect(@hasField(ProviderHolder, "compatible"));
     try std.testing.expect(@hasField(ProviderHolder, "openai_codex"));
+}
+
+test "muse-cli counts as a startup credential without an api key" {
+    // Regression guard: a muse-cli fallback has no key to resolve; it must
+    // still count as a usable provider like the other login-based CLIs.
+    const cfg = Config{
+        .workspace_dir = "/tmp/yc",
+        .config_path = "/tmp/yc/config.json",
+        .allocator = std.testing.allocator,
+    };
+    try std.testing.expect(providerHasStartupCredentials(std.testing.allocator, &cfg, "muse-cli"));
 }
 
 test "channel runtime wires security policy into session manager and shell tool" {

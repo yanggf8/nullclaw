@@ -12,9 +12,12 @@ const ChatResponse = root.ChatResponse;
 const log = std.log.scoped(.reliable);
 
 /// Check if an error message indicates a non-retryable client error (4xx except 429/408).
+/// `CliTimeout` is a local CLI run cut off after its full time limit: trying the
+/// same target again would hold up the rest of the fallback chain for as long.
 pub fn isNonRetryable(err_msg: []const u8) bool {
     if (std.mem.eql(u8, err_msg, "AuthenticationFailed") or
-        std.mem.eql(u8, err_msg, "CliNotFound"))
+        std.mem.eql(u8, err_msg, "CliNotFound") or
+        std.mem.eql(u8, err_msg, "CliTimeout"))
     {
         return true;
     }
@@ -1068,6 +1071,8 @@ test "isNonRetryable detects common patterns" {
     try std.testing.expect(isNonRetryable("404 Not Found"));
     try std.testing.expect(isNonRetryable("AuthenticationFailed"));
     try std.testing.expect(isNonRetryable("CliNotFound"));
+    try std.testing.expect(isNonRetryable("CliTimeout"));
+    try std.testing.expect(!isNonRetryable("Timeout"));
     try std.testing.expect(!isNonRetryable("429 Too Many Requests"));
     try std.testing.expect(!isNonRetryable("408 Request Timeout"));
     try std.testing.expect(!isNonRetryable("500 Internal Server Error"));
@@ -2173,6 +2178,34 @@ test "model with a fallback chain is not retried on cross-provider extras" {
     try std.testing.expectEqualStrings("from chain", resp.content.?);
     try std.testing.expectEqual(@as(usize, 1), cross.modelsSeen().len);
     try std.testing.expectEqualStrings("chain-model", cross.modelsSeen()[0]);
+}
+
+test "CLI run timeout moves to the next fallback without a retry" {
+    // Regression guard: a CLI run is cut off after minutes, so retrying the
+    // same target would hold up the rest of the chain for several more.
+    var primary = MockInnerProvider{ .call_count = 0, .fail_until = 100, .supports_tools = false, .name = "primary" };
+    var muse = MockInnerProvider{ .call_count = 0, .fail_until = 100, .fail_error = error.CliTimeout, .supports_tools = false, .name = "muse-cli" };
+    var last = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "deepseek" };
+    const extras = [_]ProviderEntry{
+        .{ .name = "muse-cli", .provider = muse.toProvider() },
+        .{ .name = "deepseek", .provider = last.toProvider() },
+    };
+    const fallbacks = [_][]const u8{ "muse-cli/muse-ember-1.1", "deepseek/deepseek-flash" };
+    const model_fallbacks = [_]ModelFallbackEntry{.{ .model = "MiniMax-M3", .fallbacks = &fallbacks }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 2, 1)
+        .withExtras(&extras)
+        .withModelFallbacks(&model_fallbacks);
+
+    const text = try reliable.provider().chatWithSystem(std.testing.allocator, null, "hi", "MiniMax-M3", 0.7);
+    try std.testing.expectEqualStrings("mock response", text);
+    try std.testing.expectEqual(@as(u32, 3), primary.call_count);
+    try std.testing.expectEqual(@as(u32, 1), muse.call_count);
+    try std.testing.expectEqual(@as(u32, 1), last.call_count);
+
+    const messages = [_]root.ChatMessage{.{ .role = .user, .content = "hi" }};
+    var response = try reliable.provider().chat(std.testing.allocator, .{ .messages = &messages }, "MiniMax-M3", 0.7);
+    defer response.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 2), muse.call_count);
 }
 
 test "model without a fallback chain still falls back across extras" {

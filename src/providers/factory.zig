@@ -13,6 +13,7 @@ const claude_cli = @import("claude_cli.zig");
 const codex_cli = @import("codex_cli.zig");
 const gemini_cli = @import("gemini_cli.zig");
 const grok_cli = @import("grok_cli.zig");
+const muse_cli = @import("muse_cli.zig");
 const openai_codex = @import("openai_codex.zig");
 const provider_names = @import("../provider_names.zig");
 
@@ -29,6 +30,7 @@ pub const ProviderKind = enum {
     codex_cli_provider,
     gemini_cli_provider,
     grok_cli_provider,
+    muse_cli_provider,
     openai_codex_provider,
     unknown,
 };
@@ -264,6 +266,7 @@ const core_providers = std.StaticStringMap(ProviderKind).initComptime(.{
     .{ "codex-cli", .codex_cli_provider },
     .{ "gemini-cli", .gemini_cli_provider },
     .{ "grok-cli", .grok_cli_provider },
+    .{ "muse-cli", .muse_cli_provider },
     .{ "openai-codex", .openai_codex_provider },
 });
 
@@ -327,6 +330,7 @@ pub const ProviderHolder = union(enum) {
     codex_cli: codex_cli.CodexCliProvider,
     gemini_cli: gemini_cli.GeminiCliProvider,
     grok_cli: grok_cli.GrokCliProvider,
+    muse_cli: muse_cli.MuseCliProvider,
     openai_codex: openai_codex.OpenAiCodexProvider,
 
     /// Obtain the vtable-based Provider interface from whichever variant is active.
@@ -343,6 +347,7 @@ pub const ProviderHolder = union(enum) {
             .codex_cli => |*p| p.provider(),
             .gemini_cli => |*p| p.provider(),
             .grok_cli => |*p| p.provider(),
+            .muse_cli => |*p| p.provider(),
             .openai_codex => |*p| p.provider(),
         };
     }
@@ -493,6 +498,7 @@ pub const ProviderHolder = union(enum) {
             else |_|
                 .{ .openrouter = openrouter.OpenRouterProvider.init(allocator, api_key, null) },
             .grok_cli_provider => .{ .grok_cli = grok_cli.GrokCliProvider.init(allocator, null) },
+            .muse_cli_provider => .{ .muse_cli = muse_cli.MuseCliProvider.init(allocator, null) },
             .openai_codex_provider => .{ .openai_codex = openai_codex.OpenAiCodexProvider.init(allocator, null) },
             // Unknown provider: if base_url is configured, treat as OpenAI-compatible;
             // otherwise fall back to OpenRouter.
@@ -544,6 +550,7 @@ const provider_holder_cases = [_]ProviderHolderCase{
     .{ .name = "codex-cli", .expected_name_substr = "codex", .expected_tag = .codex_cli },
     .{ .name = "gemini-cli", .expected_name_substr = "gemini", .expected_tag = .gemini_cli },
     .{ .name = "grok-cli", .expected_name_substr = "grok", .expected_tag = .grok_cli },
+    .{ .name = "muse-cli", .expected_name_substr = "muse", .expected_tag = .muse_cli },
     .{ .name = "openai-codex", .expected_name_substr = "openai", .expected_tag = .openai_codex },
 };
 
@@ -564,6 +571,10 @@ fn providerHolderForCase(allocator: std.mem.Allocator, c: ProviderHolderCase) Pr
         .grok_cli => .{ .grok_cli = .{
             .allocator = allocator,
             .model = "test-grok",
+        } },
+        .muse_cli => .{ .muse_cli = .{
+            .allocator = allocator,
+            .model = "test-muse",
         } },
         else => ProviderHolder.fromConfig(
             allocator,
@@ -601,6 +612,7 @@ test "classifyProvider identifies known providers" {
     try std.testing.expect(classifyProvider("openai-codex") == .openai_codex_provider);
     try std.testing.expect(classifyProvider("gemini-cli") == .gemini_cli_provider);
     try std.testing.expect(classifyProvider("grok-cli") == .grok_cli_provider);
+    try std.testing.expect(classifyProvider("muse-cli") == .muse_cli_provider);
     try std.testing.expect(classifyProvider("nonexistent") == .unknown);
 }
 

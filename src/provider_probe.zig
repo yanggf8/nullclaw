@@ -42,7 +42,7 @@ fn isLocalEndpoint(url: []const u8) bool {
 
 pub fn providerRequiresApiKey(provider_name: []const u8, base_url: ?[]const u8) bool {
     return switch (providers.classifyProvider(provider_name)) {
-        .ollama_provider, .claude_cli_provider, .codex_cli_provider, .gemini_cli_provider, .grok_cli_provider, .openai_codex_provider => false,
+        .ollama_provider, .claude_cli_provider, .codex_cli_provider, .gemini_cli_provider, .grok_cli_provider, .muse_cli_provider, .openai_codex_provider => false,
         .compatible_provider => blk: {
             if (base_url) |configured| {
                 break :blk !isLocalEndpoint(configured);
@@ -136,7 +136,7 @@ fn runCommandProbe(allocator: std.mem.Allocator, argv: []const []const u8, timeo
 
 fn classifyProbeError(err: anyerror) struct { reason: []const u8, status_code: ?u16 } {
     if (err == error.FileNotFound) return .{ .reason = "component_binary_missing", .status_code = 404 };
-    if (err == error.ComponentProbeTimeout) return .{ .reason = "probe_timeout", .status_code = 504 };
+    if (err == error.ComponentProbeTimeout or err == error.CliTimeout) return .{ .reason = "probe_timeout", .status_code = 504 };
     if (err == error.CliProcessFailed) return .{ .reason = "component_probe_failed", .status_code = null };
     if (err == error.RateLimited) return .{ .reason = "rate_limited", .status_code = 429 };
     if (err == error.ApiError or err == error.ProviderError) {
@@ -422,6 +422,7 @@ test "providerRequiresApiKey marks local providers as keyless" {
     try std.testing.expect(!providerRequiresApiKey("openai-codex", null));
     try std.testing.expect(!providerRequiresApiKey("gemini-cli", null));
     try std.testing.expect(!providerRequiresApiKey("grok-cli", null));
+    try std.testing.expect(!providerRequiresApiKey("muse-cli", null));
     try std.testing.expect(providerRequiresApiKey("openai", null));
     try std.testing.expect(!providerRequiresApiKey("lmstudio", null));
     // Regression: local-network compatible endpoints should not require API keys.
@@ -446,6 +447,12 @@ test "classifyProbeError maps missing binary" {
 
 test "classifyProbeError maps probe timeout" {
     const classified = classifyProbeError(error.ComponentProbeTimeout);
+    try std.testing.expectEqualStrings("probe_timeout", classified.reason);
+    try std.testing.expectEqual(@as(?u16, 504), classified.status_code);
+}
+
+test "classifyProbeError maps a CLI run timeout to probe timeout" {
+    const classified = classifyProbeError(error.CliTimeout);
     try std.testing.expectEqualStrings("probe_timeout", classified.reason);
     try std.testing.expectEqual(@as(?u16, 504), classified.status_code);
 }

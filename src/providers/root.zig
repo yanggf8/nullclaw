@@ -17,6 +17,7 @@ pub const claude_cli = @import("claude_cli.zig");
 pub const codex_cli = @import("codex_cli.zig");
 pub const gemini_cli = @import("gemini_cli.zig");
 pub const grok_cli = @import("grok_cli.zig");
+pub const muse_cli = @import("muse_cli.zig");
 pub const openai_codex = @import("openai_codex.zig");
 pub const runtime_bundle = @import("runtime_bundle.zig");
 pub const api_error_details = @import("api_error_details.zig");

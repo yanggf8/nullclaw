@@ -385,6 +385,36 @@ nullclaw --probe-provider-health --provider grok-cli \
   --model grok-composer-2.5-fast --timeout-secs 30
 ```
 
+#### Muse CLI fallback
+
+`muse-cli` runs the local `muse exec` command, so a Muse Code subscription can serve as a fallback model without an API key. Sign in once with `muse login`, then add `muse-cli` to `fallback_providers` and list the model in `model_fallbacks` with a `muse-cli/` prefix. Both are needed: without the `fallback_providers` entry the whole reference is sent to the primary provider as a model name.
+
+```json
+{
+  "reliability": {
+    "fallback_providers": ["muse-cli"],
+    "model_fallbacks": [
+      {
+        "model": "MiniMax-M3",
+        "fallbacks": ["muse-cli/muse-ember-1.1"]
+      }
+    ]
+  }
+}
+```
+
+The provider resolves `MUSE_BIN`, `muse` on `PATH`, or `~/.local/bin/muse`, in that order. A requested model is used only if its name starts with `muse-`; any other name (for example the primary model reaching the fallback) is replaced by `muse-ember-1.1`.
+
+Each call runs in a fresh, empty, private workspace directory that is removed afterwards, and the prompt is passed through a private temporary file rather than the command line. Muse's shell, file-write, web and reminder tools and its personal-context and session-log features are disabled, approvals are never granted, and `--contributor-mode off` is always passed. The child environment drops `META_API_KEY`, `META_MODEL_API_KEY`, `MODEL_API_KEY` and `MUSE_PLAYGROUND_API_KEY`, so none of them can switch a run from the subscription login to a metered key, and sets `MUSE_NO_AUTO_UPDATE=1`. A run is cut off after 120 seconds, or after the request timeout if that is shorter, and is not retried; the next fallback is tried.
+
+Notes:
+
+- One measurement showed about 29k input tokens of fixed overhead per call, so this fits as a fallback, not a high-volume primary.
+- Meta's documentation recommends API keys for scripts and does not say whether unattended use of a subscription login is covered. Check the plan terms before relying on it.
+- The reply is not streamed. When the primary provider's stream fails before any text was emitted, the rest of the chain, including `muse-cli`, runs without streaming and its answer is delivered as one chunk. Once text has been streamed, the turn cannot switch providers.
+- Muse's read tools cannot be switched off, so `--no-tools` runs skip `muse-cli`.
+- A quota-exhausted subscription is reported as a rate limit, a missing login as an authentication failure.
+
 ### `identity` (AIEOS v1.1)
 
 Use this section when you want the runtime identity to come from an AIEOS document.

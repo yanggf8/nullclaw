@@ -501,7 +501,7 @@ fn noToolsArgConflict(parsed: ParsedAgentArgs) ?[]const u8 {
 
 fn isAgenticCliProvider(name: []const u8) bool {
     return switch (providers.classifyProvider(name)) {
-        .claude_cli_provider, .codex_cli_provider, .gemini_cli_provider, .grok_cli_provider => true,
+        .claude_cli_provider, .codex_cli_provider, .gemini_cli_provider, .grok_cli_provider, .muse_cli_provider => true,
         else => false,
     };
 }
@@ -1814,6 +1814,7 @@ test "writeProviderStreamError writes the prefixed message" {
 
 test "noToolsAgenticModelProvider flags provider-prefixed agentic refs" {
     try std.testing.expectEqualStrings("grok-cli", noToolsAgenticModelProvider("grok-cli/grok-3").?);
+    try std.testing.expectEqualStrings("muse-cli", noToolsAgenticModelProvider("muse-cli/muse-ember-1.1").?);
     try std.testing.expectEqualStrings("claude-cli", noToolsAgenticModelProvider("claude-cli/sonnet").?);
     try std.testing.expect(noToolsAgenticModelProvider("openrouter/anthropic/claude-3") == null);
     try std.testing.expect(noToolsAgenticModelProvider("gpt-4o") == null);
@@ -2153,11 +2154,12 @@ test "envValueIsTruthy parses disabled values" {
     try std.testing.expect(!envValueIsTruthy("no"));
 }
 
-test "isAgenticCliProvider matches the four cli providers" {
+test "isAgenticCliProvider matches the five cli providers" {
     try std.testing.expect(isAgenticCliProvider("claude-cli"));
     try std.testing.expect(isAgenticCliProvider("codex-cli"));
     try std.testing.expect(isAgenticCliProvider("gemini-cli"));
     try std.testing.expect(isAgenticCliProvider("grok-cli"));
+    try std.testing.expect(isAgenticCliProvider("muse-cli"));
     try std.testing.expect(!isAgenticCliProvider("minimax"));
     try std.testing.expect(!isAgenticCliProvider("openrouter"));
     try std.testing.expect(!isAgenticCliProvider("anthropic-custom:https://example.com"));
