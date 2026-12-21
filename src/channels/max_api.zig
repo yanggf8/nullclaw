@@ -442,35 +442,44 @@ pub const Client = struct {
 // Internal: DELETE via curl subprocess
 // ════════════════════════════════════════════════════════════════════════════
 
+fn buildCurlDeleteArgs(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    auth_header: []const u8,
+    proxy: ?[]const u8,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    header_file: *?http_util.CurlHeaderFile,
+    config_file: *?http_util.CurlConfigFile,
+) !void {
+    argv_buf[argc.*] = "curl";
+    argc.* += 1;
+    argv_buf[argc.*] = "-s";
+    argc.* += 1;
+    argv_buf[argc.*] = "-X";
+    argc.* += 1;
+    argv_buf[argc.*] = "DELETE";
+    argc.* += 1;
+    argv_buf[argc.*] = "-m";
+    argc.* += 1;
+    argv_buf[argc.*] = "10";
+    argc.* += 1;
+
+    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 3], argc, url, false, proxy, config_file);
+    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 1], argc, &.{}, auth_header, header_file);
+
+    argv_buf[argc.*] = url;
+    argc.* += 1;
+}
+
 fn curlDelete(allocator: std.mem.Allocator, url: []const u8, auth_header: []const u8, proxy: ?[]const u8) !void {
     var argv_buf: [14][]const u8 = undefined;
     var argc: usize = 0;
-
-    argv_buf[argc] = "curl";
-    argc += 1;
-    argv_buf[argc] = "-s";
-    argc += 1;
-    argv_buf[argc] = "-X";
-    argc += 1;
-    argv_buf[argc] = "DELETE";
-    argc += 1;
-    argv_buf[argc] = "-m";
-    argc += 1;
-    argv_buf[argc] = "10";
-    argc += 1;
     var header_file: ?http_util.CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - (if (proxy != null) @as(usize, 3) else @as(usize, 1))], &argc, &.{}, auth_header, &header_file);
-
-    if (proxy) |p| {
-        argv_buf[argc] = "-x";
-        argc += 1;
-        argv_buf[argc] = p;
-        argc += 1;
-    }
-
-    argv_buf[argc] = url;
-    argc += 1;
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlDeleteArgs(allocator, url, auth_header, proxy, argv_buf[0..], &argc, &header_file, &config_file);
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdout_behavior = .Pipe;
@@ -498,6 +507,35 @@ fn curlDelete(allocator: std.mem.Allocator, url: []const u8, auth_header: []cons
     }
 }
 
+fn buildCurlMultipartUploadArgs(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    auth_header: []const u8,
+    proxy: ?[]const u8,
+    file_arg: []const u8,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    header_file: *?http_util.CurlHeaderFile,
+    config_file: *?http_util.CurlConfigFile,
+) !void {
+    argv_buf[argc.*] = "curl";
+    argc.* += 1;
+    argv_buf[argc.*] = "-s";
+    argc.* += 1;
+    argv_buf[argc.*] = "-m";
+    argc.* += 1;
+    argv_buf[argc.*] = "120";
+    argc.* += 1;
+
+    // Upload URLs returned by /uploads may contain signed query tokens.
+    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 4], argc, url, true, proxy, config_file);
+    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 2], argc, &.{}, auth_header, header_file);
+    argv_buf[argc.*] = "-F";
+    argc.* += 1;
+    argv_buf[argc.*] = file_arg;
+    argc.* += 1;
+}
+
 fn curlMultipartUpload(
     allocator: std.mem.Allocator,
     url: []const u8,
@@ -512,31 +550,11 @@ fn curlMultipartUpload(
 
     var argv_buf: [18][]const u8 = undefined;
     var argc: usize = 0;
-    argv_buf[argc] = "curl";
-    argc += 1;
-    argv_buf[argc] = "-s";
-    argc += 1;
-    argv_buf[argc] = "-m";
-    argc += 1;
-    argv_buf[argc] = "120";
-    argc += 1;
-
-    if (proxy) |p| {
-        argv_buf[argc] = "--proxy";
-        argc += 1;
-        argv_buf[argc] = p;
-        argc += 1;
-    }
-
     var header_file: ?http_util.CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], &argc, &.{}, auth_header, &header_file);
-    argv_buf[argc] = "-F";
-    argc += 1;
-    argv_buf[argc] = file_arg;
-    argc += 1;
-    argv_buf[argc] = url;
-    argc += 1;
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlMultipartUploadArgs(allocator, url, auth_header, proxy, file_arg, argv_buf[0..], &argc, &header_file, &config_file);
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdout_behavior = .Pipe;
@@ -890,4 +908,36 @@ test "MAX_MESSAGE_LEN is 4000" {
 
 test "BASE_URL is correct" {
     try std.testing.expectEqualStrings("https://platform-api.max.ru", BASE_URL);
+}
+
+test "max api curlDelete and curlMultipartUpload keep proxy userinfo and upload url out of argv" {
+    const alloc = std.testing.allocator;
+    var del_argv: [14][]const u8 = undefined;
+    var del_argc: usize = 0;
+    var del_hdr: ?http_util.CurlHeaderFile = null;
+    defer if (del_hdr) |*f| f.deinit();
+    var del_cfg: ?http_util.CurlConfigFile = null;
+    defer if (del_cfg) |*f| f.deinit();
+
+    try buildCurlDeleteArgs(alloc, "https://platform-api.max.ru/messages?message_id=1", "Authorization: bot-secret", "http://u:p4ss@proxy:3128", del_argv[0..], &del_argc, &del_hdr, &del_cfg);
+    for (del_argv[0..del_argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "p4ss") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "bot-secret") == null);
+    }
+    try std.testing.expect(del_cfg != null);
+
+    var up_argv: [18][]const u8 = undefined;
+    var up_argc: usize = 0;
+    var up_hdr: ?http_util.CurlHeaderFile = null;
+    defer if (up_hdr) |*f| f.deinit();
+    var up_cfg: ?http_util.CurlConfigFile = null;
+    defer if (up_cfg) |*f| f.deinit();
+
+    try buildCurlMultipartUploadArgs(alloc, "https://upload.example.com/upload?token=up-secret", "Authorization: bot-secret", "http://u:p4ss@proxy:3128", "data=@/tmp/a.bin", up_argv[0..], &up_argc, &up_hdr, &up_cfg);
+    for (up_argv[0..up_argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "p4ss") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "up-secret") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "bot-secret") == null);
+    }
+    try std.testing.expect(up_cfg != null);
 }

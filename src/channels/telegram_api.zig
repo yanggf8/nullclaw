@@ -257,7 +257,56 @@ pub const Client = struct {
     pub fn downloadFile(self: Client, allocator: std.mem.Allocator, file_path: []const u8, timeout: []const u8) ![]u8 {
         var url_buf: [1024]u8 = undefined;
         const url = try self.fileUrl(&url_buf, file_path);
-        return root.http_util.curlGetWithProxy(allocator, url, &.{}, timeout, self.proxy);
+        return root.http_util.curlGetWithProxySecretUrl(allocator, url, &.{}, timeout, self.proxy);
+    }
+
+    fn buildPostMultipartArgs(
+        allocator: std.mem.Allocator,
+        url: []const u8,
+        proxy: ?[]const u8,
+        chatid_arg: []const u8,
+        thread_arg: ?[]const u8,
+        file_arg: []const u8,
+        caption_arg: ?[]const u8,
+        argv_buf: [][]const u8,
+        argc: *usize,
+        config_file: *?root.http_util.CurlConfigFile,
+    ) !void {
+        argv_buf[argc.*] = "curl";
+        argc.* += 1;
+        argv_buf[argc.*] = "-s";
+        argc.* += 1;
+        argv_buf[argc.*] = "-m";
+        argc.* += 1;
+        argv_buf[argc.*] = "120";
+        argc.* += 1;
+
+        const tail_slots: usize = 4 + (if (thread_arg != null) @as(usize, 2) else 0) + (if (caption_arg != null) @as(usize, 2) else 0);
+        try root.http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, true, proxy, config_file);
+
+        argv_buf[argc.*] = "-F";
+        argc.* += 1;
+        argv_buf[argc.*] = chatid_arg;
+        argc.* += 1;
+
+        if (thread_arg) |t_arg| {
+            argv_buf[argc.*] = "-F";
+            argc.* += 1;
+            argv_buf[argc.*] = t_arg;
+            argc.* += 1;
+        }
+
+        argv_buf[argc.*] = "-F";
+        argc.* += 1;
+        argv_buf[argc.*] = file_arg;
+        argc.* += 1;
+
+        if (caption_arg) |c_arg| {
+            argv_buf[argc.*] = "-F";
+            argc.* += 1;
+            argv_buf[argc.*] = c_arg;
+            argc.* += 1;
+        }
     }
 
     pub fn postMultipart(
@@ -289,56 +338,25 @@ pub const Client = struct {
         try chatid_writer.print("chat_id={s}", .{chat_id});
         const chatid_arg = chatid_writer.buffered();
 
-        var argv_buf: [24][]const u8 = undefined;
-        var argc: usize = 0;
-        argv_buf[argc] = "curl";
-        argc += 1;
-        argv_buf[argc] = "-s";
-        argc += 1;
-        argv_buf[argc] = "-m";
-        argc += 1;
-        argv_buf[argc] = "120";
-        argc += 1;
-
-        if (self.proxy) |p| {
-            argv_buf[argc] = "-x";
-            argc += 1;
-            argv_buf[argc] = p;
-            argc += 1;
-        }
-
-        argv_buf[argc] = "-F";
-        argc += 1;
-        argv_buf[argc] = chatid_arg;
-        argc += 1;
-
         var thread_arg_buf: [128]u8 = undefined;
-        if (message_thread_id) |thread_id| {
+        const thread_arg: ?[]const u8 = if (message_thread_id) |thread_id| blk: {
             var thread_writer: std.Io.Writer = .fixed(&thread_arg_buf);
             try thread_writer.print("message_thread_id={d}", .{thread_id});
-            argv_buf[argc] = "-F";
-            argc += 1;
-            argv_buf[argc] = thread_writer.buffered();
-            argc += 1;
-        }
-
-        argv_buf[argc] = "-F";
-        argc += 1;
-        argv_buf[argc] = file_arg;
-        argc += 1;
+            break :blk thread_writer.buffered();
+        } else null;
 
         var caption_arg_buf: [1024]u8 = undefined;
-        if (caption) |cap| {
+        const caption_arg: ?[]const u8 = if (caption) |cap| blk: {
             var caption_writer: std.Io.Writer = .fixed(&caption_arg_buf);
             try caption_writer.print("caption={s}", .{cap});
-            argv_buf[argc] = "-F";
-            argc += 1;
-            argv_buf[argc] = caption_writer.buffered();
-            argc += 1;
-        }
+            break :blk caption_writer.buffered();
+        } else null;
 
-        argv_buf[argc] = url;
-        argc += 1;
+        var argv_buf: [24][]const u8 = undefined;
+        var argc: usize = 0;
+        var config_file: ?root.http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        try buildPostMultipartArgs(allocator, url, self.proxy, chatid_arg, thread_arg, file_arg, caption_arg, argv_buf[0..], &argc, &config_file);
 
         var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
         child.stdout_behavior = .Pipe;
@@ -363,7 +381,7 @@ pub const Client = struct {
     fn post(self: Client, allocator: std.mem.Allocator, method: []const u8, body: []const u8, timeout: []const u8) ![]u8 {
         var url_buf: [512]u8 = undefined;
         const url = try self.apiUrl(&url_buf, method);
-        return root.http_util.curlPostWithProxy(allocator, url, body, &.{}, self.proxy, timeout);
+        return root.http_util.curlPostWithProxySecretUrl(allocator, url, body, &.{}, self.proxy, timeout);
     }
 
     fn fileUrl(self: Client, buf: []u8, file_path: []const u8) ![]const u8 {
@@ -567,4 +585,48 @@ test "telegram api buildEditMessageTextBody omits parse mode for plain edits" {
 
     try std.testing.expect(std.mem.indexOf(u8, body, "\"parse_mode\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"text\":\"plain text\"") != null);
+}
+
+test "telegram api send path keeps bot token and proxy userinfo out of argv" {
+    const alloc = std.testing.allocator;
+    const client = Client{
+        .allocator = alloc,
+        .bot_token = "123456:SECRET",
+        .proxy = "http://u:p4ss@proxy:3128",
+    };
+    var url_buf: [256]u8 = undefined;
+    const url = try client.apiUrl(&url_buf, "sendMessage");
+    try std.testing.expectEqualStrings("https://api.telegram.org/bot123456:SECRET/sendMessage", url);
+
+    var argv_buf: [24][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?root.http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try Client.buildPostMultipartArgs(
+        alloc,
+        url,
+        client.proxy,
+        "chat_id=42",
+        null,
+        "photo=@/tmp/a.jpg",
+        null,
+        argv_buf[0..],
+        &argc,
+        &config_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "SECRET") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "p4ss") == null);
+    }
+    try std.testing.expect(config_file != null);
+    const content = blk: {
+        const f = try std_compat.fs.openFileAbsolute(config_file.?.path, .{});
+        defer f.close();
+        break :blk try f.readToEndAlloc(alloc, 4096);
+    };
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings(
+        "url = \"https://api.telegram.org/bot123456:SECRET/sendMessage\"\nproxy = \"http://u:p4ss@proxy:3128\"\n",
+        content,
+    );
 }

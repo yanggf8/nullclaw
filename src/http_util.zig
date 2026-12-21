@@ -374,6 +374,215 @@ pub fn createPrivateTempFile(allocator: Allocator, prefix: []const u8) !PrivateT
     return error.TempFileCreateFailed;
 }
 
+/// Owner of the private curl config file created by
+/// `appendCurlSecretConfigArgs`. `deinit` deletes the file and frees both
+/// owned slices; it must run only after the curl child has exited (callers
+/// `defer` it, which also covers every error path after the spawn).
+pub const CurlConfigFile = struct {
+    allocator: Allocator,
+    path: []u8,
+    arg: []u8,
+
+    pub fn deinit(self: *CurlConfigFile) void {
+        if (self.path.len == 0 and self.arg.len == 0) return;
+        if (self.path.len > 0) std_compat.fs.deleteFileAbsolute(self.path) catch {};
+        self.allocator.free(self.path);
+        self.allocator.free(self.arg);
+        self.path = "";
+        self.arg = "";
+    }
+};
+
+/// Returns true when `proxy` embeds userinfo (`@` after any `scheme://`
+/// prefix). Matches `appendRedactedProxyUrl` in `providers/sse.zig`.
+pub fn proxyHasUserinfo(proxy: []const u8) bool {
+    const after_scheme: usize = if (std.mem.indexOf(u8, proxy, "://")) |scheme| scheme + 3 else 0;
+    return std.mem.indexOfScalar(u8, proxy[after_scheme..], '@') != null;
+}
+
+/// Conservative check for user/agent-supplied URLs that may embed a secret
+/// (userinfo, credential query parameters, or webhook/bot token paths).
+/// Public URLs without these patterns stay in argv; matching URLs are routed
+/// through `-K <config>`.
+pub fn urlMayCarrySecret(url: []const u8) bool {
+    const after_scheme: usize = if (std.mem.indexOf(u8, url, "://")) |scheme| scheme + 3 else 0;
+    const rest = url[after_scheme..];
+    const authority_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    if (std.mem.indexOfScalar(u8, rest[0..authority_end], '@') != null) return true;
+
+    if (std.ascii.indexOfIgnoreCase(url, "api.telegram.org/bot") != null or
+        std.ascii.indexOfIgnoreCase(url, "api.telegram.org/file/bot") != null or
+        std.ascii.indexOfIgnoreCase(url, "/webhooks/") != null or
+        std.ascii.indexOfIgnoreCase(url, "hooks.slack.com/") != null)
+    {
+        return true;
+    }
+
+    if (std.mem.indexOfScalar(u8, url, '?')) |q_idx| {
+        const query = url[q_idx..];
+        const secret_params = [_][]const u8{
+            "?key=",
+            "&key=",
+            "?api_key=",
+            "&api_key=",
+            "?api-key=",
+            "&api-key=",
+            "?apikey=",
+            "&apikey=",
+            "?token=",
+            "&token=",
+            "?access_token=",
+            "&access_token=",
+            "?auth-token=",
+            "&auth-token=",
+            "?session-token=",
+            "&session-token=",
+            "?secret=",
+            "&secret=",
+            "?client_secret=",
+            "&client_secret=",
+            "?password=",
+            "&password=",
+            "?auth=",
+            "&auth=",
+            "?session=",
+            "&session=",
+            "?sig=",
+            "&sig=",
+            "?signature=",
+            "&signature=",
+            "?hm=",
+            "&hm=",
+            "?sign=",
+            "&sign=",
+            "?x-amz-signature=",
+            "&x-amz-signature=",
+            "?x-amz-credential=",
+            "&x-amz-credential=",
+            "?x-amz-security-token=",
+            "&x-amz-security-token=",
+        };
+        for (secret_params) |param| {
+            if (std.ascii.indexOfIgnoreCase(query, param) != null) return true;
+        }
+    }
+    return false;
+}
+
+fn writeCurlConfigLine(file: std_compat.fs.File, key: []const u8, value: []const u8) error{TempFileWriteFailed}!void {
+    file.writeAll(key) catch return error.TempFileWriteFailed;
+    file.writeAll(" = \"") catch return error.TempFileWriteFailed;
+    var start: usize = 0;
+    for (value, 0..) |c, i| {
+        if (c == '\\' or c == '"') {
+            if (i > start) {
+                file.writeAll(value[start..i]) catch return error.TempFileWriteFailed;
+            }
+            file.writeAll(if (c == '\\') "\\\\" else "\\\"") catch return error.TempFileWriteFailed;
+            start = i + 1;
+        }
+    }
+    if (start < value.len) {
+        file.writeAll(value[start..]) catch return error.TempFileWriteFailed;
+    }
+    file.writeAll("\"\n") catch return error.TempFileWriteFailed;
+}
+
+/// Write secret `url` and/or `proxy` lines into one private temp curl config
+/// file (mode 0600 on POSIX, double-quoted with `\` and `"` escaped) and
+/// append `-K <path>` to `argv_buf`. When both `url` and `proxy` are null, no
+/// file is created and nothing is appended. Rejects CR/LF in `url` with
+/// `error.InvalidUrl` and in `proxy` with `error.InvalidProxy` before creating
+/// anything or mutating `argc`. On Windows converts `\` to `/` in the `-K`
+/// argument while keeping native separators in `out.path` for deletion.
+pub fn appendCurlSecretConfigArgs(
+    allocator: Allocator,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    url: ?[]const u8,
+    proxy: ?[]const u8,
+    out: *?CurlConfigFile,
+) !void {
+    if (url) |u| {
+        if (std.mem.indexOfAny(u8, u, "\r\n") != null) return error.InvalidUrl;
+    }
+    if (proxy) |p| {
+        if (std.mem.indexOfAny(u8, p, "\r\n") != null) return error.InvalidProxy;
+    }
+    if (url == null and proxy == null) return;
+    if (argc.* + 2 > argv_buf.len) return error.ArgvBufferTooSmall;
+
+    var temp = try createPrivateTempFile(allocator, "nullclaw_curl_config_");
+    const write_result = blk: {
+        if (url) |u| {
+            writeCurlConfigLine(temp.file, "url", u) catch |err| break :blk err;
+        }
+        if (proxy) |p| {
+            writeCurlConfigLine(temp.file, "proxy", p) catch |err| break :blk err;
+        }
+        break :blk void{};
+    };
+    write_result catch |err| {
+        temp.deinit();
+        return err;
+    };
+    temp.close();
+
+    const arg = allocator.dupe(u8, temp.path) catch |err| {
+        temp.deinit();
+        return err;
+    };
+    if (comptime builtin.os.tag == .windows) {
+        for (arg) |*c| {
+            if (c.* == '\\') c.* = '/';
+        }
+    }
+    out.* = .{
+        .allocator = allocator,
+        .path = temp.path,
+        .arg = arg,
+    };
+    temp.path = "";
+
+    argv_buf[argc.*] = "-K";
+    argc.* += 1;
+    argv_buf[argc.*] = out.*.?.arg;
+    argc.* += 1;
+}
+
+/// Append `--proxy <p>` when `proxy` has no userinfo, and route `url` (when
+/// `secret_url` is true) and/or `proxy` (when it contains userinfo) through a
+/// single private curl config file via `-K <path>`. Callers must slice
+/// `argv_buf` to exclude reserved tail slots.
+pub fn appendCurlUrlAndProxyArgs(
+    allocator: Allocator,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    url: []const u8,
+    secret_url: bool,
+    proxy: ?[]const u8,
+    config_file: *?CurlConfigFile,
+) !void {
+    if (proxy) |p| {
+        if (std.mem.indexOfAny(u8, p, "\r\n") != null) return error.InvalidProxy;
+    }
+    const secret_proxy: ?[]const u8 = if (proxy) |p| (if (proxyHasUserinfo(p)) p else null) else null;
+    const plain_proxy: ?[]const u8 = if (proxy) |p| (if (secret_proxy == null) p else null) else null;
+    const secret_url_val: ?[]const u8 = if (secret_url) url else null;
+
+    const plain_slots: usize = if (plain_proxy != null) 2 else 0;
+    const config_slots: usize = if (secret_url_val != null or secret_proxy != null) 2 else 0;
+    if (argc.* + plain_slots + config_slots > argv_buf.len) return error.ArgvBufferTooSmall;
+
+    try appendCurlSecretConfigArgs(allocator, argv_buf[0 .. argv_buf.len - plain_slots], argc, secret_url_val, secret_proxy, config_file);
+    if (plain_proxy) |p| {
+        argv_buf[argc.*] = "--proxy";
+        argc.* += 1;
+        argv_buf[argc.*] = p;
+        argc.* += 1;
+    }
+}
+
 /// Owner of the private curl header file created by
 /// `appendCurlHeaderArgs`. `deinit` deletes the file and frees both owned
 /// slices; it must run only after the curl child has exited (callers
@@ -494,14 +703,15 @@ pub fn appendCurlHeaderArgs(
 }
 
 /// Build the argv for `curlRequestWithProxy` (extracted so tests can
-/// assert no credential reaches argv without spawning curl). A created
-/// header file is handed back through `header_file` for the caller to
-/// `defer`-deinit after the child exits.
+/// assert no credential reaches argv without spawning curl). Created
+/// header/config files are handed back for the caller to `defer`-deinit
+/// after the child exits.
 fn buildCurlRequestWithProxyArgs(
     allocator: Allocator,
     method: []const u8,
     content_type_header: []const u8,
     url: []const u8,
+    secret_url: bool,
     headers: []const []const u8,
     forced_secret: ?[]const u8,
     proxy: ?[]const u8,
@@ -510,6 +720,7 @@ fn buildCurlRequestWithProxyArgs(
     argv_buf: [][]const u8,
     argc: *usize,
     header_file: *?CurlHeaderFile,
+    config_file: *?CurlConfigFile,
 ) !void {
     argv_buf[argc.*] = "curl";
     argc.* += 1;
@@ -524,13 +735,6 @@ fn buildCurlRequestWithProxyArgs(
     argv_buf[argc.*] = content_type_header;
     argc.* += 1;
 
-    if (proxy) |p| {
-        argv_buf[argc.*] = "--proxy";
-        argc.* += 1;
-        argv_buf[argc.*] = p;
-        argc.* += 1;
-    }
-
     appendCurlResolveArgs(argv_buf, argc, resolve_entry);
 
     if (max_time) |mt| {
@@ -540,9 +744,12 @@ fn buildCurlRequestWithProxyArgs(
         argc.* += 1;
     }
 
-    // Reserve the 3 tail slots (--data-binary @- <url>) so the header
-    // bounds check cannot pass and then write past the buffer.
-    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], argc, headers, forced_secret, header_file);
+    const tail_slots: usize = if (secret_url) 2 else 3;
+    try appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, secret_url, proxy, config_file);
+
+    // Reserve the tail slots (--data-binary @- and optional <url>) so the
+    // header bounds check cannot pass and then write past the buffer.
+    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, headers, forced_secret, header_file);
 
     // Pass payload via stdin to avoid OS argv length limits for large JSON
     // bodies (e.g. multimodal base64 images).
@@ -550,8 +757,10 @@ fn buildCurlRequestWithProxyArgs(
     argc.* += 1;
     argv_buf[argc.*] = "@-";
     argc.* += 1;
-    argv_buf[argc.*] = url;
-    argc.* += 1;
+    if (!secret_url) {
+        argv_buf[argc.*] = url;
+        argc.* += 1;
+    }
 }
 
 /// HTTP POST via curl subprocess with optional proxy and timeout.
@@ -569,6 +778,17 @@ pub fn curlPostWithProxy(
     max_time: ?[]const u8,
 ) ![]u8 {
     return curlPostWithProxyAndResolve(allocator, url, body, headers, proxy, max_time, null);
+}
+
+pub fn curlPostWithProxySecretUrl(
+    allocator: Allocator,
+    url: []const u8,
+    body: []const u8,
+    headers: []const []const u8,
+    proxy: ?[]const u8,
+    max_time: ?[]const u8,
+) ![]u8 {
+    return curlRequestWithProxy(allocator, "POST", "Content-Type: application/json", url, true, body, headers, null, proxy, max_time, null);
 }
 
 pub fn curlPostWithProxyAndResolve(
@@ -602,6 +822,32 @@ pub fn curlPostWithProxyAndResolveWithAuth(
         "POST",
         "Content-Type: application/json",
         url,
+        false,
+        body,
+        headers,
+        auth_header,
+        proxy,
+        max_time,
+        resolve_entry,
+    );
+}
+
+pub fn curlPostWithProxyAndResolveWithAuthSecretUrl(
+    allocator: Allocator,
+    url: []const u8,
+    body: []const u8,
+    headers: []const []const u8,
+    auth_header: ?[]const u8,
+    proxy: ?[]const u8,
+    max_time: ?[]const u8,
+    resolve_entry: ?[]const u8,
+) ![]u8 {
+    return curlRequestWithProxy(
+        allocator,
+        "POST",
+        "Content-Type: application/json",
+        url,
+        true,
         body,
         headers,
         auth_header,
@@ -636,6 +882,7 @@ pub fn curlPostFormWithProxyAndResolve(
         "POST",
         "Content-Type: application/x-www-form-urlencoded",
         url,
+        false,
         body,
         &.{},
         null,
@@ -650,6 +897,7 @@ fn curlRequestWithProxy(
     method: []const u8,
     content_type_header: []const u8,
     url: []const u8,
+    secret_url: bool,
     body: []const u8,
     headers: []const []const u8,
     auth_header: ?[]const u8,
@@ -661,7 +909,9 @@ fn curlRequestWithProxy(
     var argc: usize = 0;
     var header_file: ?CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try buildCurlRequestWithProxyArgs(allocator, method, content_type_header, url, headers, auth_header, proxy, max_time, resolve_entry, argv_buf[0..], &argc, &header_file);
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlRequestWithProxyArgs(allocator, method, content_type_header, url, secret_url, headers, auth_header, proxy, max_time, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file);
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdin_behavior = .Pipe;
@@ -735,6 +985,11 @@ pub fn curlPost(allocator: Allocator, url: []const u8, body: []const u8, headers
     return curlPostWithProxy(allocator, url, body, headers, null, null);
 }
 
+/// Like `curlPost`, but keeps `url` out of curl argv via `-K <config>`.
+pub fn curlPostSecretUrl(allocator: Allocator, url: []const u8, body: []const u8, headers: []const []const u8) ![]u8 {
+    return curlPostWithProxySecretUrl(allocator, url, body, headers, null, null);
+}
+
 /// HTTP POST with application/x-www-form-urlencoded body via curl subprocess.
 ///
 /// `body` must already be percent-encoded form data (e.g. `"key=val&key2=val2"`).
@@ -752,6 +1007,16 @@ pub fn curlPostWithStatus(
     headers: []const []const u8,
 ) !HttpResponse {
     return curlPostWithStatusAndTimeout(allocator, url, body, headers, null);
+}
+
+/// Like `curlPostWithStatus`, but keeps `url` out of curl argv via `-K <config>`.
+pub fn curlPostWithStatusSecretUrl(
+    allocator: Allocator,
+    url: []const u8,
+    body: []const u8,
+    headers: []const []const u8,
+) !HttpResponse {
+    return curlPostWithStatusImpl(allocator, url, true, body, headers, null, null);
 }
 
 pub fn curlGetWithStatus(
@@ -783,6 +1048,18 @@ pub fn curlPostWithStatusAndTimeoutAndResolve(
     max_time: ?[]const u8,
     resolve_entry: ?[]const u8,
 ) !HttpResponse {
+    return curlPostWithStatusImpl(allocator, url, false, body, headers, max_time, resolve_entry);
+}
+
+fn curlPostWithStatusImpl(
+    allocator: Allocator,
+    url: []const u8,
+    secret_url: bool,
+    body: []const u8,
+    headers: []const []const u8,
+    max_time: ?[]const u8,
+    resolve_entry: ?[]const u8,
+) !HttpResponse {
     var argv_buf: [48][]const u8 = undefined;
     var argc: usize = 0;
 
@@ -809,9 +1086,16 @@ pub fn curlPostWithStatusAndTimeoutAndResolve(
     argv_buf[argc] = "Content-Type: application/json";
     argc += 1;
 
+    const tail_slots: usize = if (secret_url) 4 else 5;
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    if (secret_url) {
+        try appendCurlSecretConfigArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], &argc, url, null, &config_file);
+    }
+
     var header_file: ?CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 5], &argc, headers, null, &header_file);
+    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], &argc, headers, null, &header_file);
 
     argv_buf[argc] = "--data-binary";
     argc += 1;
@@ -821,8 +1105,10 @@ pub fn curlPostWithStatusAndTimeoutAndResolve(
     argc += 1;
     argv_buf[argc] = "\n%{http_code}";
     argc += 1;
-    argv_buf[argc] = url;
-    argc += 1;
+    if (!secret_url) {
+        argv_buf[argc] = url;
+        argc += 1;
+    }
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdin_behavior = .Pipe;
@@ -1068,6 +1354,16 @@ pub fn curlGetWithStatusAndTimeout(
     return curlGetWithStatusAndTimeoutAndResolve(allocator, url, headers, max_time, null);
 }
 
+/// Like `curlGetWithStatusAndTimeout`, but keeps `url` out of curl argv via `-K <config>`.
+pub fn curlGetWithStatusAndTimeoutSecretUrl(
+    allocator: Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    max_time: ?[]const u8,
+) !HttpResponse {
+    return curlGetWithStatusImpl(allocator, url, true, headers, max_time, null);
+}
+
 pub fn curlGetWithStatusAndTimeoutAndResolve(
     allocator: Allocator,
     url: []const u8,
@@ -1075,33 +1371,68 @@ pub fn curlGetWithStatusAndTimeoutAndResolve(
     max_time: ?[]const u8,
     resolve_entry: ?[]const u8,
 ) !HttpResponse {
+    return curlGetWithStatusImpl(allocator, url, false, headers, max_time, resolve_entry);
+}
+
+fn buildCurlGetWithStatusArgs(
+    allocator: Allocator,
+    url: []const u8,
+    secret_url: bool,
+    headers: []const []const u8,
+    max_time: ?[]const u8,
+    resolve_entry: ?[]const u8,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    header_file: *?CurlHeaderFile,
+    config_file: *?CurlConfigFile,
+) !void {
+    argv_buf[argc.*] = "curl";
+    argc.* += 1;
+    argv_buf[argc.*] = "-s";
+    argc.* += 1;
+
+    if (max_time) |mt| {
+        argv_buf[argc.*] = "--max-time";
+        argc.* += 1;
+        argv_buf[argc.*] = mt;
+        argc.* += 1;
+    }
+
+    appendCurlResolveArgs(argv_buf, argc, resolve_entry);
+
+    const tail_slots: usize = if (secret_url) 2 else 3;
+    if (secret_url) {
+        try appendCurlSecretConfigArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, null, config_file);
+    }
+
+    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, headers, null, header_file);
+
+    argv_buf[argc.*] = "-w";
+    argc.* += 1;
+    argv_buf[argc.*] = "\n%{http_code}";
+    argc.* += 1;
+    if (!secret_url) {
+        argv_buf[argc.*] = url;
+        argc.* += 1;
+    }
+}
+
+fn curlGetWithStatusImpl(
+    allocator: Allocator,
+    url: []const u8,
+    secret_url: bool,
+    headers: []const []const u8,
+    max_time: ?[]const u8,
+    resolve_entry: ?[]const u8,
+) !HttpResponse {
     var argv_buf: [48][]const u8 = undefined;
     var argc: usize = 0;
 
-    argv_buf[argc] = "curl";
-    argc += 1;
-    argv_buf[argc] = "-s";
-    argc += 1;
-
-    if (max_time) |mt| {
-        argv_buf[argc] = "--max-time";
-        argc += 1;
-        argv_buf[argc] = mt;
-        argc += 1;
-    }
-
-    appendCurlResolveArgs(argv_buf[0..], &argc, resolve_entry);
-
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
     var header_file: ?CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], &argc, headers, null, &header_file);
-
-    argv_buf[argc] = "-w";
-    argc += 1;
-    argv_buf[argc] = "\n%{http_code}";
-    argc += 1;
-    argv_buf[argc] = url;
-    argc += 1;
+    try buildCurlGetWithStatusArgs(allocator, url, secret_url, headers, max_time, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file);
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdout_behavior = .Pipe;
@@ -1169,6 +1500,7 @@ pub fn curlPut(allocator: Allocator, url: []const u8, body: []const u8, headers:
         "PUT",
         "Content-Type: application/json",
         url,
+        false,
         body,
         headers,
         null,
@@ -1178,6 +1510,45 @@ pub fn curlPut(allocator: Allocator, url: []const u8, body: []const u8, headers:
     );
 }
 
+fn buildCurlGetWithProxyArgs(
+    allocator: Allocator,
+    url: []const u8,
+    secret_url: bool,
+    headers: []const []const u8,
+    timeout_secs: []const u8,
+    proxy: ?[]const u8,
+    resolve_entry: ?[]const u8,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    header_file: *?CurlHeaderFile,
+    config_file: *?CurlConfigFile,
+) !void {
+    argv_buf[argc.*] = "curl";
+    argc.* += 1;
+    argv_buf[argc.*] = "-sf";
+    argc.* += 1;
+    argv_buf[argc.*] = "--max-time";
+    argc.* += 1;
+    argv_buf[argc.*] = timeout_secs;
+    argc.* += 1;
+
+    if (resolve_entry) |entry| {
+        argv_buf[argc.*] = "--resolve";
+        argc.* += 1;
+        argv_buf[argc.*] = entry;
+        argc.* += 1;
+    }
+
+    const tail_slots: usize = if (secret_url) 0 else 1;
+    try appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, secret_url, proxy, config_file);
+    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, headers, null, header_file);
+
+    if (!secret_url) {
+        argv_buf[argc.*] = url;
+        argc.* += 1;
+    }
+}
+
 /// HTTP GET via curl subprocess with optional proxy.
 ///
 /// `headers` is a slice of header strings (e.g. `"Authorization: Bearer xxx"`).
@@ -1185,6 +1556,7 @@ pub fn curlPut(allocator: Allocator, url: []const u8, body: []const u8, headers:
 fn curlGetWithProxyAndResolve(
     allocator: Allocator,
     url: []const u8,
+    secret_url: bool,
     headers: []const []const u8,
     timeout_secs: []const u8,
     proxy: ?[]const u8,
@@ -1194,35 +1566,11 @@ fn curlGetWithProxyAndResolve(
     var argv_buf: [48][]const u8 = undefined;
     var argc: usize = 0;
 
-    argv_buf[argc] = "curl";
-    argc += 1;
-    argv_buf[argc] = "-sf";
-    argc += 1;
-    argv_buf[argc] = "--max-time";
-    argc += 1;
-    argv_buf[argc] = timeout_secs;
-    argc += 1;
-
-    if (proxy) |p| {
-        argv_buf[argc] = "--proxy";
-        argc += 1;
-        argv_buf[argc] = p;
-        argc += 1;
-    }
-
-    if (resolve_entry) |entry| {
-        argv_buf[argc] = "--resolve";
-        argc += 1;
-        argv_buf[argc] = entry;
-        argc += 1;
-    }
-
     var header_file: ?CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 1], &argc, headers, null, &header_file);
-
-    argv_buf[argc] = url;
-    argc += 1;
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlGetWithProxyArgs(allocator, url, secret_url, headers, timeout_secs, proxy, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file);
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdout_behavior = .Pipe;
@@ -1287,7 +1635,17 @@ pub fn curlGetWithProxy(
     timeout_secs: []const u8,
     proxy: ?[]const u8,
 ) ![]u8 {
-    return curlGetWithProxyAndResolve(allocator, url, headers, timeout_secs, proxy, null, DEFAULT_CURL_GET_MAX_BYTES);
+    return curlGetWithProxyAndResolve(allocator, url, false, headers, timeout_secs, proxy, null, DEFAULT_CURL_GET_MAX_BYTES);
+}
+
+pub fn curlGetWithProxySecretUrl(
+    allocator: Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    timeout_secs: []const u8,
+    proxy: ?[]const u8,
+) ![]u8 {
+    return curlGetWithProxyAndResolve(allocator, url, true, headers, timeout_secs, proxy, null, DEFAULT_CURL_GET_MAX_BYTES);
 }
 
 /// HTTP GET via curl subprocess with a pinned host mapping.
@@ -1300,12 +1658,26 @@ pub fn curlGetWithResolve(
     timeout_secs: []const u8,
     resolve_entry: []const u8,
 ) ![]u8 {
-    return curlGetWithProxyAndResolve(allocator, url, headers, timeout_secs, null, resolve_entry, DEFAULT_CURL_GET_MAX_BYTES);
+    return curlGetWithProxyAndResolve(allocator, url, false, headers, timeout_secs, null, resolve_entry, DEFAULT_CURL_GET_MAX_BYTES);
+}
+
+pub fn curlGetWithResolveSecretUrl(
+    allocator: Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    timeout_secs: []const u8,
+    resolve_entry: []const u8,
+) ![]u8 {
+    return curlGetWithProxyAndResolve(allocator, url, true, headers, timeout_secs, null, resolve_entry, DEFAULT_CURL_GET_MAX_BYTES);
 }
 
 /// HTTP GET via curl subprocess (no proxy).
 pub fn curlGet(allocator: Allocator, url: []const u8, headers: []const []const u8, timeout_secs: []const u8) ![]u8 {
     return curlGetWithProxy(allocator, url, headers, timeout_secs, null);
+}
+
+pub fn curlGetSecretUrl(allocator: Allocator, url: []const u8, headers: []const []const u8, timeout_secs: []const u8) ![]u8 {
+    return curlGetWithProxySecretUrl(allocator, url, headers, timeout_secs, null);
 }
 
 /// HTTP GET via curl subprocess with a caller-provided response size cap.
@@ -1316,7 +1688,17 @@ pub fn curlGetMaxBytes(
     timeout_secs: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    return curlGetWithProxyAndResolve(allocator, url, headers, timeout_secs, null, null, max_bytes);
+    return curlGetWithProxyAndResolve(allocator, url, false, headers, timeout_secs, null, null, max_bytes);
+}
+
+pub fn curlGetMaxBytesSecretUrl(
+    allocator: Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    timeout_secs: []const u8,
+    max_bytes: usize,
+) ![]u8 {
+    return curlGetWithProxyAndResolve(allocator, url, true, headers, timeout_secs, null, null, max_bytes);
 }
 
 /// Read proxy URL from standard environment variables.
@@ -1779,11 +2161,14 @@ test "buildCurlRequestWithProxyArgs keeps Authorization out of argv" {
     var argc: usize = 0;
     var header_file: ?CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", &.{"Authorization: Bearer sk-test-secret"}, null, null, null, null, argv_buf[0..], &argc, &header_file);
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", false, &.{"Authorization: Bearer sk-test-secret"}, null, null, null, null, argv_buf[0..], &argc, &header_file, &config_file);
     for (argv_buf[0..argc]) |arg| {
         try std.testing.expect(std.mem.indexOf(u8, arg, "sk-test-secret") == null);
     }
     try std.testing.expect(header_file != null);
+    try std.testing.expect(config_file == null);
     try std.testing.expectEqualStrings("https://api.example.com/v1/chat", argv_buf[argc - 1]);
 }
 
@@ -1796,18 +2181,291 @@ test "buildCurlRequestWithProxyArgs keeps custom auth header out of argv" {
     var argc: usize = 0;
     var header_file: ?CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", &.{}, "X-Custom-Key: sk-test-secret", null, null, null, argv_buf[0..], &argc, &header_file);
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", false, &.{}, "X-Custom-Key: sk-test-secret", null, null, null, argv_buf[0..], &argc, &header_file, &config_file);
     for (argv_buf[0..argc]) |arg| {
         try std.testing.expect(std.mem.indexOf(u8, arg, "sk-test-secret") == null);
     }
     try std.testing.expect(header_file != null);
+    try std.testing.expect(config_file == null);
+}
+
+// Regression: proxy URLs embedding userinfo must never reach curl argv (visible
+// in `ps`); they go to a private curl config file passed as `-K <path>`.
+test "buildCurlRequestWithProxyArgs keeps proxy userinfo out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [40][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", false, &.{}, null, "http://u:p4ss@proxy:3128", null, null, argv_buf[0..], &argc, &header_file, &config_file);
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "p4ss") == null);
+    }
+    try std.testing.expect(config_file != null);
+    try std.testing.expectEqualStrings("https://api.example.com/v1/chat", argv_buf[argc - 1]);
+}
+
+test "buildCurlRequestWithProxyArgs keeps secret url and proxy userinfo out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [40][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlRequestWithProxyArgs(
+        alloc,
+        "POST",
+        "Content-Type: application/json",
+        "https://api.telegram.org/bot123456:SECRET/sendMessage",
+        true,
+        &.{},
+        null,
+        "http://u:p4ss@proxy:3128",
+        null,
+        null,
+        argv_buf[0..],
+        &argc,
+        &header_file,
+        &config_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "SECRET") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "p4ss") == null);
+    }
+    try std.testing.expect(config_file != null);
+    const content = blk: {
+        const f = try std_compat.fs.openFileAbsolute(config_file.?.path, .{});
+        defer f.close();
+        break :blk try f.readToEndAlloc(alloc, 4096);
+    };
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings(
+        "url = \"https://api.telegram.org/bot123456:SECRET/sendMessage\"\nproxy = \"http://u:p4ss@proxy:3128\"\n",
+        content,
+    );
+}
+
+test "appendCurlSecretConfigArgs writes quoted escaped config lines and -K arg" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+
+    try appendCurlSecretConfigArgs(
+        alloc,
+        argv_buf[0..],
+        &argc,
+        "https://example.com/path?a=\"1\"&b=c\\d",
+        "http://u:p\"\\s@proxy:3128",
+        &config_file,
+    );
+
+    try std.testing.expect(config_file != null);
+    try std.testing.expectEqual(@as(usize, 2), argc);
+    try std.testing.expectEqualStrings("-K", argv_buf[0]);
+    try std.testing.expectEqualStrings(config_file.?.arg, argv_buf[1]);
+    try std.testing.expect(!std.mem.startsWith(u8, argv_buf[1], "@"));
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "example.com") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "proxy:3128") == null);
+    }
+
+    const content = blk: {
+        const f = try std_compat.fs.openFileAbsolute(config_file.?.path, .{});
+        defer f.close();
+        break :blk try f.readToEndAlloc(alloc, 4096);
+    };
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings(
+        "url = \"https://example.com/path?a=\\\"1\\\"&b=c\\\\d\"\nproxy = \"http://u:p\\\"\\\\s@proxy:3128\"\n",
+        content,
+    );
+}
+
+test "appendCurlSecretConfigArgs creates no file when url and proxy are null" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [4][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try appendCurlSecretConfigArgs(alloc, argv_buf[0..], &argc, null, null, &config_file);
+    try std.testing.expect(config_file == null);
+    try std.testing.expectEqual(@as(usize, 0), argc);
+}
+
+test "appendCurlSecretConfigArgs rejects CR/LF in url and proxy" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [4][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try std.testing.expectError(error.InvalidUrl, appendCurlSecretConfigArgs(alloc, argv_buf[0..], &argc, "https://example.com/\r\nproxy = \"evil\"", null, &config_file));
+    try std.testing.expect(config_file == null);
+    try std.testing.expectError(error.InvalidUrl, appendCurlSecretConfigArgs(alloc, argv_buf[0..], &argc, "https://example.com/\n", null, &config_file));
+    try std.testing.expectError(error.InvalidProxy, appendCurlSecretConfigArgs(alloc, argv_buf[0..], &argc, null, "http://u:p@proxy:3128\r", &config_file));
+    try std.testing.expect(config_file == null);
+    try std.testing.expectEqual(@as(usize, 0), argc);
+}
+
+test "appendCurlSecretConfigArgs enforces argv capacity" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [1][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try std.testing.expectError(error.ArgvBufferTooSmall, appendCurlSecretConfigArgs(alloc, argv_buf[0..], &argc, "https://example.com/secret", null, &config_file));
+    try std.testing.expect(config_file == null);
+}
+
+test "CurlConfigFile deinit deletes the config file" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [4][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?CurlConfigFile = null;
+    try appendCurlSecretConfigArgs(alloc, argv_buf[0..], &argc, "https://example.com/?key=secret", null, &config_file);
+    try std.testing.expect(config_file != null);
+    const path_copy = try alloc.dupe(u8, config_file.?.path);
+    defer alloc.free(path_copy);
+    try std_compat.fs.accessAbsolute(path_copy, .{});
+    config_file.?.deinit();
+    config_file = null;
+    try std.testing.expectError(error.FileNotFound, std_compat.fs.accessAbsolute(path_copy, .{}));
+}
+
+test "appendCurlSecretConfigArgs config file has mode 0600 on POSIX" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var argv_buf: [4][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try appendCurlSecretConfigArgs(alloc, argv_buf[0..], &argc, "https://example.com/?key=secret", null, &config_file);
+    try std.testing.expect(config_file != null);
+    const f = try std_compat.fs.openFileAbsolute(config_file.?.path, .{});
+    defer f.close();
+    const st = try f.stat();
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, st.mode) & 0o777);
+}
+
+test "appendCurlUrlAndProxyArgs keeps plain proxy in argv without config file" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [8][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try appendCurlUrlAndProxyArgs(alloc, argv_buf[0..], &argc, "https://api.example.com/v1/chat", false, "http://proxy:3128", &config_file);
+    try std.testing.expect(config_file == null);
+    try std.testing.expectEqual(@as(usize, 2), argc);
+    try std.testing.expectEqualStrings("--proxy", argv_buf[0]);
+    try std.testing.expectEqualStrings("http://proxy:3128", argv_buf[1]);
+}
+
+test "urlMayCarrySecret detects credential URLs and spares public URLs" {
+    try std.testing.expect(urlMayCarrySecret("https://user:pass@example.com/path"));
+    try std.testing.expect(urlMayCarrySecret("https://api.telegram.org/bot123:ABC/sendMessage"));
+    try std.testing.expect(urlMayCarrySecret("https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=AIza123"));
+    try std.testing.expect(urlMayCarrySecret("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc"));
+    try std.testing.expect(urlMayCarrySecret("https://api.weixin.qq.com/cgi-bin/message/custom/send?access_token=tok"));
+    try std.testing.expect(urlMayCarrySecret("https://discord.com/api/webhooks/12345/abcdef"));
+    try std.testing.expect(urlMayCarrySecret("https://hooks.slack.com/services/T00/B00/XXX"));
+
+    const added_params = [_][]const u8{
+        "api-key",
+        "auth-token",
+        "session-token",
+        "client_secret",
+        "hm",
+        "sign",
+        "x-amz-credential",
+        "x-amz-security-token",
+    };
+    for (added_params) |param| {
+        var q_buf: [128]u8 = undefined;
+        const q_url = try std.fmt.bufPrint(&q_buf, "https://example.com/asset?{s}=secret123", .{param});
+        try std.testing.expect(urlMayCarrySecret(q_url));
+
+        var amp_buf: [128]u8 = undefined;
+        const amp_url = try std.fmt.bufPrint(&amp_buf, "https://example.com/asset?foo=1&{s}=secret123", .{param});
+        try std.testing.expect(urlMayCarrySecret(amp_url));
+    }
+
+    try std.testing.expect(!urlMayCarrySecret("https://api.example.com/v1/chat"));
+    try std.testing.expect(!urlMayCarrySecret("https://example.com/search?q=hello+world"));
+}
+
+test "buildCurlGetWithStatusArgs keeps secret url out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [48][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+
+    try buildCurlGetWithStatusArgs(
+        alloc,
+        "https://cdn.example.com/skill.md?sign=SECRET_SIG",
+        true,
+        &.{},
+        "20",
+        null,
+        argv_buf[0..],
+        &argc,
+        &header_file,
+        &config_file,
+    );
+
+    try std.testing.expect(config_file != null);
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "SECRET_SIG") == null);
+    }
+}
+
+test "curl reads the url written by appendCurlSecretConfigArgs on Linux" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+
+    // A file:// URL needs no network. The quote and backslash in the name
+    // make curl itself confirm that the config line is escaped correctly.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(alloc, ".");
+    defer alloc.free(dir_path);
+    const file_path = try std_compat.fs.path.join(alloc, &.{ dir_path, "a\"b\\c.txt" });
+    defer alloc.free(file_path);
+    {
+        const file = try std_compat.fs.createFileAbsolute(file_path, .{});
+        defer file.close();
+        try file.writeAll("served from config url");
+    }
+    const url = try std.fmt.allocPrint(alloc, "file://{s}", .{file_path});
+    defer alloc.free(url);
+
+    var argv_buf: [6][]const u8 = undefined;
+    argv_buf[0] = "curl";
+    argv_buf[1] = "-s";
+    var argc: usize = 2;
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try appendCurlSecretConfigArgs(alloc, argv_buf[0..], &argc, url, null, &config_file);
+
+    const result = try std_compat.process.Child.run(.{ .allocator = alloc, .argv = argv_buf[0..argc] });
+    defer alloc.free(result.stdout);
+    defer alloc.free(result.stderr);
+    try std.testing.expectEqualStrings("served from config url", result.stdout);
 }
 
 // Regression (round 2 item 2): tail args after the headers must be
 // reserved, so a builder that would fill the buffer exactly with headers
 // returns error.ArgvBufferTooSmall instead of writing past the end.
-// Base args with every option set: curl -s -X POST -H <ct> (6) + proxy (2)
-// + resolve (2) + max-time (2) = 12; 14 header pairs = 28 -> 12+28 = 40
+// Base args with every option set: curl -s -X POST -H <ct> (6) + resolve (2)
+// + max-time (2) + proxy (2) = 12; 14 header pairs = 28 -> 12+28 = 40
 // fills a [40] buffer exactly, leaving no room for the 3 tail args.
 test "buildCurlRequestWithProxyArgs reserves tail slots after headers" {
     const alloc = std.testing.allocator;
@@ -1815,13 +2473,15 @@ test "buildCurlRequestWithProxyArgs reserves tail slots after headers" {
     var argc: usize = 0;
     var header_file: ?CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
+    var config_file: ?CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
     const headers = [_][]const u8{
         "X-A: 1", "X-B: 2", "X-C: 3",  "X-D: 4",  "X-E: 5",  "X-F: 6",  "X-G: 7",
         "X-H: 8", "X-I: 9", "X-J: 10", "X-K: 11", "X-L: 12", "X-M: 13", "X-N: 14",
     };
     try std.testing.expectError(
         error.ArgvBufferTooSmall,
-        buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", &headers, null, "socks5://127.0.0.1:1080", "30", "example.com:443:127.0.0.1", argv_buf[0..], &argc, &header_file),
+        buildCurlRequestWithProxyArgs(alloc, "POST", "Content-Type: application/json", "https://api.example.com/v1/chat", false, &headers, null, "socks5://127.0.0.1:1080", "30", "example.com:443:127.0.0.1", argv_buf[0..], &argc, &header_file, &config_file),
     );
 }
 

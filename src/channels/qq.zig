@@ -163,7 +163,7 @@ fn downloadImageAttachmentToLocal(
         break :blk header_buf[0..1];
     } else &.{};
 
-    const image_bytes = root.http_util.curlGet(allocator, image_url, headers, "30") catch {
+    const image_bytes = root.http_util.curlGetSecretUrl(allocator, image_url, headers, "30") catch {
         return null;
     };
     defer allocator.free(image_bytes);

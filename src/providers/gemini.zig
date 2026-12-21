@@ -758,6 +758,65 @@ pub const GeminiProvider = struct {
         return try allocator.dupe(u8, text.string);
     }
 
+    fn buildCurlStreamGeminiArgs(
+        allocator: std.mem.Allocator,
+        url: []const u8,
+        secret_url: bool,
+        headers: []const []const u8,
+        timeout_str: ?[]const u8,
+        fail_fast_arg: []const u8,
+        proxy: ?[]const u8,
+        resolve_entry: ?[]const u8,
+        argv_buf: [][]const u8,
+        argc: *usize,
+        header_file: *?http_util.CurlHeaderFile,
+        config_file: *?http_util.CurlConfigFile,
+    ) !void {
+        argv_buf[argc.*] = "curl";
+        argc.* += 1;
+        argv_buf[argc.*] = "-s";
+        argc.* += 1;
+        argv_buf[argc.*] = "--no-buffer";
+        argc.* += 1;
+        argv_buf[argc.*] = fail_fast_arg;
+        argc.* += 1;
+
+        if (timeout_str) |ts| {
+            argv_buf[argc.*] = "--max-time";
+            argc.* += 1;
+            argv_buf[argc.*] = ts;
+            argc.* += 1;
+        }
+
+        // Match the generic SSE helper: if the stream goes idle for 60 seconds,
+        // let curl fail fast instead of waiting for the full --max-time budget.
+        sse.appendCurlStallDetectionArgs(argv_buf, argc);
+
+        argv_buf[argc.*] = "-X";
+        argc.* += 1;
+        argv_buf[argc.*] = "POST";
+        argc.* += 1;
+        argv_buf[argc.*] = "-H";
+        argc.* += 1;
+        argv_buf[argc.*] = "Content-Type: application/json";
+        argc.* += 1;
+
+        http_util.appendCurlResolveArgs(argv_buf, argc, resolve_entry);
+
+        const tail_slots: usize = if (secret_url) 2 else 3;
+        try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, secret_url, proxy, config_file);
+        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, headers, null, header_file);
+
+        argv_buf[argc.*] = "--data-binary";
+        argc.* += 1;
+        argv_buf[argc.*] = "@-";
+        argc.* += 1;
+        if (!secret_url) {
+            argv_buf[argc.*] = url;
+            argc.* += 1;
+        }
+    }
+
     /// Run curl in SSE streaming mode for Gemini and parse output line by line.
     ///
     /// Spawns `curl -s --no-buffer` with the strongest supported fail-fast
@@ -774,66 +833,41 @@ pub const GeminiProvider = struct {
         callback: root.StreamCallback,
         ctx: *anyopaque,
     ) !root.StreamChatResult {
+        return curlStreamGeminiInternal(allocator, url, false, body, headers, timeout_secs, callback, ctx);
+    }
+
+    fn curlStreamGeminiInternal(
+        allocator: std.mem.Allocator,
+        url: []const u8,
+        secret_url: bool,
+        body: []const u8,
+        headers: []const []const u8,
+        timeout_secs: u64,
+        callback: root.StreamCallback,
+        ctx: *anyopaque,
+    ) !root.StreamChatResult {
         // Build argv on stack (max 36 args)
         var argv_buf: [36][]const u8 = undefined;
         var argc: usize = 0;
 
-        argv_buf[argc] = "curl";
-        argc += 1;
-        argv_buf[argc] = "-s";
-        argc += 1;
-        argv_buf[argc] = "--no-buffer";
-        argc += 1;
-        argv_buf[argc] = sse.curlFailFastArg(allocator);
-        argc += 1;
-
         var timeout_buf: [32]u8 = undefined;
-        if (timeout_secs > 0) {
-            const timeout_str = std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_secs}) catch return error.GeminiApiError;
-            argv_buf[argc] = "--max-time";
-            argc += 1;
-            argv_buf[argc] = timeout_str;
-            argc += 1;
-        }
-
-        // Match the generic SSE helper: if the stream goes idle for 60 seconds,
-        // let curl fail fast instead of waiting for the full --max-time budget.
-        sse.appendCurlStallDetectionArgs(argv_buf[0..], &argc);
-
-        argv_buf[argc] = "-X";
-        argc += 1;
-        argv_buf[argc] = "POST";
-        argc += 1;
-        argv_buf[argc] = "-H";
-        argc += 1;
-        argv_buf[argc] = "Content-Type: application/json";
-        argc += 1;
+        const timeout_str: ?[]const u8 = if (timeout_secs > 0)
+            std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_secs}) catch return error.GeminiApiError
+        else
+            null;
 
         // Add proxy from environment if set
         const proxy = http_util.getProxyFromEnv(allocator) catch null;
         defer if (proxy) |p| allocator.free(p);
 
-        if (proxy) |p| {
-            argv_buf[argc] = "--proxy";
-            argc += 1;
-            argv_buf[argc] = p;
-            argc += 1;
-        }
-
         const resolve_entry = try http_util.buildSafeResolveEntryForRemoteUrl(allocator, url);
         defer if (resolve_entry) |entry| allocator.free(entry);
-        http_util.appendCurlResolveArgs(argv_buf[0..], &argc, resolve_entry);
 
         var header_file: ?http_util.CurlHeaderFile = null;
         defer if (header_file) |*f| f.deinit();
-        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], &argc, headers, null, &header_file);
-
-        argv_buf[argc] = "--data-binary";
-        argc += 1;
-        argv_buf[argc] = "@-";
-        argc += 1;
-        argv_buf[argc] = url;
-        argc += 1;
+        var config_file: ?http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        try buildCurlStreamGeminiArgs(allocator, url, secret_url, headers, timeout_str, sse.curlFailFastArg(allocator), proxy, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file);
 
         var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
         child.stdin_behavior = .Pipe;
@@ -1006,7 +1040,7 @@ pub const GeminiProvider = struct {
         defer allocator.free(body);
 
         const resp_body = if (auth.isApiKey())
-            root.curlPostTimed(allocator, url, body, &.{}, 0) catch |err| return root.preserveCurlTransportError(err, error.GeminiApiError)
+            root.curlPostTimedSecretUrl(allocator, url, body, &.{}, 0) catch |err| return root.preserveCurlTransportError(err, error.GeminiApiError)
         else blk: {
             var auth_hdr_buf: [512]u8 = undefined;
             const auth_hdr = std.fmt.bufPrint(&auth_hdr_buf, "Authorization: Bearer {s}", .{auth.credential()}) catch return error.GeminiApiError;
@@ -1034,7 +1068,7 @@ pub const GeminiProvider = struct {
         defer allocator.free(body);
 
         const resp_body = if (auth.isApiKey())
-            root.curlPostTimed(allocator, url, body, &.{}, request.timeout_secs) catch |err| return root.preserveCurlTransportError(err, error.GeminiApiError)
+            root.curlPostTimedSecretUrl(allocator, url, body, &.{}, request.timeout_secs) catch |err| return root.preserveCurlTransportError(err, error.GeminiApiError)
         else blk: {
             var auth_hdr_buf: [512]u8 = undefined;
             const auth_hdr = std.fmt.bufPrint(&auth_hdr_buf, "Authorization: Bearer {s}", .{auth.credential()}) catch return error.GeminiApiError;
@@ -1094,12 +1128,12 @@ pub const GeminiProvider = struct {
         defer allocator.free(body);
 
         const stream_result = if (auth.isApiKey())
-            curlStreamGemini(allocator, url, body, &.{}, request.timeout_secs, callback, callback_ctx)
+            curlStreamGeminiInternal(allocator, url, true, body, &.{}, request.timeout_secs, callback, callback_ctx)
         else blk: {
             var auth_hdr_buf: [512]u8 = undefined;
             const auth_hdr = std.fmt.bufPrint(&auth_hdr_buf, "Authorization: Bearer {s}", .{auth.credential()}) catch return error.GeminiApiError;
             const headers = [_][]const u8{auth_hdr};
-            break :blk curlStreamGemini(allocator, url, body, &headers, request.timeout_secs, callback, callback_ctx);
+            break :blk curlStreamGeminiInternal(allocator, url, false, body, &headers, request.timeout_secs, callback, callback_ctx);
         };
 
         return stream_result catch |err| {
@@ -2012,4 +2046,34 @@ test "writeCredentialsJson escapes token strings" {
     const obj = parsed.value.object;
     try std.testing.expectEqualStrings(access_token, obj.get("access_token").?.string);
     try std.testing.expectEqualStrings(refresh_token, obj.get("refresh_token").?.string);
+}
+
+test "buildCurlStreamGeminiArgs keeps api key url and proxy userinfo out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [36][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+
+    try GeminiProvider.buildCurlStreamGeminiArgs(
+        alloc,
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini:streamGenerateContent?key=SECRET_KEY&alt=sse",
+        true,
+        &.{},
+        "30",
+        "-f",
+        "http://u:p4ss@proxy:3128",
+        null,
+        argv_buf[0..],
+        &argc,
+        &header_file,
+        &config_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "SECRET_KEY") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "p4ss") == null);
+    }
+    try std.testing.expect(config_file != null);
 }

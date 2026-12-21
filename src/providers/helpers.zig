@@ -502,13 +502,23 @@ pub fn convertToolsResponses(buf: *std.ArrayListUnmanaged(u8), allocator: std.me
 /// HTTP POST with optional LLM timeout (seconds). 0 = no limit.
 /// Automatically reads proxy from HTTPS_PROXY, HTTP_PROXY, or ALL_PROXY environment variables.
 pub fn curlPostTimed(allocator: std.mem.Allocator, url: []const u8, body: []const u8, headers: []const []const u8, timeout_secs: u64) ![]u8 {
-    return curlPostTimedWithAuth(allocator, url, body, headers, timeout_secs, null);
+    return curlPostTimedInternal(allocator, url, false, body, headers, timeout_secs, null);
+}
+
+/// Like `curlPostTimed`, but routes `url` through `-K <config>` so URL-embedded
+/// credentials (e.g. `?key=...`) never appear in curl argv.
+pub fn curlPostTimedSecretUrl(allocator: std.mem.Allocator, url: []const u8, body: []const u8, headers: []const []const u8, timeout_secs: u64) ![]u8 {
+    return curlPostTimedInternal(allocator, url, true, body, headers, timeout_secs, null);
 }
 
 /// Like `curlPostTimed`, but `auth_header` (a full `Name: value` auth
 /// header) is always treated as a secret and kept out of argv via the
 /// private header file, whatever its name.
 pub fn curlPostTimedWithAuth(allocator: std.mem.Allocator, url: []const u8, body: []const u8, headers: []const []const u8, timeout_secs: u64, auth_header: ?[]const u8) ![]u8 {
+    return curlPostTimedInternal(allocator, url, false, body, headers, timeout_secs, auth_header);
+}
+
+fn curlPostTimedInternal(allocator: std.mem.Allocator, url: []const u8, secret_url: bool, body: []const u8, headers: []const []const u8, timeout_secs: u64, auth_header: ?[]const u8) ![]u8 {
     const proxy = http_util.getProxyFromEnv(allocator) catch null;
     defer if (proxy) |p| allocator.free(p);
     const resolve_entry = http_util.buildSafeResolveEntryForRemoteUrl(allocator, url) catch |err| switch (err) {
@@ -517,13 +527,16 @@ pub fn curlPostTimedWithAuth(allocator: std.mem.Allocator, url: []const u8, body
     };
     defer if (resolve_entry) |entry| allocator.free(entry);
 
-    if (timeout_secs > 0) {
-        var timeout_buf: [32]u8 = undefined;
-        const timeout_str = std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_secs}) catch
-            return http_util.curlPostWithProxyAndResolveWithAuth(allocator, url, body, headers, auth_header, proxy, null, resolve_entry);
-        return http_util.curlPostWithProxyAndResolveWithAuth(allocator, url, body, headers, auth_header, proxy, timeout_str, resolve_entry);
+    var timeout_buf: [32]u8 = undefined;
+    const timeout_str: ?[]const u8 = if (timeout_secs > 0)
+        std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_secs}) catch null
+    else
+        null;
+
+    if (secret_url) {
+        return http_util.curlPostWithProxyAndResolveWithAuthSecretUrl(allocator, url, body, headers, auth_header, proxy, timeout_str, resolve_entry);
     }
-    return http_util.curlPostWithProxyAndResolveWithAuth(allocator, url, body, headers, auth_header, proxy, null, resolve_entry);
+    return http_util.curlPostWithProxyAndResolveWithAuth(allocator, url, body, headers, auth_header, proxy, timeout_str, resolve_entry);
 }
 
 /// HTTP POST (application/x-www-form-urlencoded) with optional timeout.

@@ -323,7 +323,7 @@ fn probeTelegram(
     var timeout_buf: [32]u8 = undefined;
     const timeout = timeoutString(&timeout_buf, timeout_secs);
 
-    const resp = http_util.curlPostWithProxy(allocator, url, "{}", &.{}, proxy, timeout) catch |err| {
+    const resp = http_util.curlPostWithProxySecretUrl(allocator, url, "{}", &.{}, proxy, timeout) catch |err| {
         return fail(channel, account, classifyProbeError(err));
     };
     defer allocator.free(resp);

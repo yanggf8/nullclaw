@@ -584,7 +584,7 @@ fn download_bytes_to_local(
     if (comptime builtin.is_test) return null;
     if (!std.mem.startsWith(u8, source_url, "https://")) return null;
 
-    const bytes = http_util.curlGetMaxBytes(allocator, source_url, &.{}, "30", ATTACHMENT_MAX_BYTES) catch return null;
+    const bytes = http_util.curlGetMaxBytesSecretUrl(allocator, source_url, &.{}, "30", ATTACHMENT_MAX_BYTES) catch return null;
     defer allocator.free(bytes);
     if (bytes.len == 0 or bytes.len > ATTACHMENT_MAX_BYTES) return null;
 
@@ -1054,7 +1054,7 @@ pub const DingTalkChannel = struct {
 
         if (comptime builtin.is_test) return;
 
-        const resp = http_util.curlPostWithStatus(self.allocator, target.webhook_url, body, &.{}) catch return error.DingTalkApiError;
+        const resp = http_util.curlPostWithStatusSecretUrl(self.allocator, target.webhook_url, body, &.{}) catch return error.DingTalkApiError;
         defer self.allocator.free(resp.body);
         if (!status_code_is_success(resp.status_code)) return error.DingTalkApiError;
     }

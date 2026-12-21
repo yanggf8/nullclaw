@@ -380,7 +380,7 @@ fn getFilePath(allocator: std.mem.Allocator, bot_token: []const u8, file_id: []c
     try json_util.appendJsonString(&body_list, allocator, file_id);
     try body_list.appendSlice(allocator, "}");
 
-    const resp = try http_util.curlPost(allocator, url, body_list.items, &.{});
+    const resp = try http_util.curlPostSecretUrl(allocator, url, body_list.items, &.{});
     defer allocator.free(resp);
 
     // Parse response
@@ -401,7 +401,7 @@ fn downloadTelegramFile(allocator: std.mem.Allocator, bot_token: []const u8, tg_
     try url_writer.print("https://api.telegram.org/file/bot{s}/{s}", .{ bot_token, tg_file_path });
     const url = url_writer.buffered();
 
-    const data = try http_util.curlGet(allocator, url, &.{}, "30");
+    const data = try http_util.curlGetSecretUrl(allocator, url, &.{}, "30");
     defer allocator.free(data);
 
     // Save to temp file (platform-aware temp dir)

@@ -2792,6 +2792,33 @@ pub fn processIncomingMessage(allocator: std.mem.Allocator, message: []const u8)
     return try allocator.dupe(u8, "No response from agent");
 }
 
+fn buildSendTelegramReplyArgs(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    body: []const u8,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    config_file: *?http_util.CurlConfigFile,
+) !void {
+    argv_buf[argc.*] = "curl";
+    argc.* += 1;
+    argv_buf[argc.*] = "-s";
+    argc.* += 1;
+    argv_buf[argc.*] = "-X";
+    argc.* += 1;
+    argv_buf[argc.*] = "POST";
+    argc.* += 1;
+    argv_buf[argc.*] = "-H";
+    argc.* += 1;
+    argv_buf[argc.*] = "Content-Type: application/json";
+    argc.* += 1;
+    argv_buf[argc.*] = "-d";
+    argc.* += 1;
+    argv_buf[argc.*] = body;
+    argc.* += 1;
+    try http_util.appendCurlSecretConfigArgs(allocator, argv_buf, argc, url, null, config_file);
+}
+
 /// Send a reply to a Telegram chat using the Bot API.
 pub fn sendTelegramReply(
     allocator: std.mem.Allocator,
@@ -2829,14 +2856,13 @@ pub fn sendTelegramReply(
 
     const body = body_buf.items;
 
-    var curl_child = std_compat.process.Child.init(
-        &[_][]const u8{
-            "curl", "-s",                             "-X", "POST",
-            "-H",   "Content-Type: application/json", "-d", body,
-            url,
-        },
-        allocator,
-    );
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    var argv_buf: [12][]const u8 = undefined;
+    var argc: usize = 0;
+    try buildSendTelegramReplyArgs(allocator, url, body, argv_buf[0..], &argc, &config_file);
+
+    var curl_child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     curl_child.stdout_behavior = .Pipe;
     curl_child.stderr_behavior = .Pipe;
 
@@ -14835,4 +14861,25 @@ test "/cron/run is registered in route table" {
     const desc = findCronRouteDescriptor("/cron/run");
     try std.testing.expect(desc != null);
     try std.testing.expectEqualStrings("POST", desc.?.method);
+}
+
+test "buildSendTelegramReplyArgs keeps bot token url out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [12][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+
+    try buildSendTelegramReplyArgs(
+        alloc,
+        "https://api.telegram.org/bot123456:SECRET/sendMessage",
+        "{\"chat_id\":1,\"text\":\"hi\"}",
+        argv_buf[0..],
+        &argc,
+        &config_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "SECRET") == null);
+    }
+    try std.testing.expect(config_file != null);
 }

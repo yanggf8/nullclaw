@@ -797,7 +797,7 @@ pub const DiscordChannel = struct {
         const owned_body = body catch return;
         defer self.allocator.free(owned_body);
 
-        const resp = root.http_util.curlPost(self.allocator, url, owned_body, &.{}) catch return;
+        const resp = root.http_util.curlPostSecretUrl(self.allocator, url, owned_body, &.{}) catch return;
         self.allocator.free(resp);
     }
 
@@ -1385,8 +1385,8 @@ pub const DiscordChannel = struct {
                             if (url_val == .string) {
                                 const attach_url = url_val.string;
 
-                                // Download it
-                                if (root.http_util.curlGet(self.allocator, attach_url, &.{}, "30")) |img_data| {
+                                // Download it (Discord CDN URLs carry signed query params such as ?ex=...&is=...&hm=...)
+                                if (root.http_util.curlGetSecretUrl(self.allocator, attach_url, &.{}, "30")) |img_data| {
                                     defer self.allocator.free(img_data);
 
                                     // Make temp file

@@ -1431,7 +1431,7 @@ fn installSkillsFromWellKnownIndex(
             return error.NotSupported;
         }
 
-        const artifact_bytes = http_util.curlGetMaxBytes(allocator, resolved_url, &.{}, "20", WEB_SKILL_ARTIFACT_MAX_BYTES) catch |err| switch (err) {
+        const artifact_bytes = http_util.curlGetMaxBytesSecretUrl(allocator, resolved_url, &.{}, "20", WEB_SKILL_ARTIFACT_MAX_BYTES) catch |err| switch (err) {
             error.CurlDnsError, error.CurlConnectError, error.CurlTimeout, error.CurlTlsError, error.CurlFailed, error.CurlReadError, error.CurlWaitError => {
                 const msg = try std.fmt.allocPrint(allocator, "failed to fetch web skill artifact for '{s}'", .{entry.name});
                 defer allocator.free(msg);
@@ -2489,7 +2489,7 @@ fn installSkillFromWellKnownUrl(
     defer if (installed_name) |name| allocator.free(name);
 
     const timeout = "20";
-    const manifest_resp = http_util.curlGetWithStatusAndTimeout(allocator, manifest_url, &.{}, timeout) catch null;
+    const manifest_resp = http_util.curlGetWithStatusAndTimeoutSecretUrl(allocator, manifest_url, &.{}, timeout) catch null;
     if (manifest_resp) |resp| {
         defer allocator.free(resp.body);
         if (resp.status_code >= 200 and resp.status_code < 300) {
@@ -2514,7 +2514,7 @@ fn installSkillFromWellKnownUrl(
     }
 
     for (urls) |candidate_url| {
-        const resp = http_util.curlGetWithStatusAndTimeout(allocator, candidate_url, &.{}, timeout) catch |err| switch (err) {
+        const resp = http_util.curlGetWithStatusAndTimeoutSecretUrl(allocator, candidate_url, &.{}, timeout) catch |err| switch (err) {
             error.CurlDnsError, error.CurlConnectError, error.CurlTimeout, error.CurlTlsError, error.CurlFailed, error.CurlReadError, error.CurlWaitError => {
                 setInstallErrorDetail(allocator, detail_out, "failed to fetch skill from web source");
                 return err;

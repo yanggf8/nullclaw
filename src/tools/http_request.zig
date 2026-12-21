@@ -230,6 +230,88 @@ fn buildCurlResolveEntry(
     return std.fmt.allocPrint(allocator, "{s}:{d}:{s}", .{ host_for_resolve, port, connect_target });
 }
 
+fn buildCurlRequestArgs(
+    allocator: std.mem.Allocator,
+    method: []const u8,
+    url: []const u8,
+    timeout_str: []const u8,
+    resolve_entry: ?[]const u8,
+    header_lines: []const []const u8,
+    has_body: bool,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    header_file: *?http_util.CurlHeaderFile,
+    config_file: *?http_util.CurlConfigFile,
+) !void {
+    const secret_url = http_util.urlMayCarrySecret(url);
+    const reserved_tail_args: usize = (if (has_body) @as(usize, 4) else @as(usize, 2)) +
+        (if (secret_url) @as(usize, 0) else @as(usize, 1));
+
+    argv_buf[argc.*] = "curl";
+    argc.* += 1;
+    argv_buf[argc.*] = "-sS";
+    argc.* += 1;
+    argv_buf[argc.*] = "-X";
+    argc.* += 1;
+    argv_buf[argc.*] = method;
+    argc.* += 1;
+    argv_buf[argc.*] = "--max-time";
+    argc.* += 1;
+    argv_buf[argc.*] = timeout_str;
+    argc.* += 1;
+
+    if (resolve_entry) |entry| {
+        argv_buf[argc.*] = "--resolve";
+        argc.* += 1;
+        argv_buf[argc.*] = entry;
+        argc.* += 1;
+    }
+
+    if (secret_url) {
+        http_util.appendCurlSecretConfigArgs(allocator, argv_buf[0 .. argv_buf.len - reserved_tail_args], argc, url, null, config_file) catch |err| switch (err) {
+            error.ArgvBufferTooSmall => return error.CurlArgsOverflow,
+            else => return err,
+        };
+    }
+
+    // Route headers through the private-file helper (credentials must not
+    // reach argv), reserving room for trailing args (-w "<code>", optional
+    // <url>, and optional --data-binary @-) by capping the visible argv slice.
+    // On overflow the helper has appended nothing, so retry with fewer
+    // headers — the previous break-on-full truncation semantics.
+    var used_headers = header_lines;
+    while (true) {
+        http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - reserved_tail_args], argc, used_headers, null, header_file) catch |err| switch (err) {
+            error.ArgvBufferTooSmall => {
+                if (used_headers.len == 0) return error.CurlArgsOverflow;
+                used_headers = used_headers[0 .. used_headers.len - 1];
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
+
+    if (has_body) {
+        if (argc.* + reserved_tail_args > argv_buf.len) return error.CurlArgsOverflow;
+        argv_buf[argc.*] = "--data-binary";
+        argc.* += 1;
+        argv_buf[argc.*] = "@-";
+        argc.* += 1;
+    } else if (argc.* + reserved_tail_args > argv_buf.len) {
+        return error.CurlArgsOverflow;
+    }
+
+    argv_buf[argc.*] = "-w";
+    argc.* += 1;
+    argv_buf[argc.*] = "\n%{http_code}";
+    argc.* += 1;
+    if (!secret_url) {
+        argv_buf[argc.*] = url;
+        argc.* += 1;
+    }
+}
+
 fn runCurlRequestWithStatus(
     allocator: std.mem.Allocator,
     method: []const u8,
@@ -247,31 +329,14 @@ fn runCurlRequestWithStatus(
 
     var argv_buf: [64][]const u8 = undefined;
     var argc: usize = 0;
-    const reserved_tail_args: usize = if (body != null) 5 else 3;
 
-    argv_buf[argc] = "curl";
-    argc += 1;
-    argv_buf[argc] = "-sS";
-    argc += 1;
-    argv_buf[argc] = "-X";
-    argc += 1;
-    argv_buf[argc] = method;
-    argc += 1;
-    argv_buf[argc] = "--max-time";
-    argc += 1;
     var timeout_buf: [20]u8 = undefined;
     const timeout_str = try std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_secs});
-    argv_buf[argc] = timeout_str;
-    argc += 1;
 
     var resolve_entry: ?[]u8 = null;
     defer if (resolve_entry) |entry| allocator.free(entry);
     if (shouldUsePinnedResolve(host, connect_host)) {
         resolve_entry = try buildCurlResolveEntry(allocator, host, resolved_port, connect_host);
-        argv_buf[argc] = "--resolve";
-        argc += 1;
-        argv_buf[argc] = resolve_entry.?;
-        argc += 1;
     }
 
     var header_lines: std.ArrayListUnmanaged([]u8) = .empty;
@@ -285,41 +350,23 @@ fn runCurlRequestWithStatus(
         try header_lines.append(allocator, line);
     }
 
-    // Route headers through the private-file helper (credentials must not
-    // reach argv), reserving room for trailing args (-w "<code>" <url> and
-    // optional --data-binary @-) by capping the visible argv slice. On
-    // overflow the helper has appended nothing, so retry with fewer
-    // headers — the previous break-on-full truncation semantics.
     var header_file: ?http_util.CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    var used_headers = header_lines.items;
-    retry_headers: while (true) {
-        http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - reserved_tail_args], &argc, used_headers, null, &header_file) catch |err| switch (err) {
-            error.ArgvBufferTooSmall => {
-                if (used_headers.len == 0) return error.CurlArgsOverflow;
-                used_headers = used_headers[0 .. used_headers.len - 1];
-                continue :retry_headers;
-            },
-            else => return err,
-        };
-        break;
-    }
-
-    if (body != null) {
-        if (argc + 2 + 3 > argv_buf.len) return error.CurlArgsOverflow;
-        argv_buf[argc] = "--data-binary";
-        argc += 1;
-        argv_buf[argc] = "@-";
-        argc += 1;
-    }
-
-    if (argc + 3 > argv_buf.len) return error.CurlArgsOverflow;
-    argv_buf[argc] = "-w";
-    argc += 1;
-    argv_buf[argc] = "\n%{http_code}";
-    argc += 1;
-    argv_buf[argc] = url;
-    argc += 1;
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlRequestArgs(
+        allocator,
+        method,
+        url,
+        timeout_str,
+        resolve_entry,
+        header_lines.items,
+        body != null,
+        argv_buf[0..],
+        &argc,
+        &header_file,
+        &config_file,
+    );
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdin_behavior = if (body != null) .Pipe else .Ignore;
@@ -942,4 +989,32 @@ test "parseHeaders basic" {
 test "parseHeaders null returns empty" {
     const headers = try parseHeaders(std.testing.allocator, null);
     try std.testing.expectEqual(@as(usize, 0), headers.len);
+}
+
+test "buildCurlRequestArgs routes secret-bearing url through -K config" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [64][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+
+    try buildCurlRequestArgs(
+        alloc,
+        "POST",
+        "https://hooks.slack.com/services/T1/B1/SECRET_TOKEN",
+        "15",
+        null,
+        &.{},
+        true,
+        argv_buf[0..],
+        &argc,
+        &header_file,
+        &config_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "SECRET_TOKEN") == null);
+    }
+    try std.testing.expect(config_file != null);
 }

@@ -5,6 +5,7 @@ const Tool = root.Tool;
 const ToolResult = root.ToolResult;
 const JsonObjectMap = root.JsonObjectMap;
 const net_security = @import("../root.zig").net_security;
+const http_util = @import("../http_util.zig");
 
 /// Maximum response body size for the "read" action (8 KB).
 const MAX_READ_BYTES: usize = 8192;
@@ -173,10 +174,16 @@ pub const BrowserTool = struct {
             argc += 1;
         }
 
-        argv_buf[argc] = "--";
-        argc += 1;
-        argv_buf[argc] = url;
-        argc += 1;
+        var config_file: ?http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        if (http_util.urlMayCarrySecret(url)) {
+            try http_util.appendCurlSecretConfigArgs(allocator, argv_buf[0..], &argc, url, null, &config_file);
+        } else {
+            argv_buf[argc] = "--";
+            argc += 1;
+            argv_buf[argc] = url;
+            argc += 1;
+        }
 
         const proc = @import("process_util.zig");
         const result = proc.run(allocator, argv_buf[0..argc], .{ .max_output_bytes = MAX_FETCH_BYTES }) catch {

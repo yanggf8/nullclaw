@@ -364,6 +364,68 @@ fn codexRequest(
     return try allocator.dupe(u8, accumulated.items);
 }
 
+fn buildCurlStreamCodexArgs(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    auth_header: []const u8,
+    extra_headers: []const []const u8,
+    timeout_str: ?[]const u8,
+    speed_time_str: []const u8,
+    proxy: ?[]const u8,
+    resolve_entry: ?[]const u8,
+    argv_buf: [][]const u8,
+    argc: *usize,
+    header_file: *?http_util.CurlHeaderFile,
+    config_file: *?http_util.CurlConfigFile,
+) !void {
+    argv_buf[argc.*] = "curl";
+    argc.* += 1;
+    argv_buf[argc.*] = "-s";
+    argc.* += 1;
+    argv_buf[argc.*] = "--no-buffer";
+    argc.* += 1;
+    argv_buf[argc.*] = "--connect-timeout";
+    argc.* += 1;
+    argv_buf[argc.*] = CODEX_CONNECT_TIMEOUT_SECS;
+    argc.* += 1;
+    argv_buf[argc.*] = "-X";
+    argc.* += 1;
+    argv_buf[argc.*] = "POST";
+    argc.* += 1;
+    argv_buf[argc.*] = "-H";
+    argc.* += 1;
+    argv_buf[argc.*] = "Content-Type: application/json";
+    argc.* += 1;
+
+    if (timeout_str) |ts| {
+        argv_buf[argc.*] = "--max-time";
+        argc.* += 1;
+        argv_buf[argc.*] = ts;
+        argc.* += 1;
+    }
+
+    argv_buf[argc.*] = "--speed-limit";
+    argc.* += 1;
+    argv_buf[argc.*] = "1";
+    argc.* += 1;
+    argv_buf[argc.*] = "--speed-time";
+    argc.* += 1;
+    argv_buf[argc.*] = speed_time_str;
+    argc.* += 1;
+
+    http_util.appendCurlResolveArgs(argv_buf, argc, resolve_entry);
+
+    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 3], argc, url, false, proxy, config_file);
+    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], argc, extra_headers, auth_header, header_file);
+
+    argv_buf[argc.*] = "--data-binary";
+    argc.* += 1;
+    argv_buf[argc.*] = "@-";
+    argc.* += 1;
+    argv_buf[argc.*] = url;
+    argc.* += 1;
+}
+
 /// Streaming Codex request — spawns curl, parses Codex SSE events, invokes callback per delta.
 fn codexStreamRequest(
     allocator: std.mem.Allocator,
@@ -379,68 +441,27 @@ fn codexStreamRequest(
     var argv_buf: [40][]const u8 = undefined;
     var argc: usize = 0;
 
-    argv_buf[argc] = "curl";
-    argc += 1;
-    argv_buf[argc] = "-s";
-    argc += 1;
-    argv_buf[argc] = "--no-buffer";
-    argc += 1;
-    argv_buf[argc] = "--connect-timeout";
-    argc += 1;
-    argv_buf[argc] = CODEX_CONNECT_TIMEOUT_SECS;
-    argc += 1;
-    argv_buf[argc] = "-X";
-    argc += 1;
-    argv_buf[argc] = "POST";
-    argc += 1;
-    argv_buf[argc] = "-H";
-    argc += 1;
-    argv_buf[argc] = "Content-Type: application/json";
-    argc += 1;
-
     // Add proxy from environment if set
     const proxy = http_util.getProxyFromEnv(allocator) catch null;
     defer if (proxy) |p| allocator.free(p);
 
-    if (proxy) |p| {
-        argv_buf[argc] = "--proxy";
-        argc += 1;
-        argv_buf[argc] = p;
-        argc += 1;
-    }
-
     var timeout_buf: [32]u8 = undefined;
-    if (timeout_secs > 0) {
-        argv_buf[argc] = "--max-time";
-        argc += 1;
-        argv_buf[argc] = try std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_secs});
-        argc += 1;
-    }
+    const timeout_str: ?[]const u8 = if (timeout_secs > 0)
+        try std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_secs})
+    else
+        null;
 
     var speed_time_buf: [32]u8 = undefined;
-    argv_buf[argc] = "--speed-limit";
-    argc += 1;
-    argv_buf[argc] = "1";
-    argc += 1;
-    argv_buf[argc] = "--speed-time";
-    argc += 1;
-    argv_buf[argc] = try std.fmt.bufPrint(&speed_time_buf, "{d}", .{effectiveCodexStallTimeoutSecs(timeout_secs)});
-    argc += 1;
+    const speed_time_str = try std.fmt.bufPrint(&speed_time_buf, "{d}", .{effectiveCodexStallTimeoutSecs(timeout_secs)});
 
     const resolve_entry = try http_util.buildSafeResolveEntryForRemoteUrl(allocator, url);
     defer if (resolve_entry) |entry| allocator.free(entry);
-    http_util.appendCurlResolveArgs(argv_buf[0..], &argc, resolve_entry);
 
     var header_file: ?http_util.CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], &argc, extra_headers, auth_header, &header_file);
-
-    argv_buf[argc] = "--data-binary";
-    argc += 1;
-    argv_buf[argc] = "@-";
-    argc += 1;
-    argv_buf[argc] = url;
-    argc += 1;
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try buildCurlStreamCodexArgs(allocator, url, auth_header, extra_headers, timeout_str, speed_time_str, proxy, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file);
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdin_behavior = .Pipe;
@@ -1375,4 +1396,35 @@ test "buildCodexBody with explicit reasoning effort" {
     defer std.testing.allocator.free(body);
 
     try std.testing.expect(std.mem.indexOf(u8, body, "\"effort\":\"high\"") != null);
+}
+
+test "buildCurlStreamCodexArgs keeps proxy userinfo and auth header out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [40][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+
+    try buildCurlStreamCodexArgs(
+        alloc,
+        "https://chatgpt.com/backend-api/codex/responses",
+        "Authorization: Bearer sk-codex-secret",
+        &.{},
+        "60",
+        "60",
+        "http://u:p4ss@proxy:3128",
+        null,
+        argv_buf[0..],
+        &argc,
+        &header_file,
+        &config_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "p4ss") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "sk-codex-secret") == null);
+    }
+    try std.testing.expect(config_file != null);
+    try std.testing.expect(header_file != null);
 }
