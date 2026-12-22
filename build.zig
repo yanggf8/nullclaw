@@ -9,11 +9,11 @@ const VendoredFileHash = struct {
 const VENDORED_SQLITE_HASHES = [_]VendoredFileHash{
     .{
         .path = "vendor/sqlite3/sqlite3.c",
-        .sha256_hex = "dc58f0b5b74e8416cc29b49163a00d6b8bf08a24dd4127652beaaae307bd1839",
+        .sha256_hex = "9512509b1bccb7461f79bea8aad6280ae4699e925fa4804381b71f59e7efb0c5",
     },
     .{
         .path = "vendor/sqlite3/sqlite3.h",
-        .sha256_hex = "05c48cbf0a0d7bda2b6d0145ac4f2d3a5e9e1cb98b5d4fa9d88ef620e1940046",
+        .sha256_hex = "19585c8b5230e9d4f223bf31b709ece7b6a0bb3faf00d8310625d8e58cda1b1d",
     },
     .{
         .path = "vendor/sqlite3/sqlite3ext.h",
