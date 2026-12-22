@@ -4596,7 +4596,9 @@ fn runQueueWorker(state: *GatewayState) void {
                     }
                     const status = if (success) "ok" else "error";
                     complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, std_compat.time.timestamp(), status, if (raw_output.len > 0) raw_output else null, spec.delete_after_run, delivered, run_result, run_trace_id, dr.manual, "cron_scheduler_shell");
-                    if (spec.repair_policy == .alert_only and run_result.verified != 1) {
+                    if (spec.repair_policy == .alert_only and run_result.verified != 1 and
+                        perRunAlertDue(state, spec.id, run_trace_id, dr.manual))
+                    {
                         const preview = if (raw_output.len > 0)
                             raw_output[0..@min(raw_output.len, 200)]
                         else
@@ -4605,10 +4607,12 @@ fn runQueueWorker(state: *GatewayState) void {
                     }
                     // Aggregated operator escalation — same contract as the
                     // skill branch: ONE operator-first alert when this run
-                    // newly makes N consecutive scheduled non-ok runs,
-                    // beside any per-run alert above.
+                    // newly makes N consecutive scheduled non-ok runs, and one
+                    // recovery notice when an ok run ends an alerted streak.
                     if (run_result.verified != 1) {
                         maybeAlertJobStreak(state, arena, spec, .shell, run_result, run_trace_id, dr.manual);
+                    } else {
+                        maybeAlertJobRecovered(state, arena, spec, .shell, run_trace_id, dr.manual);
                     }
                     log.info("[{s}] completed ({s})", .{ spec.id, status });
                 },
@@ -4695,7 +4699,9 @@ fn runQueueWorker(state: *GatewayState) void {
                     }
                     const status = if (success) "ok" else "error";
                     complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, std_compat.time.timestamp(), status, if (raw_agent.len > 0) raw_agent else null, spec.delete_after_run, delivered, run_result, run_trace_id, dr.manual, "cron_scheduler_agent");
-                    if (spec.repair_policy == .alert_only and run_result.verified != 1) {
+                    if (spec.repair_policy == .alert_only and run_result.verified != 1 and
+                        perRunAlertDue(state, spec.id, run_trace_id, dr.manual))
+                    {
                         const preview = if (raw_agent.len > 0)
                             raw_agent[0..@min(raw_agent.len, 200)]
                         else
@@ -4704,10 +4710,12 @@ fn runQueueWorker(state: *GatewayState) void {
                     }
                     // Aggregated operator escalation — same contract as the
                     // skill branch: ONE operator-first alert when this run
-                    // newly makes N consecutive scheduled non-ok runs,
-                    // beside any per-run alert above.
+                    // newly makes N consecutive scheduled non-ok runs, and one
+                    // recovery notice when an ok run ends an alerted streak.
                     if (run_result.verified != 1) {
                         maybeAlertJobStreak(state, arena, spec, .agent, run_result, run_trace_id, dr.manual);
+                    } else {
+                        maybeAlertJobRecovered(state, arena, spec, .agent, run_trace_id, dr.manual);
                     }
                     log.info("[{s}] completed ({s})", .{ spec.id, status });
                 },
@@ -4734,10 +4742,10 @@ fn runQueueWorker(state: *GatewayState) void {
                     const raw_skill_cmd = cron_mod.resolveSkillExec(arena, spec.skill_name, spec.skill_args) catch |err| {
                         log.err("[{s}] skill resolution failed: {s}", .{ spec.id, @errorName(err) });
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_skill");
-                        if (state.event_bus) |eb| {
+                        if (state.event_bus) |eb| if (perRunAlertDue(state, spec.id, run_trace_id, dr.manual)) {
                             const em = std.fmt.allocPrint(arena, "[cron] skill '{s}' resolution failed: {s} trace={s}", .{ spec.skill_name orelse "?", @errorName(err), run_trace_id }) catch null;
                             if (em) |msg| _ = cron_mod.deliverResult(state.allocator, alert_del, msg, false, eb) catch {};
-                        }
+                        };
                         maybeAlertJobStreak(state, arena, spec, .skill, cron_mod.execErrorRunResult(), run_trace_id, dr.manual);
                         continue;
                     };
@@ -4774,10 +4782,10 @@ fn runQueueWorker(state: *GatewayState) void {
                         log.err("[{s}] skill exec failed: {s}", .{ spec.id, @errorName(err) });
                         if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_skill")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_skill");
-                        if (state.event_bus) |eb| {
+                        if (state.event_bus) |eb| if (perRunAlertDue(state, spec.id, run_trace_id, dr.manual)) {
                             const em = std.fmt.allocPrint(arena, "[cron] skill '{s}' failed to start: {s} trace={s}", .{ spec.skill_name orelse "?", @errorName(err), run_trace_id }) catch null;
                             if (em) |msg| _ = cron_mod.deliverResult(state.allocator, alert_del, msg, false, eb) catch {};
-                        }
+                        };
                         maybeAlertJobStreak(state, arena, spec, .skill, cron_mod.execErrorRunResult(), run_trace_id, dr.manual);
                         continue;
                     };
@@ -4798,10 +4806,10 @@ fn runQueueWorker(state: *GatewayState) void {
                         log.err("[{s}] skill collect failed: {s}", .{ spec.id, @errorName(err) });
                         if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_skill")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_skill");
-                        if (state.event_bus) |eb| {
+                        if (state.event_bus) |eb| if (perRunAlertDue(state, spec.id, run_trace_id, dr.manual)) {
                             const em = std.fmt.allocPrint(arena, "[cron] skill '{s}' output collection failed: {s} trace={s}", .{ spec.skill_name orelse "?", @errorName(err), run_trace_id }) catch null;
                             if (em) |msg| _ = cron_mod.deliverResult(state.allocator, alert_del, msg, false, eb) catch {};
-                        }
+                        };
                         maybeAlertJobStreak(state, arena, spec, .skill, cron_mod.execErrorRunResult(), run_trace_id, dr.manual);
                         continue;
                     };
@@ -4809,10 +4817,10 @@ fn runQueueWorker(state: *GatewayState) void {
                         log.err("[{s}] skill wait failed: {s}", .{ spec.id, @errorName(err) });
                         if (recordIfShuttingDown(state, spec, dr.queue_row_id, run_trace_id, dr.manual, "cron_scheduler_skill")) continue;
                         complete(&state.cron_db_backend, state.cron_db_path, spec.id, dr.queue_row_id, start_ts, "error", null, spec.delete_after_run, false, cron_mod.execErrorRunResult(), run_trace_id, dr.manual, "cron_scheduler_skill");
-                        if (state.event_bus) |eb| {
+                        if (state.event_bus) |eb| if (perRunAlertDue(state, spec.id, run_trace_id, dr.manual)) {
                             const em = std.fmt.allocPrint(arena, "[cron] skill '{s}' wait failed: {s} trace={s}", .{ spec.skill_name orelse "?", @errorName(err), run_trace_id }) catch null;
                             if (em) |msg| _ = cron_mod.deliverResult(state.allocator, alert_del, msg, false, eb) catch {};
-                        }
+                        };
                         maybeAlertJobStreak(state, arena, spec, .skill, cron_mod.execErrorRunResult(), run_trace_id, dr.manual);
                         continue;
                     };
@@ -4924,8 +4932,9 @@ fn runQueueWorker(state: *GatewayState) void {
                             }
                         }
                     }
-                    // Alert operator on hard failure (verified=3) or degraded content (verified=2).
-                    if (run_result.verified != 1) {
+                    // Alert operator on hard failure (verified=3) or degraded content (verified=2),
+                    // once per streak: see perRunAlertDue.
+                    if (run_result.verified != 1 and perRunAlertDue(state, spec.id, run_trace_id, dr.manual)) {
                         if (state.event_bus) |eb| {
                             const diagnostic = cron_mod.skillFailureDiagnostic(skill_stderr.items);
                             const stderr_preview = if (diagnostic.len > 0)
@@ -4944,11 +4953,13 @@ fn runQueueWorker(state: *GatewayState) void {
                     }
                     // Aggregated operator escalation: when this run newly makes
                     // N consecutive scheduled non-ok runs, send ONE streak
-                    // alert — routed operator-first — beside the per-run alert
-                    // above. Edge-triggered by detectRunStreak; an ok run
-                    // re-arms without any stored state.
+                    // alert, routed operator-first. Edge-triggered by
+                    // detectRunStreak; an ok run re-arms without any stored
+                    // state and closes the streak with a recovery notice.
                     if (run_result.verified != 1) {
                         maybeAlertJobStreak(state, arena, spec, .skill, run_result, run_trace_id, dr.manual);
+                    } else {
+                        maybeAlertJobRecovered(state, arena, spec, .skill, run_trace_id, dr.manual);
                     }
                     // Log the final Telegram outcome on failure, not attempt 1.
                     // Stdout is typically a delivery confirmation; stderr is errors.
@@ -5510,6 +5521,75 @@ fn maybeAlertJobStreak(
         "streak escalation fired for job {s}: streak={d}/{d} trace={s} delivered={}",
         .{ spec.id, info.streak, threshold, run_trace_id, delivered },
     );
+}
+
+/// This run's place in the job's scheduled streak, or null when that cannot be
+/// said: a manual run, alert_streak=0, or an unreadable history.
+fn runStreakInfo(state: *const GatewayState, job_id: []const u8, run_trace_id: []const u8, manual: bool) ?cron_mod.StreakInfo {
+    if (manual or state.cron_alert_streak == 0) return null;
+    const db_path = state.cron_db_path orelse return null;
+    const db = cron_mod.openCronDbAtPath(db_path) catch return null;
+    defer cron_mod.closeCronDb(db);
+    return cron_mod.detectRunStreak(db, job_id, state.cron_alert_streak, run_trace_id) catch null;
+}
+
+/// Should this non-ok run send its own alert?
+///
+/// Only the first of a streak does. The streak escalation speaks at the
+/// threshold and maybeAlertJobRecovered when it ends, so a job that stays
+/// broken does not repeat the same message on every run. Fails open: when the
+/// history cannot be read the alert goes out. Call after complete() has
+/// written the run row, like maybeAlertJobStreak.
+fn perRunAlertDue(state: *const GatewayState, job_id: []const u8, run_trace_id: []const u8, manual: bool) bool {
+    const info = runStreakInfo(state, job_id, run_trace_id, manual) orelse return true;
+    return info.streak <= 1;
+}
+
+fn sameDestination(a: cron_mod.DeliveryConfig, b: cron_mod.DeliveryConfig) bool {
+    const eql = struct {
+        fn f(x: ?[]const u8, y: ?[]const u8) bool {
+            if (x == null or y == null) return x == null and y == null;
+            return std.mem.eql(u8, x.?, y.?);
+        }
+    }.f;
+    return eql(a.channel, b.channel) and eql(a.account_id, b.account_id) and eql(a.to, b.to);
+}
+
+/// Tell whoever was alerted about a streak that an ok run has ended it.
+///
+/// Goes where the alerts went: the per-run destination when this job sends
+/// per-run alerts, plus the operator channel when the streak had escalated. A
+/// streak nobody was told about ends silently. Delivered with success=false on
+/// purpose, so a delivery mode that dropped the failure drops this too.
+fn maybeAlertJobRecovered(
+    state: *const GatewayState,
+    arena: std.mem.Allocator,
+    spec: anytype,
+    comptime job_kind: cron_mod.JobType,
+    run_trace_id: []const u8,
+    manual: bool,
+) void {
+    const info = runStreakInfo(state, spec.id, run_trace_id, manual) orelse return;
+    if (info.ended == 0) return;
+    const per_run = job_kind == .skill or spec.repair_policy == .alert_only;
+    const escalated = info.ended >= state.cron_alert_streak;
+    if (!per_run and !escalated) return;
+    const eb = state.event_bus orelse return;
+    const subject: []const u8 = switch (job_kind) {
+        .skill => spec.skill_name orelse spec.id,
+        .shell, .agent => spec.id,
+    };
+    const msg = std.fmt.allocPrint(
+        arena,
+        "[cron] {s} '{s}' recovered after {d} non-ok scheduled run(s) trace={s}",
+        .{ job_kind.asStr(), subject, info.ended, run_trace_id },
+    ) catch return;
+    const job_dest = cronRepairAlertDelivery(state, spec);
+    const operator_dest = alertDeliveryOperatorFirst(state, spec);
+    if (per_run) _ = cron_mod.deliverResult(state.allocator, job_dest, msg, false, eb) catch {};
+    if (escalated and !(per_run and sameDestination(job_dest, operator_dest))) {
+        _ = cron_mod.deliverResult(state.allocator, operator_dest, msg, false, eb) catch {};
+    }
 }
 
 fn handleTelegramWebhookRoute(ctx: *WebhookHandlerContext) void {
@@ -10487,6 +10567,101 @@ test "skill streak escalation falls back to the job channel without operator con
     var msg = test_bus.consumeOutbound().?;
     defer msg.deinit(allocator);
     try std.testing.expectEqualStrings("job-chat", msg.chat_id);
+}
+
+test "a streak alerts on its first run and its end, not on every run" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const db_path_str = try std.fmt.allocPrint(allocator, "{s}/streak_once.db", .{base});
+    defer allocator.free(db_path_str);
+    const db_path_z = try allocator.dupeZ(u8, db_path_str);
+    defer allocator.free(db_path_z);
+
+    try seedStreakHistory(db_path_z, &.{
+        .{ .ts = 100, .verified = 1, .trace_id = "cct-job:1" },
+        .{ .ts = 101, .verified = 2, .trace_id = "cct-job:2" },
+        .{ .ts = 102, .verified = 3, .trace_id = "cct-job:3" },
+        .{ .ts = 103, .verified = 1, .trace_id = "cct-job:4" },
+        .{ .ts = 104, .verified = 1, .trace_id = "cct-job:5" },
+        .{ .ts = 105, .verified = 2, .trace_id = "cct-job:6" },
+        .{ .ts = 106, .verified = 2, .trace_id = "cct-job:7" },
+        .{ .ts = 107, .verified = 2, .trace_id = "cct-job:8" },
+        .{ .ts = 108, .verified = 2, .trace_id = "cct-job:9" },
+        .{ .ts = 109, .verified = 1, .trace_id = "cct-job:10" },
+    });
+
+    var state = GatewayState.init(allocator);
+    defer state.deinit();
+    state.cron_db_path = db_path_z;
+    state.cron_alert_streak = 3;
+    var test_bus = bus_mod.Bus.init();
+    defer test_bus.close();
+    state.event_bus = &test_bus;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    state.alert_delivery = .{
+        .mode = .always,
+        .channel = try a.dupe(u8, "telegram"),
+        .to = try a.dupe(u8, "ops-chat"),
+        .best_effort = true,
+    };
+
+    try std.testing.expect(perRunAlertDue(&state, "cct-job", "cct-job:2", false));
+    try std.testing.expect(!perRunAlertDue(&state, "cct-job", "cct-job:3", false));
+    try std.testing.expect(!perRunAlertDue(&state, "cct-job", "cct-job:9", false));
+    // Asked for by hand, or not decidable: the alert goes out.
+    try std.testing.expect(perRunAlertDue(&state, "cct-job", "cct-job:3", true));
+    try std.testing.expect(perRunAlertDue(&state, "cct-job", "cct-job:missing", false));
+    state.cron_alert_streak = 0;
+    try std.testing.expect(perRunAlertDue(&state, "cct-job", "cct-job:3", false));
+    state.cron_alert_streak = 3;
+
+    const Spec = struct {
+        id: []const u8 = "cct-job",
+        skill_name: ?[]const u8 = "cct",
+        repair_policy: cron_mod.RepairPolicy = .none,
+        delivery: cron_mod.DeliveryConfig = .{
+            .mode = .always,
+            .channel = "telegram",
+            .to = "job-chat",
+            .best_effort = true,
+        },
+    };
+    const Case = struct { trace: []const u8, chats: []const []const u8 };
+    for ([_]Case{
+        // Ended a streak of 2: only the job's chat had heard of it.
+        .{ .trace = "cct-job:4", .chats = &.{"job-chat"} },
+        // Ended nothing.
+        .{ .trace = "cct-job:5", .chats = &.{} },
+        // Ended a streak of 4, which had escalated to the operator too.
+        .{ .trace = "cct-job:10", .chats = &.{ "job-chat", "ops-chat" } },
+    }) |case| {
+        maybeAlertJobRecovered(&state, a, Spec{}, .skill, case.trace, false);
+        try std.testing.expectEqual(case.chats.len, test_bus.outboundDepth());
+        for (case.chats) |chat| {
+            var msg = test_bus.consumeOutbound().?;
+            defer msg.deinit(allocator);
+            try std.testing.expectEqualStrings(chat, msg.chat_id);
+            try std.testing.expect(std.mem.indexOf(u8, msg.content, "'cct' recovered after") != null);
+        }
+    }
+
+    // One chat for both roles gets one message.
+    maybeAlertJobRecovered(&state, a, Spec{ .delivery = .{} }, .skill, "cct-job:10", false);
+    try std.testing.expectEqual(@as(usize, 1), test_bus.outboundDepth());
+    var only = test_bus.consumeOutbound().?;
+    defer only.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, only.content, "after 4 non-ok") != null);
+
+    // A shell job without alert_only sent nothing for a streak of 2.
+    maybeAlertJobRecovered(&state, a, Spec{}, .shell, "cct-job:4", false);
+    try std.testing.expectEqual(@as(usize, 0), test_bus.outboundDepth());
 }
 
 /// Drive maybeAlertJobStreak once for `job_kind` against freshly seeded

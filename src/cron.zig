@@ -9004,7 +9004,13 @@ pub const StreakInfo = struct {
     /// trigger. The 4th consecutive non-ok run does not fire again; an ok
     /// run re-arms.
     trigger: bool = false,
+    /// When the current run is ok: the scheduled non-ok runs right before it,
+    /// i.e. the streak it just ended. Zero on a non-ok run.
+    ended: u32 = 0,
 };
+
+/// Rows the streak walk reads at most; bounds the count an alert can state.
+const STREAK_WALK_ROWS: c_int = 200;
 
 /// Row-level half of the canonical non-ok predicate — `(verified >= 2 OR
 /// status='error')` — because shell/legacy rows carry verified=0 while still
@@ -9028,12 +9034,12 @@ fn streakRowNonOk(stmt: ?*c.sqlite3_stmt) bool {
 /// first no matter what `finished_at` the writer persisted. Clock skew cannot
 /// hide the anchor row.
 ///
-/// The anchor row must itself satisfy the non-ok predicate: an ok current run
-/// has no streak to report. Under repair_policy=retry_once the scheduler
+/// An ok current run has no streak of its own; `ended` then carries the length
+/// of the streak it closed, which is what a recovery notice needs. Under repair_policy=retry_once the scheduler
 /// re-execs with a byte-identical NULLCLAW_JOB_ID, so one logical run writes
 /// up to two rows sharing one trace_id; adjacent rows carrying the same
 /// trace are collapsed into a single logical run — the streak counts runs,
-/// not rows, and LIMIT (threshold+1)*2 covers every row the walk may need.
+/// not rows, and the LIMIT always covers (threshold+1)*2 rows.
 ///
 /// Rows are filtered to scheduled executions with manual=0 in the SQL WHERE
 /// clause (not in Zig): a manual run interleaved mid-streak must neither
@@ -9067,11 +9073,12 @@ pub fn detectRunStreak(
     defer _ = c.sqlite3_finalize(stmt);
     _ = c.sqlite3_bind_text(stmt, 1, job_id.ptr, @intCast(job_id.len), SQLITE_STATIC);
     _ = c.sqlite3_bind_text(stmt, 2, current_trace_id.ptr, @intCast(current_trace_id.len), SQLITE_STATIC);
-    _ = c.sqlite3_bind_int(stmt, 3, (@as(c_int, threshold) + 1) * 2);
+    _ = c.sqlite3_bind_int(stmt, 3, @max(STREAK_WALK_ROWS, (@as(c_int, threshold) + 1) * 2));
 
     // First examined row MUST be the anchor itself — anything else means the
     // anchor row is missing and we refuse to guess which run is evaluated.
     var anchored = false;
+    var anchor_ok = false;
     var prior_non_ok: u32 = 0;
     // The previous row's trace, copied out of sqlite's row buffer on every
     // step — a column_text pointer is invalid after the next step, so the
@@ -9109,10 +9116,9 @@ pub fn detectRunStreak(
         if (!anchored) {
             if (trace_opt == null or !std.mem.eql(u8, trace_opt.?, current_trace_id)) return .{};
             // The anchor is the current run itself. An ok anchor has no
-            // streak to report (an ok run re-arms) — re-check here so the
-            // detector stays self-consistent even if a caller forgets the
-            // non-ok gate.
-            if (!streakRowNonOk(stmt)) return .{};
+            // streak of its own (it re-arms the detector); keep walking to
+            // count the streak it ended.
+            anchor_ok = !streakRowNonOk(stmt);
             anchored = true;
             continue;
         }
@@ -9122,6 +9128,7 @@ pub fn detectRunStreak(
     }
 
     if (!anchored) return .{};
+    if (anchor_ok) return .{ .ended = prior_non_ok };
     const streak: u32 = 1 + prior_non_ok;
     return .{ .streak = streak, .trigger = streak == threshold };
 }
@@ -13024,6 +13031,8 @@ test "detectRunStreak returns zero when the anchor run itself is ok" {
     const info = try detectRunStreak(db, "streak-job", 3, "streak-job:8");
     try std.testing.expectEqual(@as(u32, 0), info.streak);
     try std.testing.expect(!info.trigger);
+    // It reports the streak it ended instead.
+    try std.testing.expectEqual(@as(u32, 2), info.ended);
 }
 
 test "detectRunStreak counts a retried run once per trace pair" {
