@@ -883,17 +883,23 @@ pub const GeminiProvider = struct {
         // spawned child sees only the startup environ snapshot
         // (src/test_env.zig), so a curl stub cannot be substituted hermetically.
         errdefer process_util.abortChild(&child);
+        // /stop (the thread interrupt flag) ends curl, which ends the read loop.
+        var cancel_watch = http_util.CurlCancelWatch.init();
+        try cancel_watch.start(&child);
+        defer cancel_watch.stop();
 
         if (child.stdin) |stdin_file| {
             stdin_file.writeAll(body) catch {
                 stdin_file.close();
                 child.stdin = null;
+                cancel_watch.stop();
                 process_util.abortChild(&child);
-                return error.GeminiApiError;
+                return if (cancel_watch.interrupted()) error.CurlInterrupted else error.GeminiApiError;
             };
             stdin_file.close();
             child.stdin = null;
         } else {
+            cancel_watch.stop();
             process_util.abortChild(&child);
             return error.GeminiApiError;
         }
@@ -942,6 +948,10 @@ pub const GeminiProvider = struct {
             }
         }
 
+        // A stream /stop cut short is no reply: the text so far is not
+        // returned as a partial answer. The errdefer reaps the stopped curl.
+        if (!saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
+
         // Parse trailing line if stream ended without final newline.
         if (!saw_done and line_buf.items.len > 0) {
             if (extractGeminiUsageFromSseLine(allocator, line_buf.items) catch null) |usage| {
@@ -968,10 +978,15 @@ pub const GeminiProvider = struct {
             if (n == 0) break;
         }
 
+        // Stopped (joined) before the reap: a /stop after it must not signal
+        // a reaped, possibly reused, pid. A /stop during the drain still counts.
+        cancel_watch.stop();
+        if (!saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
         const term = child.wait() catch |err| {
             // The recovery below returns normally, past the errdefer.
             process_util.abortChild(&child);
             log.err("curlStreamGemini child.wait failed: {}", .{err});
+            if (!saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
             if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
                 log.warn("curlStreamGemini proceeding despite wait failure after partial stream output", .{});
                 callback(ctx, root.StreamChunk.finalChunk());
@@ -979,6 +994,8 @@ pub const GeminiProvider = struct {
             }
             return error.CurlWaitError;
         };
+        // A /stop up to the reap makes a cut stream no reply, partial or not.
+        if (!saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
         switch (term) {
             .exited => |code| if (code != 0) {
                 if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {

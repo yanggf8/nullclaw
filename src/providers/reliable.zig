@@ -1,6 +1,7 @@
 const std = @import("std");
 const std_compat = @import("compat");
 const root = @import("root.zig");
+const http_util = @import("../http_util.zig");
 const model_refs = @import("../model_refs.zig");
 
 const text_helpers = @import("text_helpers.zig");
@@ -563,6 +564,9 @@ pub const ReliableProvider = struct {
         var backoff_ms = self.base_backoff_ms;
         var attempt: u32 = 0;
         while (attempt <= self.max_retries) : (attempt += 1) {
+            // Every attempt, and so every further target, starts only
+            // while the turn is not stopped.
+            if (turnStopped()) return error.CurlInterrupted;
             root.clearLastApiErrorDetail();
             if (prov.chatWithSystem(allocator, system_prompt, message, current_model, 0.7)) |result| {
                 return result;
@@ -581,7 +585,7 @@ pub const ReliableProvider = struct {
 
                 if (attempt < self.max_retries) {
                     const wait = self.computeBackoff(backoff_ms, err_slice);
-                    std_compat.thread.sleep(wait * std.time.ns_per_ms);
+                    if (!sleepUnlessStopped(wait)) return error.CurlInterrupted;
                     backoff_ms = @min(backoff_ms *| 2, 10_000);
                 }
             }
@@ -602,6 +606,9 @@ pub const ReliableProvider = struct {
         var backoff_ms = self.base_backoff_ms;
         var attempt: u32 = 0;
         while (attempt <= self.max_retries) : (attempt += 1) {
+            // Every attempt, and so every further target, starts only
+            // while the turn is not stopped.
+            if (turnStopped()) return error.CurlInterrupted;
             root.clearLastApiErrorDetail();
             var resolved_request = request;
             resolved_request.model = current_model;
@@ -629,7 +636,7 @@ pub const ReliableProvider = struct {
 
                 if (attempt < self.max_retries) {
                     const wait = self.computeBackoff(backoff_ms, err_slice);
-                    std_compat.thread.sleep(wait * std.time.ns_per_ms);
+                    if (!sleepUnlessStopped(wait)) return error.CurlInterrupted;
                     backoff_ms = @min(backoff_ms *| 2, 10_000);
                 }
             }
@@ -867,6 +874,7 @@ pub const ReliableProvider = struct {
         callback_ctx: *anyopaque,
     ) anyerror!root.StreamChatResult {
         const self: *ReliableProvider = @ptrCast(@alignCast(ptr));
+        if (turnStopped()) return error.CurlInterrupted;
         const needs_vision = hasImageParts(request);
         const target = self.resolveProviderTarget(model);
 
@@ -926,6 +934,7 @@ pub const ReliableProvider = struct {
         if (prov.streamChat(allocator, prov_request, prov_model, temperature, StreamEmitGuard.onChunk, @ptrCast(&guard))) |result| {
             return result;
         } else |err| {
+            if (isUserCancel(err)) return error.CurlInterrupted;
             if (guard.emitted or !streamErrorAllowsFallback(err)) return err;
             // No eligible attempt left: keep the stream's error and its recorded
             // provider message (chatChain would clear it and report nothing).
@@ -963,10 +972,37 @@ pub const ReliableProvider = struct {
 
     /// The user stopped the turn: providers report a cancelled request as
     /// `error.CurlInterrupted` (the curl paths in http_util; CLI providers map
-    /// their interrupted run to it). Neither a retry nor another target may
-    /// run after that, so the walk returns this error to the caller at once.
+    /// their interrupted run to it). An attempt that failed otherwise while
+    /// the turn's /stop flag (the thread interrupt flag the agent installs
+    /// around its model calls) is set counts as a cancel too: a provider may
+    /// map the cut request to its own error. Neither a retry nor another
+    /// target may run after that, so the walk returns error.CurlInterrupted
+    /// to the caller at once.
     fn isUserCancel(err: anyerror) bool {
-        return err == error.CurlInterrupted;
+        return err == error.CurlInterrupted or turnStopped();
+    }
+
+    /// The turn's /stop flag (the thread interrupt flag the agent installs
+    /// around its model calls) is set.
+    fn turnStopped() bool {
+        const stop_flag = http_util.currentThreadInterruptFlag() orelse return false;
+        return stop_flag.load(.acquire);
+    }
+
+    /// How often a retry backoff looks at the /stop flag.
+    const backoff_stop_poll_ms: u64 = 20;
+
+    /// Sleep a retry backoff of `ms`, in short slices so /stop ends it at
+    /// once (a Retry-After backoff can last 30 s). False when stopped.
+    fn sleepUnlessStopped(ms: u64) bool {
+        var left = ms;
+        while (left > 0) {
+            if (turnStopped()) return false;
+            const slice: u64 = @min(left, backoff_stop_poll_ms);
+            std_compat.thread.sleep(slice * std.time.ns_per_ms);
+            left -= slice;
+        }
+        return !turnStopped();
     }
 
     /// Errors another provider cannot fix, or that the caller handles itself.
@@ -1209,6 +1245,8 @@ const MockInnerProvider = struct {
     supports_vision: bool = true,
     warmed_up: bool = false,
     name: []const u8 = "MockProvider",
+    /// Raised by every call before it answers, as /stop arriving meanwhile.
+    stop_on_call: ?*std.atomic.Value(bool) = null,
 
     const vtable_mock = Provider.VTable{
         .chatWithSystem = mockChatWithSystem,
@@ -1234,6 +1272,7 @@ const MockInnerProvider = struct {
     ) anyerror![]const u8 {
         const self: *MockInnerProvider = @ptrCast(@alignCast(ptr));
         self.call_count += 1;
+        if (self.stop_on_call) |stop| stop.store(true, .release);
         if (self.call_count <= self.fail_until) {
             return self.fail_error;
         }
@@ -1249,6 +1288,7 @@ const MockInnerProvider = struct {
     ) anyerror!ChatResponse {
         const self: *MockInnerProvider = @ptrCast(@alignCast(ptr));
         self.call_count += 1;
+        if (self.stop_on_call) |stop| stop.store(true, .release);
         if (self.call_count <= self.fail_until) {
             return self.fail_error;
         }
@@ -1983,6 +2023,8 @@ const PartialStreamFailMock = struct {
     fail_error: anyerror = error.ApiError,
     /// Provider message recorded before failing, as a real provider does.
     detail: []const u8 = "",
+    /// Raised by the stream before it fails, as /stop arriving meanwhile.
+    stop_on_call: ?*std.atomic.Value(bool) = null,
 
     const vtable = Provider.VTable{
         .chatWithSystem = chatWithSystem,
@@ -2022,6 +2064,7 @@ const PartialStreamFailMock = struct {
     ) anyerror!root.StreamChatResult {
         const self: *PartialStreamFailMock = @ptrCast(@alignCast(ptr));
         self.call_count += 1;
+        if (self.stop_on_call) |stop| stop.store(true, .release);
         if (self.partial.len > 0) callback(callback_ctx, root.StreamChunk.textDelta(self.partial));
         if (self.detail.len > 0) root.setLastApiErrorDetail("primary", self.detail);
         return self.fail_error;
@@ -2292,6 +2335,108 @@ test "user cancel on the primary skips cross-provider extras for a model without
     try std.testing.expectError(error.CurlInterrupted, prov.chat(std.testing.allocator, .{ .messages = &messages }, "model", 0.7));
     try std.testing.expectEqual(@as(u32, 2), primary.call_count);
     try std.testing.expectEqual(@as(u32, 0), extra.call_count);
+}
+
+test "a failure after the turn's stop flag is set ends the chain as a cancel" {
+    // A provider that does not report the stop as CurlInterrupted (its own
+    // error mapping, or a CLI it cannot end) must not hand the turn to a
+    // retry or another model once /stop is set on this thread.
+    var stop = std.atomic.Value(bool).init(false);
+    const previous = http_util.currentThreadInterruptFlag();
+    http_util.setThreadInterruptFlag(&stop);
+    defer http_util.setThreadInterruptFlag(previous);
+
+    var primary = MockInnerProvider{ .call_count = 0, .fail_until = 100, .fail_error = error.ProviderError, .supports_tools = false, .name = "primary", .stop_on_call = &stop };
+    var extra = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "other" };
+    const extras = [_]ProviderEntry{.{ .name = "other", .provider = extra.toProvider() }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 2, 1).withExtras(&extras);
+    const prov = reliable.provider();
+
+    try std.testing.expectError(error.CurlInterrupted, prov.chatWithSystem(std.testing.allocator, null, "hi", "model", 0.7));
+    stop.store(false, .release);
+    const messages = [_]root.ChatMessage{.{ .role = .user, .content = "hi" }};
+    try std.testing.expectError(error.CurlInterrupted, prov.chat(std.testing.allocator, .{ .messages = &messages }, "model", 0.7));
+    try std.testing.expectEqual(@as(u32, 2), primary.call_count);
+    try std.testing.expectEqual(@as(u32, 0), extra.call_count);
+
+    stop.store(false, .release);
+    var stream_primary = PartialStreamFailMock{ .fail_error = error.ApiError, .stop_on_call = &stop };
+    var stream_reliable = ReliableProvider.initWithProvider(stream_primary.toProvider(), 0, 50).withExtras(&extras);
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    try std.testing.expectError(error.CurlInterrupted, stream_reliable.provider().streamChat(std.testing.allocator, .{ .messages = &messages }, "model", 0.7, StreamRecorder.onChunk, @ptrCast(&rec)));
+    try std.testing.expectEqual(@as(u32, 1), stream_primary.call_count);
+    try std.testing.expectEqual(@as(u32, 0), extra.call_count);
+}
+
+/// Sets the stop flag after `delay_ms`, as /stop arriving from another thread.
+fn raiseStopAfter(stop: *std.atomic.Value(bool), delay_ms: u64) void {
+    std_compat.thread.sleep(delay_ms * std.time.ns_per_ms);
+    stop.store(true, .release);
+}
+
+test "a stop during the retry backoff ends the walk at once with no further call" {
+    // Regression: the backoff slept to its end and the next attempt (or the
+    // next target) still ran after /stop.
+    var stop = std.atomic.Value(bool).init(false);
+    const previous = http_util.currentThreadInterruptFlag();
+    http_util.setThreadInterruptFlag(&stop);
+    defer http_util.setThreadInterruptFlag(previous);
+
+    var primary = MockInnerProvider{ .call_count = 0, .fail_until = 100, .fail_error = error.ProviderError, .supports_tools = false, .name = "primary" };
+    var extra = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "other" };
+    const extras = [_]ProviderEntry{.{ .name = "other", .provider = extra.toProvider() }};
+    // A 3 s backoff between attempts.
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 2, 3000).withExtras(&extras);
+    const prov = reliable.provider();
+    const messages = [_]root.ChatMessage{.{ .role = .user, .content = "hi" }};
+
+    {
+        const stopper = try std.Thread.spawn(.{}, raiseStopAfter, .{ &stop, 100 });
+        const start_ms = std_compat.time.milliTimestamp();
+        const result = prov.chat(std.testing.allocator, .{ .messages = &messages }, "model", 0.7);
+        const elapsed_ms = std_compat.time.milliTimestamp() - start_ms;
+        stopper.join();
+        if (result) |r| {
+            var resp = r;
+            resp.deinit(std.testing.allocator);
+        } else |_| {}
+        try std.testing.expectError(error.CurlInterrupted, result);
+        try std.testing.expect(elapsed_ms < 1500);
+        try std.testing.expectEqual(@as(u32, 1), primary.call_count);
+        try std.testing.expectEqual(@as(u32, 0), extra.call_count);
+    }
+
+    stop.store(false, .release);
+    {
+        const stopper = try std.Thread.spawn(.{}, raiseStopAfter, .{ &stop, 100 });
+        const start_ms = std_compat.time.milliTimestamp();
+        const result = prov.chatWithSystem(std.testing.allocator, null, "hi", "model", 0.7);
+        const elapsed_ms = std_compat.time.milliTimestamp() - start_ms;
+        stopper.join();
+        try std.testing.expectError(error.CurlInterrupted, result);
+        try std.testing.expect(elapsed_ms < 1500);
+        try std.testing.expectEqual(@as(u32, 2), primary.call_count);
+        try std.testing.expectEqual(@as(u32, 0), extra.call_count);
+    }
+}
+
+test "a stop already set starts no attempt" {
+    var stop = std.atomic.Value(bool).init(true);
+    const previous = http_util.currentThreadInterruptFlag();
+    http_util.setThreadInterruptFlag(&stop);
+    defer http_util.setThreadInterruptFlag(previous);
+
+    var primary = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "primary" };
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 2, 50);
+    const prov = reliable.provider();
+    const messages = [_]root.ChatMessage{.{ .role = .user, .content = "hi" }};
+    try std.testing.expectError(error.CurlInterrupted, prov.chatWithSystem(std.testing.allocator, null, "hi", "model", 0.7));
+    try std.testing.expectError(error.CurlInterrupted, prov.chat(std.testing.allocator, .{ .messages = &messages }, "model", 0.7));
+    var rec = StreamRecorder{};
+    defer rec.deinit();
+    try std.testing.expectError(error.CurlInterrupted, prov.streamChat(std.testing.allocator, .{ .messages = &messages }, "model", 0.7, StreamRecorder.onChunk, @ptrCast(&rec)));
+    try std.testing.expectEqual(@as(u32, 0), primary.call_count);
 }
 
 test "model without a fallback chain still falls back across extras" {

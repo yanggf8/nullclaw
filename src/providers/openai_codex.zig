@@ -473,17 +473,23 @@ fn codexStreamRequest(
     // stream, say) leaves curl running with nobody reading its stdout: stop it
     // boundedly. A no-op once the child has been reaped.
     errdefer process_util.abortChild(&child);
+    // /stop (the thread interrupt flag) ends curl, which ends the read loop.
+    var cancel_watch = http_util.CurlCancelWatch.init();
+    try cancel_watch.start(&child);
+    defer cancel_watch.stop();
 
     if (child.stdin) |stdin_file| {
         stdin_file.writeAll(body) catch {
             stdin_file.close();
             child.stdin = null;
+            cancel_watch.stop();
             process_util.abortChild(&child);
-            return error.CurlWriteError;
+            return if (cancel_watch.interrupted()) error.CurlInterrupted else error.CurlWriteError;
         };
         stdin_file.close();
         child.stdin = null;
     } else {
+        cancel_watch.stop();
         process_util.abortChild(&child);
         return error.CurlWriteError;
     }
@@ -581,12 +587,17 @@ fn codexStreamRequest(
         }
     }
 
+    // A stream /stop cut short is no reply: the text so far is not returned
+    // as a partial answer. The errdefer reaps the stopped curl.
+    if (!saw_terminal and cancel_watch.interrupted()) return error.CurlInterrupted;
+
     if (saw_terminal) {
         // Regression: Codex can emit a terminal event before curl exits. Stop the
         // subprocess here so completed streams do not wait on a stalled socket.
         // NOTE: No direct unit test covers the child-kill path here. Under the
         // current Zig/macOS test runner, PATH-based curl interception is not
         // reliable enough for a deterministic subprocess regression test.
+        cancel_watch.stop();
         process_util.abortChild(&child);
         if (accumulated.items.len == 0) return error.NoResponseContent;
         callback(ctx, root.StreamChunk.finalChunk());
@@ -599,15 +610,22 @@ fn codexStreamRequest(
         if (n == 0) break;
     }
 
+    // Stopped (joined) before the reap: a /stop after it must not signal a
+    // reaped, possibly reused, pid. A /stop during the drain still counts.
+    cancel_watch.stop();
+    if (cancel_watch.interrupted()) return error.CurlInterrupted;
     const term = child.wait() catch {
         // The recovery below returns normally, past the errdefer.
         process_util.abortChild(&child);
+        if (cancel_watch.interrupted()) return error.CurlInterrupted;
         if (root.shouldRecoverPartialStream(accumulated.items.len, saw_terminal)) {
             callback(ctx, root.StreamChunk.finalChunk());
             return finalizeCodexStreamResult(allocator, accumulated.items);
         }
         return error.CurlWaitError;
     };
+    // A /stop up to the reap makes a cut stream no reply, partial or not.
+    if (cancel_watch.interrupted()) return error.CurlInterrupted;
     switch (term) {
         .exited => |code| if (code != 0) {
             if (root.shouldRecoverPartialStream(accumulated.items.len, saw_terminal)) {

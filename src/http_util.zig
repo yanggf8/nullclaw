@@ -129,6 +129,62 @@ fn cancelWatcherMain(ctx: *CancelWatcherCtx) void {
     }
 }
 
+/// Test seam: when set, starting a curl cancel watcher fails as if the thread
+/// could not be created, and the child's pid is recorded here so the test can
+/// check that nothing was left running. Always null outside tests;
+/// threadlocal so it cannot reach concurrently running tests.
+pub threadlocal var test_force_cancel_watcher_spawn_failure: ?*std_compat.process.Child.Id = null;
+
+fn spawnCancelWatcher(ctx: *CancelWatcherCtx) std.Thread.SpawnError!std.Thread {
+    if (comptime builtin.is_test) {
+        if (test_force_cancel_watcher_spawn_failure) |pid_out| {
+            pid_out.* = ctx.child.id;
+            return error.SystemResources;
+        }
+    }
+    return std.Thread.spawn(.{}, cancelWatcherMain, .{ctx});
+}
+
+/// The cancel watcher of the curl helpers, also for code that spawns and
+/// reads its own curl child (the provider streaming loops). `start` it right
+/// after the spawn and `defer stop()` it: while it runs, the thread interrupt
+/// flag captured at `init` (/stop) ends the child, which ends the read loop.
+/// The owner still reaps the child, after `stop`; `interrupted` tells it why
+/// curl ended.
+pub const CurlCancelWatch = struct {
+    flag: ?*const AtomicBool,
+    done: AtomicBool = AtomicBool.init(false),
+    thread: ?std.Thread = null,
+    ctx: CancelWatcherCtx = undefined,
+
+    pub fn init() CurlCancelWatch {
+        return .{ .flag = thread_interrupt_flag };
+    }
+
+    /// The watch must stay at this address until `stop`. Fails when a flag
+    /// is set but the watcher thread cannot start: the caller must then end
+    /// the child and fail, not run it with no way for /stop to end it.
+    pub fn start(self: *CurlCancelWatch, child: *std_compat.process.Child) std.Thread.SpawnError!void {
+        const flag = self.flag orelse return;
+        self.ctx = .{ .child = child, .cancel_flag = flag, .done = &self.done };
+        self.thread = try spawnCancelWatcher(&self.ctx);
+    }
+
+    /// Joins the watcher. Call it before reaping or aborting the child (a
+    /// /stop after that would signal a reaped, possibly reused, pid); it is
+    /// idempotent, so it can also be deferred. `interrupted` still works.
+    pub fn stop(self: *CurlCancelWatch) void {
+        self.done.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.thread = null;
+    }
+
+    pub fn interrupted(self: *const CurlCancelWatch) bool {
+        const flag = self.flag orelse return false;
+        return flag.load(.acquire);
+    }
+};
+
 pub const HttpResponse = struct {
     status_code: u16,
     body: []u8,
@@ -921,17 +977,14 @@ fn curlRequestWithProxy(
 
     try child.spawn();
     const cancel_flag = thread_interrupt_flag;
-    var cancel_done = AtomicBool.init(false);
-    var cancel_watcher: ?std.Thread = null;
-    var watcher_ctx: CancelWatcherCtx = undefined;
-    if (cancel_flag) |flag| {
-        watcher_ctx = .{ .child = &child, .cancel_flag = flag, .done = &cancel_done };
-        cancel_watcher = std.Thread.spawn(.{}, cancelWatcherMain, .{&watcher_ctx}) catch null;
-    }
-    defer {
-        cancel_done.store(true, .release);
-        if (cancel_watcher) |t| t.join();
-    }
+    var cancel_watch = CurlCancelWatch.init();
+    cancel_watch.start(&child) catch |err| {
+        process_util.abortChild(&child);
+        return err;
+    };
+    // Stopped (joined) before every reap below as well: a late /stop must
+    // not signal a reaped, possibly reused, pid.
+    defer cancel_watch.stop();
     var stderr_drain: process_util.StderrDrain = .{ .limit = MAX_CURL_STDERR_BYTES };
     defer stderr_drain.deinit();
     stderr_drain.start(&child);
@@ -943,23 +996,27 @@ fn curlRequestWithProxy(
         stdin_file.writeAll(body) catch {
             stdin_file.close();
             child.stdin = null;
+            cancel_watch.stop();
             abortCurlChild(&child, &stderr_drain);
             return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlWriteError;
         };
         stdin_file.close();
         child.stdin = null;
     } else {
+        cancel_watch.stop();
         abortCurlChild(&child, &stderr_drain);
         return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlWriteError;
     }
 
     const stdout = child.stdout.?.readToEndAlloc(allocator, DEFAULT_CURL_POST_MAX_BYTES) catch {
+        cancel_watch.stop();
         abortCurlChild(&child, &stderr_drain);
         return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlReadError;
     };
 
     // Before wait(), which closes the stderr pipe the drain may be reading.
     const stderr_msg = finishStderrCapture(&stderr_drain);
+    cancel_watch.stop();
     const term = child.wait() catch |err| {
         abortCurlChild(&child, &stderr_drain);
         logCurlWaitFailure(method, err, stderr_msg);
@@ -1118,17 +1175,14 @@ fn curlPostWithStatusImpl(
 
     try child.spawn();
     const cancel_flag = thread_interrupt_flag;
-    var cancel_done = AtomicBool.init(false);
-    var cancel_watcher: ?std.Thread = null;
-    var watcher_ctx: CancelWatcherCtx = undefined;
-    if (cancel_flag) |flag| {
-        watcher_ctx = .{ .child = &child, .cancel_flag = flag, .done = &cancel_done };
-        cancel_watcher = std.Thread.spawn(.{}, cancelWatcherMain, .{&watcher_ctx}) catch null;
-    }
-    defer {
-        cancel_done.store(true, .release);
-        if (cancel_watcher) |t| t.join();
-    }
+    var cancel_watch = CurlCancelWatch.init();
+    cancel_watch.start(&child) catch |err| {
+        process_util.abortChild(&child);
+        return err;
+    };
+    // Stopped (joined) before every reap below as well: a late /stop must
+    // not signal a reaped, possibly reused, pid.
+    defer cancel_watch.stop();
     var stderr_drain: process_util.StderrDrain = .{ .limit = MAX_CURL_STDERR_BYTES };
     defer stderr_drain.deinit();
     stderr_drain.start(&child);
@@ -1140,17 +1194,20 @@ fn curlPostWithStatusImpl(
         stdin_file.writeAll(body) catch {
             stdin_file.close();
             child.stdin = null;
+            cancel_watch.stop();
             abortCurlChild(&child, &stderr_drain);
             return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlWriteError;
         };
         stdin_file.close();
         child.stdin = null;
     } else {
+        cancel_watch.stop();
         abortCurlChild(&child, &stderr_drain);
         return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlWriteError;
     }
 
     const stdout = child.stdout.?.readToEndAlloc(allocator, DEFAULT_CURL_POST_MAX_BYTES) catch {
+        cancel_watch.stop();
         abortCurlChild(&child, &stderr_drain);
         return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlReadError;
     };
@@ -1158,6 +1215,7 @@ fn curlPostWithStatusImpl(
 
     // Before wait(), which closes the stderr pipe the drain may be reading.
     const stderr_msg = finishStderrCapture(&stderr_drain);
+    cancel_watch.stop();
     const term = child.wait() catch |err| {
         abortCurlChild(&child, &stderr_drain);
         logCurlWaitFailure("POST", err, stderr_msg);
@@ -1260,17 +1318,14 @@ pub fn curlPostWithStatusHeadersAndTimeoutAndResolve(
 
     try child.spawn();
     const cancel_flag = thread_interrupt_flag;
-    var cancel_done = AtomicBool.init(false);
-    var cancel_watcher: ?std.Thread = null;
-    var watcher_ctx: CancelWatcherCtx = undefined;
-    if (cancel_flag) |flag| {
-        watcher_ctx = .{ .child = &child, .cancel_flag = flag, .done = &cancel_done };
-        cancel_watcher = std.Thread.spawn(.{}, cancelWatcherMain, .{&watcher_ctx}) catch null;
-    }
-    defer {
-        cancel_done.store(true, .release);
-        if (cancel_watcher) |t| t.join();
-    }
+    var cancel_watch = CurlCancelWatch.init();
+    cancel_watch.start(&child) catch |err| {
+        process_util.abortChild(&child);
+        return err;
+    };
+    // Stopped (joined) before every reap below as well: a late /stop must
+    // not signal a reaped, possibly reused, pid.
+    defer cancel_watch.stop();
     var stderr_drain: process_util.StderrDrain = .{ .limit = MAX_CURL_STDERR_BYTES };
     defer stderr_drain.deinit();
     stderr_drain.start(&child);
@@ -1282,17 +1337,20 @@ pub fn curlPostWithStatusHeadersAndTimeoutAndResolve(
         stdin_file.writeAll(body) catch {
             stdin_file.close();
             child.stdin = null;
+            cancel_watch.stop();
             abortCurlChild(&child, &stderr_drain);
             return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlWriteError;
         };
         stdin_file.close();
         child.stdin = null;
     } else {
+        cancel_watch.stop();
         abortCurlChild(&child, &stderr_drain);
         return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlWriteError;
     }
 
     const stdout = child.stdout.?.readToEndAlloc(allocator, 1024 * 1024) catch {
+        cancel_watch.stop();
         abortCurlChild(&child, &stderr_drain);
         return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlReadError;
     };
@@ -1300,6 +1358,7 @@ pub fn curlPostWithStatusHeadersAndTimeoutAndResolve(
 
     // Before wait(), which closes the stderr pipe the drain may be reading.
     const stderr_msg = finishStderrCapture(&stderr_drain);
+    cancel_watch.stop();
     const term = child.wait() catch |err| {
         abortCurlChild(&child, &stderr_drain);
         logCurlWaitFailure("POST", err, stderr_msg);
@@ -1441,17 +1500,14 @@ fn curlGetWithStatusImpl(
 
     try child.spawn();
     const cancel_flag = thread_interrupt_flag;
-    var cancel_done = AtomicBool.init(false);
-    var cancel_watcher: ?std.Thread = null;
-    var watcher_ctx: CancelWatcherCtx = undefined;
-    if (cancel_flag) |flag| {
-        watcher_ctx = .{ .child = &child, .cancel_flag = flag, .done = &cancel_done };
-        cancel_watcher = std.Thread.spawn(.{}, cancelWatcherMain, .{&watcher_ctx}) catch null;
-    }
-    defer {
-        cancel_done.store(true, .release);
-        if (cancel_watcher) |t| t.join();
-    }
+    var cancel_watch = CurlCancelWatch.init();
+    cancel_watch.start(&child) catch |err| {
+        process_util.abortChild(&child);
+        return err;
+    };
+    // Stopped (joined) before every reap below as well: a late /stop must
+    // not signal a reaped, possibly reused, pid.
+    defer cancel_watch.stop();
     var stderr_drain: process_util.StderrDrain = .{ .limit = MAX_CURL_STDERR_BYTES };
     defer stderr_drain.deinit();
     stderr_drain.start(&child);
@@ -1460,6 +1516,7 @@ fn curlGetWithStatusImpl(
     defer stderr_drain.abort(&child);
 
     const stdout = child.stdout.?.readToEndAlloc(allocator, DEFAULT_CURL_GET_MAX_BYTES) catch {
+        cancel_watch.stop();
         abortCurlChild(&child, &stderr_drain);
         return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlReadError;
     };
@@ -1467,6 +1524,7 @@ fn curlGetWithStatusImpl(
 
     // Before wait(), which closes the stderr pipe the drain may be reading.
     const stderr_msg = finishStderrCapture(&stderr_drain);
+    cancel_watch.stop();
     const term = child.wait() catch |err| {
         abortCurlChild(&child, &stderr_drain);
         logCurlWaitFailure("GET", err, stderr_msg);
@@ -1579,17 +1637,14 @@ fn curlGetWithProxyAndResolve(
 
     try child.spawn();
     const cancel_flag = thread_interrupt_flag;
-    var cancel_done = AtomicBool.init(false);
-    var cancel_watcher: ?std.Thread = null;
-    var watcher_ctx: CancelWatcherCtx = undefined;
-    if (cancel_flag) |flag| {
-        watcher_ctx = .{ .child = &child, .cancel_flag = flag, .done = &cancel_done };
-        cancel_watcher = std.Thread.spawn(.{}, cancelWatcherMain, .{&watcher_ctx}) catch null;
-    }
-    defer {
-        cancel_done.store(true, .release);
-        if (cancel_watcher) |t| t.join();
-    }
+    var cancel_watch = CurlCancelWatch.init();
+    cancel_watch.start(&child) catch |err| {
+        process_util.abortChild(&child);
+        return err;
+    };
+    // Stopped (joined) before every reap below as well: a late /stop must
+    // not signal a reaped, possibly reused, pid.
+    defer cancel_watch.stop();
     var stderr_drain: process_util.StderrDrain = .{ .limit = MAX_CURL_STDERR_BYTES };
     defer stderr_drain.deinit();
     stderr_drain.start(&child);
@@ -1598,12 +1653,14 @@ fn curlGetWithProxyAndResolve(
     defer stderr_drain.abort(&child);
 
     const stdout = child.stdout.?.readToEndAlloc(allocator, max_bytes) catch {
+        cancel_watch.stop();
         abortCurlChild(&child, &stderr_drain);
         return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlReadError;
     };
 
     // Before wait(), which closes the stderr pipe the drain may be reading.
     const stderr_msg = finishStderrCapture(&stderr_drain);
+    cancel_watch.stop();
     const term = child.wait() catch |err| {
         abortCurlChild(&child, &stderr_drain);
         logCurlWaitFailure("GET", err, stderr_msg);
@@ -1851,17 +1908,14 @@ pub fn curlGetSSE(
         return error.CurlFailed;
     };
     const cancel_flag = thread_interrupt_flag;
-    var cancel_done = AtomicBool.init(false);
-    var cancel_watcher: ?std.Thread = null;
-    var watcher_ctx: CancelWatcherCtx = undefined;
-    if (cancel_flag) |flag| {
-        watcher_ctx = .{ .child = &child, .cancel_flag = flag, .done = &cancel_done };
-        cancel_watcher = std.Thread.spawn(.{}, cancelWatcherMain, .{&watcher_ctx}) catch null;
-    }
-    defer {
-        cancel_done.store(true, .release);
-        if (cancel_watcher) |t| t.join();
-    }
+    var cancel_watch = CurlCancelWatch.init();
+    cancel_watch.start(&child) catch |err| {
+        process_util.abortChild(&child);
+        return err;
+    };
+    // Stopped (joined) before every reap below as well: a late /stop must
+    // not signal a reaped, possibly reused, pid.
+    defer cancel_watch.stop();
     var stderr_drain: process_util.StderrDrain = .{ .limit = MAX_CURL_STDERR_BYTES };
     defer stderr_drain.deinit();
     stderr_drain.start(&child);
@@ -1870,12 +1924,14 @@ pub fn curlGetSSE(
     defer stderr_drain.abort(&child);
 
     const stdout = child.stdout.?.readToEndAlloc(allocator, 4 * 1024 * 1024) catch {
+        cancel_watch.stop();
         abortCurlChild(&child, &stderr_drain);
         return if (cancel_flag != null and cancel_flag.?.load(.acquire)) error.CurlInterrupted else error.CurlReadError;
     };
 
     // Before wait(), which closes the stderr pipe the drain may be reading.
     const stderr_msg = finishStderrCapture(&stderr_drain);
+    cancel_watch.stop();
     const term = child.wait() catch |err| {
         abortCurlChild(&child, &stderr_drain);
         logCurlWaitFailure("GET-SSE", err, stderr_msg);
@@ -2682,4 +2738,25 @@ test "abortCurlChild ends a TERM-ignoring child boundedly and joins the stderr r
     try std.testing.expectEqual(std_compat.process.Child.Term{ .signal = std.posix.SIG.KILL }, try child.wait());
     try std.testing.expect(elapsed_ns < process_util.timeout_term_grace_ns + 500 * std.time.ns_per_ms);
     try std.testing.expect(!process_util.processExists(pid));
+}
+
+test "curl helpers abort curl and fail when the cancel watcher cannot start" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    // Regression: a failed watcher spawn was dropped (`catch null`) and the
+    // request then ran with no way for /stop to end it.
+    const allocator = std.testing.allocator;
+    var stop = AtomicBool.init(false);
+    const previous = currentThreadInterruptFlag();
+    setThreadInterruptFlag(&stop);
+    defer setThreadInterruptFlag(previous);
+    var child_pid: std_compat.process.Child.Id = 0;
+    test_force_cancel_watcher_spawn_failure = &child_pid;
+    defer test_force_cancel_watcher_spawn_failure = null;
+
+    const result = curlGetSSE(allocator, "http://127.0.0.1:9/", "5");
+    if (result) |body| allocator.free(body) else |_| {}
+    try std.testing.expectError(error.SystemResources, result);
+    try std.testing.expect(child_pid != 0);
+    // Aborted and reaped: no process (not even a zombie) is left.
+    try std.testing.expect(!process_util.processExists(child_pid));
 }

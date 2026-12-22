@@ -59,6 +59,10 @@ pub fn setThreadInterruptFlag(flag: ?*const AtomicBool) void {
     thread_interrupt_flag = flag;
 }
 
+pub fn currentThreadInterruptFlag() ?*const AtomicBool {
+    return thread_interrupt_flag;
+}
+
 /// Result of a child process execution.
 pub const RunResult = struct {
     stdout: []u8,

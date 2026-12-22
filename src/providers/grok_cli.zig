@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const std_compat = @import("compat");
 const fs_compat = @import("../fs_compat.zig");
 const platform = @import("../platform.zig");
+const process_util = @import("../tools/process_util.zig");
 const root = @import("root.zig");
 
 const Provider = root.Provider;
@@ -193,17 +194,16 @@ fn runGrok(
         argv[argc] = arg;
         argc += 1;
     }
-    const result = try std_compat.process.Child.run(.{
-        .allocator = allocator,
-        .argv = argv[0..argc],
+    // process_util.run ends the child on /stop (the thread interrupt flag).
+    const result = try process_util.run(allocator, argv[0..argc], .{
         .max_output_bytes = GrokCliProvider.MAX_OUTPUT_BYTES,
     });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    switch (result.term) {
-        .exited => |code| if (code != 0) return classifyCliFailure(result.stderr),
-        else => return error.CliProcessFailed,
+    defer result.deinit(allocator);
+    // The runtime's shared name for a turn the user cancelled.
+    if (result.interrupted) return error.CurlInterrupted;
+    if (!result.success) {
+        if (result.exit_code != null) return classifyCliFailure(result.stderr);
+        return error.CliProcessFailed;
     }
 
     return parseGrokJson(allocator, result.stdout);

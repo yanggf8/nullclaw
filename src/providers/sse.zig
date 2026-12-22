@@ -16,6 +16,17 @@ const log = std.log.scoped(.provider_sse);
 // argument can hit execve limits long before the total ARG_MAX budget.
 const MAX_INLINE_CURL_BODY_BYTES: usize = 64 * 1024;
 
+/// Test seam: when set, a stream raises this flag right before it waits for
+/// curl, as a /stop arriving in that interval would. Always null outside
+/// tests; threadlocal so it cannot reach concurrently running tests.
+threadlocal var test_stop_before_wait: ?*std.atomic.Value(bool) = null;
+
+fn testStopBeforeWait() void {
+    if (comptime builtin.is_test) {
+        if (test_stop_before_wait) |flag| flag.store(true, .release);
+    }
+}
+
 var curl_fail_fast_arg_mutex: std_compat.sync.Mutex = .{};
 var curl_fail_with_body_supported_cache: ?bool = null;
 const stream_stall_detection_args = [_][]const u8{
@@ -851,6 +862,10 @@ pub fn curlStream(
     // spawned child sees only the startup environ snapshot (src/test_env.zig),
     // so a curl stub cannot be substituted hermetically.
     errdefer process_util.abortChild(&child);
+    // /stop (the thread interrupt flag) ends curl, which ends the read loop.
+    var cancel_watch = http_util.CurlCancelWatch.init();
+    try cancel_watch.start(&child);
+    defer cancel_watch.stop();
     if (log_enabled) {
         const pid: i64 = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(child.id)) else child.id;
         debug_log.info("curl process spawned, pid={d}", .{pid});
@@ -914,6 +929,7 @@ pub fn curlStream(
             }
 
             // Classify the error and keep the provider's message for the CLI.
+            cancel_watch.stop();
             if (try jsonErrorBodyKind(allocator, "stream", json_response.items)) |kind| {
                 _ = child.wait() catch {};
                 return error_classify.kindToError(kind);
@@ -964,6 +980,9 @@ pub fn curlStream(
     if (log_enabled) {
         debug_log.info("stdout stream ended, saw_done={}, accumulated_len={d}, total_stdout={d}", .{ saw_done, accumulated.items.len, total_stdout });
     }
+    // A stream /stop cut short is no reply: the text so far is not returned
+    // as a partial answer. The errdefer reaps the stopped curl.
+    if (!saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
 
     // Parse a trailing line when the stream ends without a final '\n'.
     if (!saw_done and stream_error == null and line_buf.items.len > 0) {
@@ -996,10 +1015,16 @@ pub fn curlStream(
     if (log_enabled) {
         debug_log.info("waiting for curl process to exit...", .{});
     }
+    // Stopped (joined) before the reap: a /stop after it must not signal a
+    // reaped, possibly reused, pid. A /stop during the drain still counts.
+    cancel_watch.stop();
+    if (!saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
+    testStopBeforeWait();
     const term = child.wait() catch |err| {
         // The recovery below returns normally, past the errdefer.
         process_util.abortChild(&child);
         log.err("curlStream child.wait failed: {}", .{err});
+        if (!saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
         if (stream_error) |msg| return failStream("stream", msg);
         if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
             log.warn("curlStream proceeding despite wait failure after partial stream output", .{});
@@ -1012,6 +1037,8 @@ pub fn curlStream(
     if (log_enabled) {
         debug_log.info("curl process terminated: {}", .{term});
     }
+    // A /stop up to the reap makes a cut stream no reply, partial or not.
+    if (!saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
     // A provider error event fails the call whatever curl's exit code; the
     // text received before it is never returned as a reply.
     if (stream_error) |msg| return failStream("stream", msg);
@@ -1388,6 +1415,10 @@ pub fn curlStreamAnthropic(
     // spawned child sees only the startup environ snapshot (src/test_env.zig),
     // so a curl stub cannot be substituted hermetically.
     errdefer process_util.abortChild(&child);
+    // /stop (the thread interrupt flag) ends curl, which ends the read loop.
+    var cancel_watch = http_util.CurlCancelWatch.init();
+    try cancel_watch.start(&child);
+    defer cancel_watch.stop();
 
     // Read stdout line by line, parse Anthropic SSE events
     var stream = AnthropicStream{};
@@ -1401,6 +1432,8 @@ pub fn curlStreamAnthropic(
         if (n == 0) break;
         if (try stream.feedBytes(allocator, read_buf[0..n], callback, ctx)) break;
     }
+    // A stream /stop cut short is no reply (see curlStream).
+    if (!stream.saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
     // A last line without its '\n' (e.g. a trailing error event) still counts.
     try stream.feedEof(allocator, callback, ctx);
 
@@ -1413,10 +1446,16 @@ pub fn curlStreamAnthropic(
     // Every return below goes through `stream.finish`, so `.truncated` survives,
     // and a recorded error event or error body fails the call whatever curl's
     // exit code.
+    // Stopped before the reap; a /stop during the drain still counts (see
+    // curlStream).
+    cancel_watch.stop();
+    if (!stream.saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
+    testStopBeforeWait();
     const term = child.wait() catch |err| {
         // The recovery below returns normally, past the errdefer.
         process_util.abortChild(&child);
         log.err("curlStreamAnthropic child.wait failed: {}", .{err});
+        if (!stream.saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
         if (stream.failed()) return stream.finish(allocator);
         if (root.shouldRecoverPartialStream(stream.accumulated.items.len, stream.saw_done)) {
             log.warn("curlStreamAnthropic proceeding despite wait failure after partial stream output", .{});
@@ -1425,6 +1464,7 @@ pub fn curlStreamAnthropic(
         }
         return error.CurlWaitError;
     };
+    if (!stream.saw_done and cancel_watch.interrupted()) return error.CurlInterrupted;
     if (stream.failed()) return stream.finish(allocator);
     switch (term) {
         .exited => |code| if (code != 0) {
@@ -2479,4 +2519,198 @@ test "formatCurlCommandForLog matches sensitive names, not values" {
     defer allocator.free(out);
     try std.testing.expectEqualStrings("curl -H \"X-Note: session token abc\" https://api.example.com", out);
     try std.testing.expect(std.mem.indexOf(u8, out, "***REDACTED***") == null);
+}
+
+/// Local HTTP server for the stop tests: answers one request with a 200
+/// event stream holding one text delta, then stalls (no end-of-stream event)
+/// with the connection open until curl goes away, at most `stall_ms`.
+const StallingSseServer = struct {
+    const stall_ms: i64 = 3000;
+
+    listener: std_compat.net.Server,
+    events: []const u8,
+    /// Announce a longer body than is sent and close right after the events,
+    /// so curl ends at once with an error exit (partial transfer).
+    close_short: bool = false,
+
+    fn serve(self: *StallingSseServer) void {
+        if (comptime builtin.os.tag == .windows) return;
+        // A request that never comes (curl not started, or ended first) must
+        // not hold the test in accept(): wait for it at most `stall_ms`.
+        var listen_fds = [_]std.posix.pollfd{.{ .fd = self.listener.stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const pending = std.posix.poll(&listen_fds, @intCast(stall_ms)) catch return;
+        if (pending == 0) return;
+        var conn = self.listener.accept() catch return;
+        defer conn.stream.close();
+        var buf: [4096]u8 = undefined;
+        var got: usize = 0;
+        while (std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") == null and got < buf.len) {
+            const n = conn.stream.read(buf[got..]) catch return;
+            if (n == 0) return;
+            got += n;
+        }
+        const head = if (self.close_short)
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\n"
+        else
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        conn.stream.writeAll(head) catch return;
+        conn.stream.writeAll(self.events) catch return;
+        if (self.close_short) return;
+        const deadline = std_compat.time.milliTimestamp() + stall_ms;
+        while (std_compat.time.milliTimestamp() < deadline) {
+            var fds = [_]std.posix.pollfd{.{ .fd = conn.stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&fds, 50) catch return;
+            if (ready > 0) {
+                const n = conn.stream.read(&buf) catch return;
+                if (n == 0) return;
+            }
+        }
+    }
+};
+
+/// Records the stream; sets the thread stop flag once the partial text
+/// arrived, as /stop would while the reply streams.
+const StopOnDeltaRecorder = struct {
+    stop: *std.atomic.Value(bool),
+    stop_on_delta: bool = true,
+    text: std.ArrayListUnmanaged(u8) = .empty,
+    finals: u32 = 0,
+
+    fn onChunk(ctx: *anyopaque, chunk: root.StreamChunk) void {
+        const self: *StopOnDeltaRecorder = @ptrCast(@alignCast(ctx));
+        if (chunk.is_final) {
+            self.finals += 1;
+            return;
+        }
+        self.text.appendSlice(std.testing.allocator, chunk.delta) catch unreachable;
+        if (self.stop_on_delta) self.stop.store(true, .release);
+    }
+};
+
+const StreamStopRun = enum { openai, anthropic };
+
+/// When /stop arrives: while the reply streams (curl is still running), or
+/// right before the stream waits for a curl that already ended with an
+/// error exit after a partial reply.
+const StreamStopWhen = enum { mid_stream, before_wait };
+
+/// Streams a partial reply from a local server and stops it through the
+/// thread interrupt flag: the call must end promptly with
+/// error.CurlInterrupted, not wait for the stall nor return the partial
+/// text as a reply.
+fn expectStreamStopsOnThreadFlag(run: StreamStopRun) !void {
+    try expectStreamStop(run, .mid_stream);
+}
+
+fn expectStreamStop(run: StreamStopRun, when: StreamStopWhen) !void {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    // A configured proxy would carry the request away from the local server.
+    if (try http_util.getProxyFromEnv(allocator)) |proxy| {
+        allocator.free(proxy);
+        return error.SkipZigTest;
+    }
+
+    const addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
+    var server = StallingSseServer{
+        .listener = try addr.listen(.{ .reuse_address = true }),
+        .events = switch (run) {
+            .openai => "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            .anthropic => "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+        },
+        .close_short = when == .before_wait,
+    };
+    defer server.listener.deinit();
+    const server_thread = try std.Thread.spawn(.{}, StallingSseServer.serve, .{&server});
+    defer server_thread.join();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/stream", .{server.listener.listen_address.in.getPort()});
+
+    var stop = std.atomic.Value(bool).init(false);
+    const previous = http_util.currentThreadInterruptFlag();
+    http_util.setThreadInterruptFlag(&stop);
+    defer http_util.setThreadInterruptFlag(previous);
+
+    var rec = StopOnDeltaRecorder{ .stop = &stop, .stop_on_delta = when == .mid_stream };
+    defer rec.text.deinit(allocator);
+    if (when == .before_wait) test_stop_before_wait = &stop;
+    defer test_stop_before_wait = null;
+    const start_ms = std_compat.time.milliTimestamp();
+    const result = switch (run) {
+        .openai => curlStream(allocator, url, "{}", null, &.{}, 10, StopOnDeltaRecorder.onChunk, @ptrCast(&rec)),
+        .anthropic => curlStreamAnthropic(allocator, url, "{}", &.{}, StopOnDeltaRecorder.onChunk, @ptrCast(&rec)),
+    };
+    const elapsed_ms = std_compat.time.milliTimestamp() - start_ms;
+    if (result) |reply| {
+        if (reply.content) |c| allocator.free(c);
+        if (reply.reasoning_content) |r| allocator.free(r);
+        if (reply.model.len > 0) allocator.free(reply.model);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.CurlInterrupted, err);
+    }
+    try std.testing.expectEqualStrings("partial", rec.text.items);
+    // No completion signal for a cancelled stream.
+    try std.testing.expectEqual(@as(u32, 0), rec.finals);
+    // Well under the server's stall: the stop ended curl.
+    try std.testing.expect(elapsed_ms < 2000);
+}
+
+test "curlStream stops on the thread stop flag without returning the partial text" {
+    try expectStreamStopsOnThreadFlag(.openai);
+}
+
+test "curlStreamAnthropic stops on the thread stop flag without returning the partial text" {
+    try expectStreamStopsOnThreadFlag(.anthropic);
+}
+
+test "curlStream does not return the partial text when /stop arrives before its wait" {
+    try expectStreamStop(.openai, .before_wait);
+}
+
+test "curlStreamAnthropic does not return the partial text when /stop arrives before its wait" {
+    try expectStreamStop(.anthropic, .before_wait);
+}
+
+test "curlStream aborts curl and fails when its cancel watcher cannot start" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    // Regression: a failed watcher spawn was dropped and the stream then ran
+    // with no way for /stop to end it.
+    const allocator = std.testing.allocator;
+    const addr = try std_compat.net.Address.resolveIp("127.0.0.1", 0);
+    var server = StallingSseServer{
+        .listener = try addr.listen(.{ .reuse_address = true }),
+        .events = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+    };
+    defer server.listener.deinit();
+    const server_thread = try std.Thread.spawn(.{}, StallingSseServer.serve, .{&server});
+    defer server_thread.join();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/stream", .{server.listener.listen_address.in.getPort()});
+
+    var stop = std.atomic.Value(bool).init(false);
+    const previous = http_util.currentThreadInterruptFlag();
+    http_util.setThreadInterruptFlag(&stop);
+    defer http_util.setThreadInterruptFlag(previous);
+    var child_pid: std_compat.process.Child.Id = 0;
+    http_util.test_force_cancel_watcher_spawn_failure = &child_pid;
+    defer http_util.test_force_cancel_watcher_spawn_failure = null;
+
+    var rec = StopOnDeltaRecorder{ .stop = &stop, .stop_on_delta = false };
+    defer rec.text.deinit(allocator);
+    const start_ms = std_compat.time.milliTimestamp();
+    const result = curlStream(allocator, url, "{}", null, &.{}, 10, StopOnDeltaRecorder.onChunk, @ptrCast(&rec));
+    const elapsed_ms = std_compat.time.milliTimestamp() - start_ms;
+    if (result) |reply| {
+        if (reply.content) |c| allocator.free(c);
+        if (reply.reasoning_content) |r| allocator.free(r);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.SystemResources, err);
+    }
+    try std.testing.expect(child_pid != 0);
+    // Aborted and reaped: no process (not even a zombie) is left.
+    try std.testing.expect(!process_util.processExists(child_pid));
+    try std.testing.expect(elapsed_ms < 2000);
 }

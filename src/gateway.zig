@@ -2875,6 +2875,8 @@ pub fn sendTelegramReply(
 fn userFacingAgentError(err: anyerror) []const u8 {
     return switch (err) {
         error.CurlFailed, error.CurlReadError, error.CurlWaitError, error.CurlWriteError, error.CurlDnsError, error.CurlConnectError, error.CurlTimeout, error.CurlTlsError => "Network error contacting provider. Check base_url, DNS, proxy, and TLS certificates, then try again.",
+        // /stop cancelled the model call.
+        error.CurlInterrupted => "Interrupted by /stop.",
         error.ProviderDoesNotSupportVision => "The current provider does not support image input.",
         error.AllProvidersFailed => "All configured providers failed for this request. Check model/provider compatibility and credentials.",
         error.NoResponseContent => "Model returned an empty response. Please try again.",
@@ -2886,6 +2888,7 @@ fn userFacingAgentError(err: anyerror) []const u8 {
 fn userFacingAgentErrorJson(err: anyerror) []const u8 {
     return switch (err) {
         error.CurlFailed, error.CurlReadError, error.CurlWaitError, error.CurlWriteError, error.CurlDnsError, error.CurlConnectError, error.CurlTimeout, error.CurlTlsError => "{\"error\":\"network error contacting provider\"}",
+        error.CurlInterrupted => "{\"error\":\"interrupted by /stop\"}",
         error.ProviderDoesNotSupportVision => "{\"error\":\"provider does not support image input\"}",
         error.AllProvidersFailed => "{\"error\":\"all providers failed for this request\"}",
         error.NoResponseContent => "{\"error\":\"model returned empty response\"}",
@@ -14007,6 +14010,11 @@ test "userFacingAgentError maps AllProvidersFailed" {
         "All configured providers failed for this request. Check model/provider compatibility and credentials.",
         userFacingAgentError(error.AllProvidersFailed),
     );
+}
+
+test "userFacingAgentError reports a stopped model call as a stop" {
+    try std.testing.expectEqualStrings("Interrupted by /stop.", userFacingAgentError(error.CurlInterrupted));
+    try std.testing.expectEqualStrings("{\"error\":\"interrupted by /stop\"}", userFacingAgentErrorJson(error.CurlInterrupted));
 }
 
 test "userFacingAgentError maps generic error fallback" {

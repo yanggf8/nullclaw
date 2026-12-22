@@ -20,6 +20,7 @@ const ContentPart = providers.ContentPart;
 const ToolSpec = providers.ToolSpec;
 const redaction = @import("../redaction.zig");
 const tools_mod = @import("../tools/root.zig");
+const http_util = @import("../http_util.zig");
 const Tool = tools_mod.Tool;
 const memory_mod = @import("../memory/root.zig");
 const Memory = memory_mod.Memory;
@@ -93,6 +94,35 @@ pub const ProgressSink = struct {
 /// Returns an owned slice allocated with the provided allocator, or null if empty.
 pub const DrainCallback = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!?[]u8;
 
+/// For the span of a model call, the agent's /stop flag is this thread's
+/// interrupt flag for http_util (curl requests and streams) and process_util
+/// (child processes, as the CLI providers run), so /stop cuts the call short.
+/// `end` puts back the flags that were set before (a nested agent's call
+/// inside a tool keeps the outer tool's flag); it is idempotent, so a scope
+/// ended early can still be deferred.
+const ModelCallInterruptScope = struct {
+    prev_http: ?*const std.atomic.Value(bool),
+    prev_process: ?*const std.atomic.Value(bool),
+    active: bool = true,
+
+    fn begin(flag: *const std.atomic.Value(bool)) ModelCallInterruptScope {
+        const scope = ModelCallInterruptScope{
+            .prev_http = http_util.currentThreadInterruptFlag(),
+            .prev_process = tools_mod.process_util.currentThreadInterruptFlag(),
+        };
+        http_util.setThreadInterruptFlag(flag);
+        tools_mod.process_util.setThreadInterruptFlag(flag);
+        return scope;
+    }
+
+    fn end(self: *ModelCallInterruptScope) void {
+        if (!self.active) return;
+        self.active = false;
+        http_util.setThreadInterruptFlag(self.prev_http);
+        tools_mod.process_util.setThreadInterruptFlag(self.prev_process);
+    }
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Agent
 // ═══════════════════════════════════════════════════════════════════════════
@@ -104,6 +134,8 @@ pub const Agent = struct {
         est_completion_tokens: u32 = 0,
         duration_ms: u64 = 0,
         provider_error: bool = false,
+        /// /stop cut the call (or was already pending): not a provider failure.
+        cancelled: bool = false,
     };
 
     pub const ReflectionMetrics = struct {
@@ -835,7 +867,7 @@ pub const Agent = struct {
         const msg = if (summary) |tools|
             try std.fmt.allocPrint(self.allocator, "Interrupted by /stop. Interrupted tools: {s}.", .{tools})
         else
-            try self.allocator.dupe(u8, "Interrupted by /stop. Halting tool execution for this turn.");
+            try self.allocator.dupe(u8, "Interrupted by /stop.");
         errdefer self.allocator.free(msg);
         try self.history.append(self.allocator, .{
             .role = .assistant,
@@ -2072,15 +2104,30 @@ pub const Agent = struct {
         model: []const u8,
         reflection_prompt: []const u8,
     ) ReflectionLlmCallResult {
+        // /stop pending: the call would be cut at once.
+        if (self.isInterruptRequested()) return .{ .cancelled = true };
         const start_ms = std_compat.time.milliTimestamp();
-        const response = self.provider.chatWithSystem(arena, null, reflection_prompt, model, 0.0) catch {
+        var reflection_interrupt = ModelCallInterruptScope.begin(&self.interrupt_requested);
+        defer reflection_interrupt.end();
+        const response = self.provider.chatWithSystem(arena, null, reflection_prompt, model, 0.0) catch |err| {
             const duration_ms: u64 = @intCast(@max(0, std_compat.time.milliTimestamp() - start_ms));
+            if (self.modelCallCancelled(err)) return .{ .duration_ms = duration_ms, .cancelled = true };
             return .{ .duration_ms = duration_ms, .provider_error = true };
         };
+        reflection_interrupt.end();
         const duration_ms: u64 = @intCast(@max(0, std_compat.time.milliTimestamp() - start_ms));
         const est_prompt = estimate_text_tokens(reflection_prompt);
         const est_completion = estimate_text_tokens(response);
         self.recordReflectionEstimate(model, est_prompt, est_completion);
+        // /stop that arrived while the call still succeeded: its tokens were
+        // spent and are counted above, but there is no verdict and no lesson.
+        // (`response` is owned by `arena`.)
+        if (self.isInterruptRequested()) return .{
+            .est_prompt_tokens = est_prompt,
+            .est_completion_tokens = est_completion,
+            .duration_ms = duration_ms,
+            .cancelled = true,
+        };
         const capped_len = @min(response.len, reflection.MAX_RESPONSE_BYTES);
         const capped = response[0..capped_len];
         const verdict = reflection.parseReflectionResult(arena, capped);
@@ -2166,6 +2213,14 @@ pub const Agent = struct {
             return;
         };
         const call = self.runReflectionLlmCall(arena, model, reflection_prompt);
+        if (call.cancelled) {
+            // /stop cut this post-reply bookkeeping: no lesson, no success
+            // attribution. The turn keeps its answer (already in history),
+            // so the stop is spent here and must not stop the next turn.
+            self.clearInterruptRequest();
+            log_reflect.debug("reflection skipped reason=stopped duration_ms={d}", .{call.duration_ms});
+            return;
+        }
         const est_tokens = call.est_prompt_tokens + call.est_completion_tokens;
         log_reflect.debug("reflection invoked model={s} duration_ms={d} estimated_tokens={d}", .{ model, call.duration_ms, est_tokens });
         if (call.verdict == null) {
@@ -2629,6 +2684,9 @@ pub const Agent = struct {
             var response: ChatResponse = undefined;
             var response_attempt: u32 = 1;
             providers.clearLastApiErrorDetail();
+            // /stop reaches the model call (and its retries) from here on.
+            var model_call_interrupt = ModelCallInterruptScope.begin(&self.interrupt_requested);
+            defer model_call_interrupt.end();
             if (is_streaming) {
                 self.recordLlmRequestEvent(turn_model_name, messages);
                 self.logLlmRequest(iteration + 1, 1, turn_model_name, messages, native_tools_enabled, true);
@@ -2651,7 +2709,7 @@ pub const Agent = struct {
                     self.stream_callback.?,
                     self.stream_ctx.?,
                 ) catch |err| retry_stream: {
-                    if (err == error.CurlInterrupted) return self.endTurnOnCancelledCall(err, turn_model_name);
+                    if (self.modelCallCancelled(err)) return self.endTurnOnCancelledCall(err, turn_model_name);
                     const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
                     self.recordLlmFailureEvent(turn_model_name, fail_duration, @errorName(err));
 
@@ -2689,7 +2747,7 @@ pub const Agent = struct {
                             self.stream_callback.?,
                             self.stream_ctx.?,
                         ) catch |retry_err| {
-                            if (retry_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_err, turn_model_name);
+                            if (self.modelCallCancelled(retry_err)) return self.endTurnOnCancelledCall(retry_err, turn_model_name);
                             if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_err);
                             self.emitUsageFailure(turn_model_name);
                             return retry_err;
@@ -2729,7 +2787,7 @@ pub const Agent = struct {
                     turn_model_name,
                     self.temperature,
                 ) catch |err| retry_blk: {
-                    if (err == error.CurlInterrupted) return self.endTurnOnCancelledCall(err, turn_model_name);
+                    if (self.modelCallCancelled(err)) return self.endTurnOnCancelledCall(err, turn_model_name);
                     // Record the failed attempt
                     const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
                     self.recordLlmFailureEvent(turn_model_name, fail_duration, @errorName(err));
@@ -2766,7 +2824,7 @@ pub const Agent = struct {
                             turn_model_name,
                             self.temperature,
                         ) catch |retry_err| {
-                            if (retry_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_err, turn_model_name);
+                            if (self.modelCallCancelled(retry_err)) return self.endTurnOnCancelledCall(retry_err, turn_model_name);
                             if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_err);
                             self.emitUsageFailure(turn_model_name);
                             return retry_err;
@@ -2806,7 +2864,7 @@ pub const Agent = struct {
                             turn_model_name,
                             self.temperature,
                         ) catch |retry_after_compact_err| {
-                            if (retry_after_compact_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_after_compact_err, turn_model_name);
+                            if (self.modelCallCancelled(retry_after_compact_err)) return self.endTurnOnCancelledCall(retry_after_compact_err, turn_model_name);
                             if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_after_compact_err);
                             self.emitUsageFailure(turn_model_name);
                             return retry_after_compact_err;
@@ -2840,7 +2898,7 @@ pub const Agent = struct {
                         turn_model_name,
                         self.temperature,
                     ) catch |retry_err| {
-                        if (retry_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_err, turn_model_name);
+                        if (self.modelCallCancelled(retry_err)) return self.endTurnOnCancelledCall(retry_err, turn_model_name);
                         // Context exhaustion recovery: if we have enough history,
                         // force-compress and retry once more
                         if (self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and self.forceCompressHistory()) {
@@ -2871,7 +2929,7 @@ pub const Agent = struct {
                                 turn_model_name,
                                 self.temperature,
                             ) catch |retry_after_compact_err| {
-                                if (retry_after_compact_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_after_compact_err, turn_model_name);
+                                if (self.modelCallCancelled(retry_after_compact_err)) return self.endTurnOnCancelledCall(retry_after_compact_err, turn_model_name);
                                 if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_after_compact_err);
                                 self.emitUsageFailure(turn_model_name);
                                 return retry_after_compact_err;
@@ -2884,6 +2942,11 @@ pub const Agent = struct {
                 };
                 self.traceTiming("provider_chat_done");
             }
+            model_call_interrupt.end();
+            // /stop that arrived while the call still succeeded (a provider
+            // that does not honour the flag, or an answer completing just as
+            // /stop came): the turn stops and the answer is dropped.
+            if (self.isInterruptRequested()) return self.endTurnOnStoppedAnswer(&response, turn_model_name);
             self.logLlmResponse(iteration + 1, response_attempt, &response);
             // Reflects the turn's final response: a later complete reply (empty-reply
             // retry, tool follow-up) clears an earlier truncated one.
@@ -3078,6 +3141,19 @@ pub const Agent = struct {
                     if (should_reflect_for_judge) {
                         const ctx = self.buildReflectionContextForCandidate(final_text);
                         const judge_call = self.reflectOnTurnForJudge(arena, ctx, true);
+                        // /stop during (or before) the judge call: the turn
+                        // stops; the judged candidate is not its answer.
+                        if (judge_call.cancelled or self.isInterruptRequested()) {
+                            log_judge.debug("judge stopped by /stop", .{});
+                            // `response` has no errdefer; the candidate texts
+                            // do, so they are freed only once the fallible
+                            // stop reply exists.
+                            self.freeResponseFields(&response);
+                            const stop_reply = try self.interruptedReply();
+                            self.allocator.free(final_text);
+                            self.allocator.free(base_text);
+                            return stop_reply;
+                        }
                         const judge_model = self.reflect_model orelse self.model_name;
                         const judge_est_tokens = judge_call.est_prompt_tokens + judge_call.est_completion_tokens;
                         log_judge.debug("judge invoked model={s} duration_ms={d} estimated_tokens={d}", .{ judge_model, judge_call.duration_ms, judge_est_tokens });
@@ -3378,6 +3454,8 @@ pub const Agent = struct {
         const summary_timer_start = std_compat.time.milliTimestamp();
         self.recordLlmRequestEvent(self.model_name, send_summary_messages);
         self.logLlmRequest(self.max_tool_iterations + 1, 1, self.model_name, send_summary_messages, false, false);
+        var summary_interrupt = ModelCallInterruptScope.begin(&self.interrupt_requested);
+        defer summary_interrupt.end();
         var summary_response = self.provider.chat(
             self.allocator,
             .{
@@ -3393,6 +3471,8 @@ pub const Agent = struct {
             self.model_name,
             self.temperature,
         ) catch |err| {
+            // /stop cut the summary call: the turn gets the stop reply.
+            if (self.isInterruptRequested()) return self.endTurnOnCancelledCall(err, self.model_name);
             const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - summary_timer_start)));
             self.recordLlmFailureEvent(self.model_name, fail_duration, @errorName(err));
             const fallback = try std.fmt.allocPrint(self.allocator, "[Tool iteration limit: {d}/{d}] Could not produce a summary. Try /new and repeat your request.", .{ self.max_tool_iterations, self.max_tool_iterations });
@@ -3401,6 +3481,10 @@ pub const Agent = struct {
             self.finishTurnReflection(summary_arena.allocator(), .degraded);
             return fallback;
         };
+        summary_interrupt.end();
+        // /stop that arrived while the summary call still succeeded: the turn
+        // stops (see the main model call).
+        if (self.isInterruptRequested()) return self.endTurnOnStoppedAnswer(&summary_response, self.model_name);
         self.logLlmResponse(self.max_tool_iterations + 1, 1, &summary_response);
         self.last_turn_truncated = summary_response.truncated;
         const summary_duration_ms: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - summary_timer_start)));
@@ -4115,13 +4199,50 @@ pub const Agent = struct {
         });
     }
 
-    /// A provider call the user cancelled (`error.CurlInterrupted`) ends the
+    /// The model call failed because the user stopped it: it reported the
+    /// cancel (`error.CurlInterrupted`), or it failed some other way while
+    /// /stop is pending (a provider that maps the cut request to its own
+    /// error). No retry or recovery may run after that.
+    fn modelCallCancelled(self: *const Agent, err: anyerror) bool {
+        return err == error.CurlInterrupted or self.isInterruptRequested();
+    }
+
+    /// A provider call the user cancelled (see `modelCallCancelled`) ends the
     /// turn at once: no retry, no compaction retry, no route degradation. With
     /// /stop requested the turn gets the usual stop reply, else the error.
     fn endTurnOnCancelledCall(self: *Agent, err: anyerror, model_name: []const u8) anyerror![]const u8 {
         self.emitUsageFailure(model_name);
         if (self.isInterruptRequested()) return self.interruptedReply();
         return err;
+    }
+
+    /// A model call answered while /stop was pending: the turn stops and the
+    /// answer is dropped (no history), but its tokens were really spent, so
+    /// they count in the agent's totals and in the usage record (and with it
+    /// the cost tracker), the record marked as not successful. Frees the
+    /// response; returns the stop reply.
+    fn endTurnOnStoppedAnswer(self: *Agent, response: *ChatResponse, model_name: []const u8) ![]const u8 {
+        // The same normalization as a successful answer's usage.
+        var usage = response.usage;
+        if (usage.total_tokens == 0 and (usage.prompt_tokens > 0 or usage.completion_tokens > 0)) {
+            usage.total_tokens = usage.prompt_tokens +| usage.completion_tokens;
+        }
+        const text = response.contentOrEmpty();
+        if (usage.total_tokens == 0 and usage.prompt_tokens == 0 and usage.completion_tokens == 0 and text.len > 0) {
+            usage.completion_tokens = estimate_text_tokens(text);
+            usage.total_tokens = usage.completion_tokens;
+        }
+        response.usage = usage;
+        self.total_tokens += usage.total_tokens;
+        self.total_cost_usd += cost_mod.TokenUsage.fromProviders(model_name, usage).cost();
+        self.last_turn_usage = usage;
+        if (usage.total_tokens > 0) {
+            const usage_metric = observability.ObserverMetric{ .tokens_used = usage.total_tokens };
+            self.observer.recordMetric(&usage_metric);
+        }
+        self.emitUsageRecord(response, false);
+        self.freeResponseFields(response);
+        return self.interruptedReply();
     }
 
     fn emitUsageFailure(self: *Agent, model_name: []const u8) void {
@@ -7624,6 +7745,658 @@ test "hard stop mock interruption lists exactly interrupted tool" {
     try std.testing.expect(std.mem.indexOf(u8, response, "Interrupted by /stop") != null);
     try std.testing.expect(std.mem.indexOf(u8, response, "hard_stop_probe") != null);
     try std.testing.expectEqual(@as(usize, 1), provider_state.call_count);
+}
+
+/// Test provider for /stop during the agent's own model call. Its first
+/// `chat` / `streamChat` blocks the way a real request does until /stop
+/// reaches it through this thread's interrupt flags, or gives up after a bound:
+/// - `.curl` polls http_util's thread flag, as the curl cancel watcher does,
+///   and fails with error.CurlInterrupted once it is set;
+/// - `.cli` runs a child through process_util.run, which ends it on
+///   process_util's thread flag, and maps `interrupted` to
+///   error.CurlInterrupted, as muse_cli does.
+/// A first call that never sees /stop fails with `give_up_error`, or else
+/// answers "late answer" (a reply that ignored the stop). Later calls answer
+/// "second answer" at once and note whether a /stop flag was already set.
+const ModelCallStopProbe = struct {
+    const Self = @This();
+    const give_up_ms: i64 = 3000;
+
+    mode: enum { curl, cli } = .curl,
+    /// Which call blocks: the turn's model call (`chat` / `streamChat`), or
+    /// `chatWithSystem` (the completion judge and reflection calls); the
+    /// other kind answers "candidate answer" at once.
+    block_on: enum { chat, system } = .chat,
+    /// Streamed before the first call blocks (streamChat only).
+    stream_partial: []const u8 = "",
+    give_up_error: ?anyerror = null,
+    calls: u32 = 0,
+    started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    saw_stop: bool = false,
+    stale_stop_on_entry: bool = false,
+
+    const vtable = Provider.VTable{
+        .chatWithSystem = chatWithSystem,
+        .chat = chat,
+        .supportsNativeTools = supportsNativeTools,
+        .getName = getName,
+        .deinit = deinitFn,
+        .supports_streaming = supportsStreaming,
+        .stream_chat = streamChat,
+    };
+
+    fn provider(self: *Self) Provider {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn httpStopFlagSet() bool {
+        const flag = http_util.currentThreadInterruptFlag() orelse return false;
+        return flag.load(.acquire);
+    }
+
+    /// error.CurlInterrupted on /stop; on giving up, `give_up_error` or void.
+    fn waitForStop(self: *Self, allocator: std.mem.Allocator) anyerror!void {
+        self.started.store(true, .release);
+        switch (self.mode) {
+            .curl => {
+                const deadline = std_compat.time.milliTimestamp() + give_up_ms;
+                while (std_compat.time.milliTimestamp() < deadline) {
+                    if (httpStopFlagSet()) {
+                        self.saw_stop = true;
+                        return error.CurlInterrupted;
+                    }
+                    std_compat.thread.sleep(5 * std.time.ns_per_ms);
+                }
+            },
+            .cli => {
+                const result = try tools_mod.process_util.run(allocator, &.{ "sh", "-c", "sleep 3" }, .{});
+                defer result.deinit(allocator);
+                if (result.interrupted) {
+                    self.saw_stop = true;
+                    return error.CurlInterrupted;
+                }
+            },
+        }
+        if (self.give_up_error) |err| return err;
+    }
+
+    fn isFirstCall(self: *Self) bool {
+        self.calls += 1;
+        if (self.calls == 1) return true;
+        if (httpStopFlagSet()) self.stale_stop_on_entry = true;
+        return false;
+    }
+
+    /// Not a verdict: the judge treats it as a parse failure.
+    fn chatWithSystem(ptr: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        if (self.block_on == .system and self.isFirstCall()) try self.waitForStop(allocator);
+        return allocator.dupe(u8, "");
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        var text: []const u8 = "second answer";
+        if (self.block_on == .system) {
+            text = "candidate answer";
+        } else if (self.isFirstCall()) {
+            try self.waitForStop(allocator);
+            text = "late answer";
+        }
+        return .{
+            .content = try allocator.dupe(u8, text),
+            .usage = .{ .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15 },
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn streamChat(
+        ptr: *anyopaque,
+        allocator: std.mem.Allocator,
+        _: providers.ChatRequest,
+        _: []const u8,
+        _: f64,
+        callback: providers.StreamCallback,
+        callback_ctx: *anyopaque,
+    ) anyerror!providers.StreamChatResult {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        var text: []const u8 = "second answer";
+        if (self.isFirstCall()) {
+            if (self.stream_partial.len > 0) callback(callback_ctx, providers.StreamChunk.textDelta(self.stream_partial));
+            try self.waitForStop(allocator);
+            text = "late answer";
+        }
+        callback(callback_ctx, providers.StreamChunk.textDelta(text));
+        callback(callback_ctx, providers.StreamChunk.finalChunk());
+        return .{
+            .content = try allocator.dupe(u8, text),
+            .usage = .{ .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15 },
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return false;
+    }
+
+    fn supportsStreaming(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "model-call-stop-probe";
+    }
+
+    fn deinitFn(_: *anyopaque) void {}
+};
+
+/// Answers every call at once and counts them: a fallback that must not run.
+const StopProbeFallback = struct {
+    const Self = @This();
+    calls: u32 = 0,
+
+    const vtable = Provider.VTable{
+        .chatWithSystem = chatWithSystem,
+        .chat = chat,
+        .supportsNativeTools = supportsNativeTools,
+        .getName = getName,
+        .deinit = deinitFn,
+    };
+
+    fn provider(self: *Self) Provider {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn chatWithSystem(ptr: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        return allocator.dupe(u8, "fallback answer");
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        return .{ .content = try allocator.dupe(u8, "fallback answer"), .model = try allocator.dupe(u8, "fallback-model") };
+    }
+
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return false;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "stop-probe-fallback";
+    }
+
+    fn deinitFn(_: *anyopaque) void {}
+};
+
+const StopProbeUsage = struct {
+    successes: u32 = 0,
+    failures: u32 = 0,
+    /// Tokens carried by the records not marked successful.
+    failed_tokens: u64 = 0,
+
+    fn record(ctx: *anyopaque, rec: Agent.UsageRecord) void {
+        const self: *StopProbeUsage = @ptrCast(@alignCast(ctx));
+        if (rec.success) {
+            self.successes += 1;
+        } else {
+            self.failures += 1;
+            self.failed_tokens += rec.usage.total_tokens;
+        }
+    }
+};
+
+const StopProbeStream = struct {
+    text: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn onChunk(ctx: *anyopaque, chunk: providers.StreamChunk) void {
+        const self: *StopProbeStream = @ptrCast(@alignCast(ctx));
+        if (!chunk.is_final and chunk.delta.len > 0) {
+            self.text.appendSlice(std.testing.allocator, chunk.delta) catch unreachable;
+        }
+    }
+};
+
+/// Calls /stop (requestInterrupt) shortly after the probe's model call began.
+fn stopWhenModelCallStarts(agent: *Agent, started: *const std.atomic.Value(bool)) void {
+    const deadline = std_compat.time.milliTimestamp() + 5000;
+    while (!started.load(.acquire) and std_compat.time.milliTimestamp() < deadline) {
+        std_compat.thread.sleep(5 * std.time.ns_per_ms);
+    }
+    std_compat.thread.sleep(30 * std.time.ns_per_ms);
+    agent.requestInterrupt();
+}
+
+/// Turn 1 gets /stop while its model call runs: it must end promptly with the
+/// stop reply, keep nothing of the cancelled answer, and count no usage as a
+/// success. Turn 2 must run normally: the stale /stop is gone.
+fn expectModelCallStopThenNextTurnRuns(prov: Provider, probe: *ModelCallStopProbe, streaming: bool) !void {
+    try expectModelCallStopWithToolLimit(prov, probe, streaming, 4);
+}
+
+/// `max_tool_iterations = 0` makes the turn's only model call the
+/// tool-limit summary call.
+fn expectModelCallStopWithToolLimit(prov: Provider, probe: *ModelCallStopProbe, streaming: bool, max_tool_iterations: u32) !void {
+    const allocator = std.testing.allocator;
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = prov,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = max_tool_iterations,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+    var usage = StopProbeUsage{};
+    agent.usage_record_callback = StopProbeUsage.record;
+    agent.usage_record_ctx = @ptrCast(&usage);
+    var streamed = StopProbeStream{};
+    defer streamed.text.deinit(allocator);
+    if (streaming) {
+        agent.stream_callback = StopProbeStream.onChunk;
+        agent.stream_ctx = @ptrCast(&streamed);
+    }
+
+    const stopper = try std.Thread.spawn(.{}, stopWhenModelCallStarts, .{ &agent, &probe.started });
+    const start_ms = std_compat.time.milliTimestamp();
+    const first = agent.turn("hello") catch |err| {
+        stopper.join();
+        return err;
+    };
+    const elapsed_ms = std_compat.time.milliTimestamp() - start_ms;
+    stopper.join();
+    defer allocator.free(first);
+
+    try std.testing.expect(std.mem.startsWith(u8, first, "Interrupted by /stop"));
+    try std.testing.expect(probe.saw_stop);
+    // Well under the probe's give-up bound: the stop reached the call.
+    try std.testing.expect(elapsed_ms < 2000);
+
+    // History ends user message, stop reply; nothing of the cancelled answer.
+    const items = agent.history.items;
+    try std.testing.expect(items.len >= 2);
+    try std.testing.expect(items[items.len - 1].role == .assistant);
+    try std.testing.expectEqualStrings(first, items[items.len - 1].content);
+    try std.testing.expect(items[items.len - 2].role == .user);
+    for (items) |msg| {
+        try std.testing.expect(std.mem.indexOf(u8, msg.content, "late answer") == null);
+        if (probe.stream_partial.len > 0) {
+            try std.testing.expect(std.mem.indexOf(u8, msg.content, probe.stream_partial) == null);
+        }
+    }
+
+    // The cancelled call is a failed usage record and adds no tokens.
+    try std.testing.expectEqual(@as(u32, 0), usage.successes);
+    try std.testing.expectEqual(@as(u32, 1), usage.failures);
+    try std.testing.expectEqual(@as(u64, 0), agent.total_tokens);
+
+    // The thread's interrupt flags no longer point at this agent's flag.
+    try std.testing.expect(http_util.currentThreadInterruptFlag() == null);
+    try std.testing.expect(!agent.interrupt_requested.load(.acquire));
+
+    const second = try agent.turn("again");
+    defer allocator.free(second);
+    // (The tool-limit summary reply carries a "[Tool iteration limit]" prefix.)
+    try std.testing.expect(std.mem.endsWith(u8, second, "second answer"));
+    try std.testing.expect(!probe.stale_stop_on_entry);
+    try std.testing.expectEqual(@as(u32, 2), probe.calls);
+    try std.testing.expectEqual(@as(u32, 1), usage.successes);
+}
+
+test "stop during a curl model call ends the turn with the stop reply and the next turn runs" {
+    var probe = ModelCallStopProbe{};
+    try expectModelCallStopThenNextTurnRuns(probe.provider(), &probe, false);
+}
+
+test "stop during a streaming model call keeps no partial text in history" {
+    var probe = ModelCallStopProbe{ .stream_partial = "half an ans" };
+    try expectModelCallStopThenNextTurnRuns(probe.provider(), &probe, true);
+}
+
+test "stop during a CLI provider model call ends its child through process_util" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var probe = ModelCallStopProbe{ .mode = .cli };
+    try expectModelCallStopThenNextTurnRuns(probe.provider(), &probe, false);
+}
+
+test "stop during the tool-limit summary call ends the turn with the stop reply" {
+    var probe = ModelCallStopProbe{};
+    try expectModelCallStopWithToolLimit(probe.provider(), &probe, false, 0);
+}
+
+test "interruption reply without interrupted tools is exactly the stop notice" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+
+    agent.requestInterrupt();
+    const response = try agent.turn("hello");
+    defer allocator.free(response);
+    try std.testing.expectEqualStrings("Interrupted by /stop.", response);
+}
+
+test "stop during the completion judge call ends the turn with the stop reply" {
+    const allocator = std.testing.allocator;
+    var probe = ModelCallStopProbe{ .block_on = .system };
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = probe.provider(),
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 4,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+        .judge_after_turn = true,
+    };
+    defer agent.deinit();
+
+    const stopper = try std.Thread.spawn(.{}, stopWhenModelCallStarts, .{ &agent, &probe.started });
+    const start_ms = std_compat.time.milliTimestamp();
+    const first = agent.turn("hello") catch |err| {
+        stopper.join();
+        return err;
+    };
+    const elapsed_ms = std_compat.time.milliTimestamp() - start_ms;
+    stopper.join();
+    defer allocator.free(first);
+
+    try std.testing.expect(std.mem.startsWith(u8, first, "Interrupted by /stop"));
+    try std.testing.expect(probe.saw_stop);
+    try std.testing.expect(elapsed_ms < 2000);
+    // The judged candidate is not kept as the turn's answer.
+    for (agent.history.items) |msg| {
+        try std.testing.expect(std.mem.indexOf(u8, msg.content, "candidate answer") == null);
+    }
+    try std.testing.expect(http_util.currentThreadInterruptFlag() == null);
+    try std.testing.expect(!agent.interrupt_requested.load(.acquire));
+
+    // Next turn: the judge answers (no verdict), so the candidate stands.
+    const second = try agent.turn("again");
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings("candidate answer", second);
+    try std.testing.expect(!probe.stale_stop_on_entry);
+}
+
+test "stop during a reflection call ends that call promptly" {
+    const allocator = std.testing.allocator;
+    var probe = ModelCallStopProbe{ .block_on = .system };
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    agent.provider = probe.provider();
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+
+    const stopper = try std.Thread.spawn(.{}, stopWhenModelCallStarts, .{ &agent, &probe.started });
+    const start_ms = std_compat.time.milliTimestamp();
+    const call = agent.runReflectionLlmCall(arena_state.allocator(), "test-model", "reflect");
+    const elapsed_ms = std_compat.time.milliTimestamp() - start_ms;
+    stopper.join();
+
+    try std.testing.expect(probe.saw_stop);
+    try std.testing.expect(elapsed_ms < 2000);
+    try std.testing.expect(call.verdict == null);
+    try std.testing.expect(call.cancelled);
+    try std.testing.expect(!call.provider_error);
+    // Nothing was estimated for a call that did not answer.
+    try std.testing.expectEqual(@as(usize, 0), agent.reflection_estimated_tokens);
+    try std.testing.expect(http_util.currentThreadInterruptFlag() == null);
+}
+
+/// Test provider whose call raises /stop (the agent's interrupt flag) and
+/// then succeeds anyway, as a provider that does not honour the flag, or an
+/// answer completing just as /stop arrived, does. `on` picks the call that
+/// does it: the turn's model call (`chat` / `streamChat`, first call only)
+/// or `chatWithSystem` (the judge and reflection calls, first call only).
+const StopThenAnswerProvider = struct {
+    const Self = @This();
+
+    stop: *std.atomic.Value(bool),
+    on: enum { chat, system } = .chat,
+    chat_calls: u32 = 0,
+    system_calls: u32 = 0,
+    /// When set, the judge call makes the agent's next allocation fail.
+    fail_after_system: ?*std.testing.FailingAllocator = null,
+
+    const vtable = Provider.VTable{
+        .chatWithSystem = chatWithSystem,
+        .chat = chat,
+        .supportsNativeTools = supportsNativeTools,
+        .getName = getName,
+        .deinit = deinitFn,
+        .supports_streaming = supportsStreaming,
+        .stream_chat = streamChat,
+    };
+
+    fn provider(self: *Self) Provider {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn raiseOnFirstChat(self: *Self) void {
+        self.chat_calls += 1;
+        if (self.on == .chat and self.chat_calls == 1) self.stop.store(true, .release);
+    }
+
+    /// Not a verdict (a parse failure); arena-owned by the caller, so a
+    /// literal is fine.
+    fn chatWithSystem(ptr: *anyopaque, _: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.system_calls += 1;
+        if (self.on == .system and self.system_calls == 1) {
+            self.stop.store(true, .release);
+            if (self.fail_after_system) |failing| failing.fail_index = failing.alloc_index;
+        }
+        return "";
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.raiseOnFirstChat();
+        return .{
+            .content = try allocator.dupe(u8, "stop-then-answer reply"),
+            .usage = .{ .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15 },
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn streamChat(
+        ptr: *anyopaque,
+        allocator: std.mem.Allocator,
+        _: providers.ChatRequest,
+        _: []const u8,
+        _: f64,
+        callback: providers.StreamCallback,
+        callback_ctx: *anyopaque,
+    ) anyerror!providers.StreamChatResult {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.raiseOnFirstChat();
+        callback(callback_ctx, providers.StreamChunk.textDelta("stop-then-answer reply"));
+        callback(callback_ctx, providers.StreamChunk.finalChunk());
+        return .{
+            .content = try allocator.dupe(u8, "stop-then-answer reply"),
+            .usage = .{ .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15 },
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return false;
+    }
+
+    fn supportsStreaming(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "stop-then-answer";
+    }
+
+    fn deinitFn(_: *anyopaque) void {}
+};
+
+fn stopThenAnswerAgent(allocator: std.mem.Allocator, prov: Provider, max_tool_iterations: u32) !Agent {
+    var noop = observability.NoopObserver{};
+    return Agent{
+        .allocator = allocator,
+        .provider = prov,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = max_tool_iterations,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+}
+
+/// A /stop raised during a model call that then succeeds: the turn must
+/// stop and keep nothing of the answer; its spent tokens count, in a usage
+/// record not marked successful. The next turn answers normally.
+fn expectStopDuringSuccessfulCall(streaming: bool, max_tool_iterations: u32) !void {
+    const allocator = std.testing.allocator;
+    var stop_holder = std.atomic.Value(bool).init(false);
+    var prov_state = StopThenAnswerProvider{ .stop = &stop_holder };
+    var agent = try stopThenAnswerAgent(allocator, prov_state.provider(), max_tool_iterations);
+    defer agent.deinit();
+    prov_state.stop = &agent.interrupt_requested;
+    var usage = StopProbeUsage{};
+    agent.usage_record_callback = StopProbeUsage.record;
+    agent.usage_record_ctx = @ptrCast(&usage);
+    var streamed = StopProbeStream{};
+    defer streamed.text.deinit(allocator);
+    if (streaming) {
+        agent.stream_callback = StopProbeStream.onChunk;
+        agent.stream_ctx = @ptrCast(&streamed);
+    }
+
+    const first = try agent.turn("hello");
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings("Interrupted by /stop.", first);
+    for (agent.history.items) |msg| {
+        try std.testing.expect(std.mem.indexOf(u8, msg.content, "stop-then-answer reply") == null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), usage.successes);
+    try std.testing.expectEqual(@as(u32, 1), usage.failures);
+    // The provider reported 15 tokens for the dropped answer.
+    try std.testing.expectEqual(@as(u64, 15), usage.failed_tokens);
+    try std.testing.expectEqual(@as(u64, 15), agent.total_tokens);
+    try std.testing.expect(!agent.interrupt_requested.load(.acquire));
+
+    const second = try agent.turn("again");
+    defer allocator.free(second);
+    try std.testing.expect(std.mem.endsWith(u8, second, "stop-then-answer reply"));
+    try std.testing.expectEqual(@as(u32, 1), usage.successes);
+}
+
+test "a stop raised while the model call succeeds ends the turn with the stop reply" {
+    try expectStopDuringSuccessfulCall(false, 4);
+}
+
+test "a stop raised while a streaming model call succeeds ends the turn with the stop reply" {
+    try expectStopDuringSuccessfulCall(true, 4);
+}
+
+test "a stop raised while the tool-limit summary call succeeds ends the turn with the stop reply" {
+    try expectStopDuringSuccessfulCall(false, 0);
+}
+
+test "judge stop path frees the candidate once when the stop reply cannot be allocated" {
+    // Regression: the judge stop path freed the candidate texts, then a
+    // failed stop-reply allocation ran their errdefers and freed them again.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = failing.allocator();
+    var stop_holder = std.atomic.Value(bool).init(false);
+    var prov_state = StopThenAnswerProvider{ .stop = &stop_holder, .on = .system, .fail_after_system = &failing };
+    var agent = try stopThenAnswerAgent(allocator, prov_state.provider(), 4);
+    defer agent.deinit();
+    agent.judge_after_turn = true;
+    prov_state.stop = &agent.interrupt_requested;
+
+    try std.testing.expectError(error.OutOfMemory, agent.turn("hello"));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(@as(u32, 1), prov_state.system_calls);
+}
+
+test "a stop raised while a reflection call succeeds marks the call cancelled" {
+    const allocator = std.testing.allocator;
+    var stop_holder = std.atomic.Value(bool).init(false);
+    var prov_state = StopThenAnswerProvider{ .stop = &stop_holder, .on = .system };
+    var agent = try stopThenAnswerAgent(allocator, prov_state.provider(), 4);
+    defer agent.deinit();
+    prov_state.stop = &agent.interrupt_requested;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+
+    const call = agent.runReflectionLlmCall(arena_state.allocator(), "test-model", "reflect");
+    try std.testing.expect(call.cancelled);
+    try std.testing.expect(call.verdict == null);
+    // The call ran: its estimated tokens are counted.
+    try std.testing.expect(call.est_prompt_tokens > 0);
+    try std.testing.expectEqual(@as(usize, call.est_prompt_tokens + call.est_completion_tokens), agent.reflection_estimated_tokens);
+}
+
+test "a stop during the post-turn reflection keeps the answer and is consumed" {
+    // max_tool_iterations 0: the summary answer is the turn's reply and the
+    // exhausted outcome always runs reflection after it.
+    const allocator = std.testing.allocator;
+    var stop_holder = std.atomic.Value(bool).init(false);
+    var prov_state = StopThenAnswerProvider{ .stop = &stop_holder, .on = .system };
+    var agent = try stopThenAnswerAgent(allocator, prov_state.provider(), 0);
+    defer agent.deinit();
+    prov_state.stop = &agent.interrupt_requested;
+    agent.reflect_after_turn = true;
+
+    const first = try agent.turn("hello");
+    defer allocator.free(first);
+    // Reflection is bookkeeping after the reply: the turn keeps its answer.
+    try std.testing.expect(std.mem.endsWith(u8, first, "stop-then-answer reply"));
+    try std.testing.expectEqual(@as(u32, 1), prov_state.system_calls);
+    const last = agent.history.items[agent.history.items.len - 1];
+    try std.testing.expect(last.role == .assistant);
+    try std.testing.expect(std.mem.endsWith(u8, last.content, "stop-then-answer reply"));
+    // The /stop that cut reflection is consumed, not left for the next turn.
+    try std.testing.expect(!agent.interrupt_requested.load(.acquire));
+
+    const second = try agent.turn("again");
+    defer allocator.free(second);
+    try std.testing.expect(std.mem.endsWith(u8, second, "stop-then-answer reply"));
+    try std.testing.expectEqual(@as(u32, 2), prov_state.chat_calls);
+    try std.testing.expectEqual(@as(u32, 2), prov_state.system_calls);
+}
+
+test "stop during a ReliableProvider model call runs no fallback provider" {
+    // A primary that never saw the stop would fail and hand over to the extra.
+    var probe = ModelCallStopProbe{ .give_up_error = error.ProviderError };
+    var fallback = StopProbeFallback{};
+    const extras = [_]providers.reliable.ProviderEntry{.{ .name = "fallback", .provider = fallback.provider() }};
+    var reliable = providers.reliable.ReliableProvider.initWithProvider(probe.provider(), 0, 50).withExtras(&extras);
+    try expectModelCallStopThenNextTurnRuns(reliable.provider(), &probe, false);
+    try std.testing.expectEqual(@as(u32, 0), fallback.calls);
 }
 
 test "slash /approve executes pending bash command" {

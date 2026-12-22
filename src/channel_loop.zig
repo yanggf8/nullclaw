@@ -166,6 +166,8 @@ fn logAgentProcessingError(
 fn defaultAgentErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.CurlTimeout => "Provider timed out waiting for a response. Please retry or /new for a fresh session.",
+        // /stop cancelled the model call.
+        error.CurlInterrupted => "Interrupted by /stop.",
         error.CurlFailed, error.CurlReadError, error.CurlWaitError, error.CurlWriteError, error.CurlDnsError, error.CurlConnectError, error.CurlTlsError => "Network error contacting provider. Check base_url, DNS, proxy, and TLS certificates, then try again.",
         error.ProviderDoesNotSupportVision => "The current provider does not support image input. Switch to a vision-capable provider or remove [IMAGE:] attachments.",
         error.NoResponseContent => "Model returned an empty response. Please retry or /new for a fresh session.",
@@ -179,7 +181,7 @@ fn compactAgentErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.ProviderDoesNotSupportVision => "The current provider does not support image input.",
         error.NoResponseContent => "Model returned an empty response. Please try again.",
-        error.CurlFailed, error.CurlReadError, error.CurlWaitError, error.CurlWriteError, error.CurlDnsError, error.CurlConnectError, error.CurlTimeout, error.CurlTlsError, error.AllProvidersFailed, error.OutOfMemory => defaultAgentErrorMessage(err),
+        error.CurlFailed, error.CurlReadError, error.CurlWaitError, error.CurlWriteError, error.CurlDnsError, error.CurlConnectError, error.CurlTimeout, error.CurlTlsError, error.CurlInterrupted, error.AllProvidersFailed, error.OutOfMemory => defaultAgentErrorMessage(err),
         else => "An error occurred. Try again.",
     };
 }
@@ -3115,6 +3117,12 @@ test "detailedProviderErrorForDisplay ignores non-provider errors" {
 
     providers.setLastApiErrorDetail("compatible", "status=429 message=Rate limit exceeded");
     try std.testing.expect((try detailedProviderErrorForDisplay(allocator, error.OutOfMemory)) == null);
+}
+
+test "agent error messages report a stopped model call as a stop" {
+    // A turn whose model call /stop cancelled is a stop, not a failure.
+    try std.testing.expectEqualStrings("Interrupted by /stop.", defaultAgentErrorMessage(error.CurlInterrupted));
+    try std.testing.expectEqualStrings("Interrupted by /stop.", compactAgentErrorMessage(error.CurlInterrupted));
 }
 
 test "compactAgentErrorMessage keeps non-telegram fallback concise" {
