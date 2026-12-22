@@ -5,6 +5,7 @@ const root = @import("root.zig");
 const fs_compat = @import("../fs_compat.zig");
 const http_util = @import("../http_util.zig");
 const platform = @import("../platform.zig");
+const temp_sweep = @import("../temp_sweep.zig");
 const error_classify = @import("error_classify.zig");
 const text_helpers = @import("text_helpers.zig");
 const process_util = @import("../tools/process_util.zig");
@@ -238,7 +239,7 @@ fn prepareCurlBodyArg(
 
     // Random exclusive name, mode 0600 on POSIX: two bodies prepared in the
     // same second no longer collide, and the prompt is not world-readable.
-    var temp_file = http_util.createPrivateTempFile(allocator, "sse_body_") catch |err| switch (err) {
+    var temp_file = http_util.createPrivateTempFile(allocator, temp_sweep.sse_body_prefix) catch |err| switch (err) {
         error.TempDirNotFound => return error.TempDirNotFound,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TempFileCreateFailed,

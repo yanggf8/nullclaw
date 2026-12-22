@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const AtomicBool = std.atomic.Value(bool);
 const net_security = @import("net_security.zig");
 const platform = @import("platform.zig");
+const temp_sweep = @import("temp_sweep.zig");
 const process_util = @import("tools/process_util.zig");
 
 const log = std.log.scoped(.http_util);
@@ -512,7 +513,7 @@ pub fn appendCurlSecretConfigArgs(
     if (url == null and proxy == null) return;
     if (argc.* + 2 > argv_buf.len) return error.ArgvBufferTooSmall;
 
-    var temp = try createPrivateTempFile(allocator, "nullclaw_curl_config_");
+    var temp = try createPrivateTempFile(allocator, temp_sweep.curl_config_prefix);
     const write_result = blk: {
         if (url) |u| {
             writeCurlConfigLine(temp.file, "url", u) catch |err| break :blk err;
@@ -643,7 +644,7 @@ pub fn appendCurlHeaderArgs(
     if (argc.* + slots_needed > argv_buf.len) return error.ArgvBufferTooSmall;
 
     if (any_sensitive) {
-        var temp = try createPrivateTempFile(allocator, "nullclaw_curl_headers_");
+        var temp = try createPrivateTempFile(allocator, temp_sweep.curl_headers_prefix);
         const write_result = blk: {
             if (forced_secret) |secret| {
                 temp.file.writeAll(secret) catch break :blk error.TempFileWriteFailed;
@@ -2144,6 +2145,22 @@ test "createPrivateTempFile returns distinct existing paths and cleans up" {
     first.deinit();
     defer alloc.free(first_path);
     try std.testing.expectError(error.FileNotFound, std_compat.fs.accessAbsolute(first_path, .{}));
+}
+
+test "createPrivateTempFile names match the stale temp sweep for every secret prefix" {
+    const alloc = std.testing.allocator;
+    const prefixes = [_][]const u8{
+        temp_sweep.curl_config_prefix,
+        temp_sweep.curl_headers_prefix,
+        temp_sweep.muse_prompt_prefix,
+        temp_sweep.sse_body_prefix,
+    };
+    for (prefixes) |prefix| {
+        var temp = try createPrivateTempFile(alloc, prefix);
+        defer temp.deinit();
+        const name = std_compat.fs.path.basename(temp.path);
+        try std.testing.expectEqual(@as(?temp_sweep.ExpectedKind, .file), temp_sweep.matchKnownName(name));
+    }
 }
 
 test "isSensitiveHeaderName matches credential fragments case-insensitively" {

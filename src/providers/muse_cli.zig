@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const std_compat = @import("compat");
 const http_util = @import("../http_util.zig");
 const platform = @import("../platform.zig");
+const temp_sweep = @import("../temp_sweep.zig");
 const process_util = @import("../tools/process_util.zig");
 const root = @import("root.zig");
 const test_env = @import("../test_env.zig");
@@ -287,7 +288,7 @@ const Workspace = struct {
                 hex[i * 2] = hex_digits[byte >> 4];
                 hex[i * 2 + 1] = hex_digits[byte & 0xf];
             }
-            const name = try std.fmt.allocPrint(allocator, "nullclaw_muse_ws_{s}", .{hex[0..]});
+            const name = try std.fmt.allocPrint(allocator, temp_sweep.muse_workspace_prefix ++ "{s}", .{hex[0..]});
             defer allocator.free(name);
             const path = try std_compat.fs.path.join(allocator, &.{ tmp_dir_path, name });
             errdefer allocator.free(path);
@@ -484,7 +485,7 @@ fn runMuseWith(
     defer allocator.free(prompt);
 
     // Both are removed on every path below, success or error.
-    var prompt_file = try http_util.createPrivateTempFile(allocator, "nullclaw_muse_prompt_");
+    var prompt_file = try http_util.createPrivateTempFile(allocator, temp_sweep.muse_prompt_prefix);
     defer prompt_file.deinit();
     try prompt_file.file.writeAll(prompt);
     prompt_file.close();
@@ -889,6 +890,13 @@ test "muse cli workspace is a fresh unique empty directory removed on deinit" {
     first.deinit();
     second.deinit();
     try std.testing.expectError(error.FileNotFound, std_compat.fs.openDirAbsolute(first_path, .{}));
+}
+
+test "muse cli workspace name matches the stale temp sweep directory shape" {
+    var workspace = try Workspace.create(std.testing.allocator);
+    defer workspace.deinit();
+    const name = std_compat.fs.path.basename(workspace.path);
+    try std.testing.expectEqual(@as(?temp_sweep.ExpectedKind, .directory), temp_sweep.matchKnownName(name));
 }
 
 fn writeFakeMuse(tmp_dir_path: []const u8, body: []const u8) ![]u8 {

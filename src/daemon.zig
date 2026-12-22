@@ -39,6 +39,7 @@ const tunnel_mod = @import("tunnel.zig");
 const Atomic = @import("portable_atomic.zig").Atomic;
 const observability = @import("observability.zig");
 const security = @import("security/policy.zig");
+const temp_sweep = @import("temp_sweep.zig");
 
 const log = std.log.scoped(.daemon);
 
@@ -1753,6 +1754,9 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
     shutdown_requested.store(false, .release);
     installSignalHandlers();
     writePidFile(allocator, config);
+    // Remove private temp files (secrets, prompts) that a killed nullclaw
+    // process left behind; repeated in the wait loop below. Never fails.
+    temp_sweep.sweepTempDir(allocator);
     const has_supervised_channels = hasSupervisedChannels(config);
     const has_runtime_dependent_channels = channel_catalog.hasRuntimeDependentChannels(config);
 
@@ -1929,9 +1933,16 @@ pub fn run(allocator: std.mem.Allocator, config: *const Config, host: []const u8
         stdout.print("Warning: outbound delivery thread failed: {}\n", .{err}) catch {};
     }
 
-    // Main thread: wait for shutdown signal (poll-based)
+    // Main thread: wait for shutdown signal (poll-based), re-sweeping leaked
+    // private temp files every `temp_sweep.sweep_interval_secs`.
+    var next_temp_sweep_at = std_compat.time.timestamp() + temp_sweep.sweep_interval_secs;
     while (!isShutdownRequested()) {
         std_compat.thread.sleep(1 * std.time.ns_per_s);
+        const now = std_compat.time.timestamp();
+        if (now >= next_temp_sweep_at) {
+            temp_sweep.sweepTempDir(allocator);
+            next_temp_sweep_at = now + temp_sweep.sweep_interval_secs;
+        }
     }
 
     try stdout.print("\nShutting down...\n", .{});

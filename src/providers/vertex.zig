@@ -5,6 +5,7 @@ const root = @import("root.zig");
 const gemini = @import("gemini.zig");
 const config_types = @import("../config_types.zig");
 const platform = @import("../platform.zig");
+const temp_sweep = @import("../temp_sweep.zig");
 const process_util = @import("../tools/process_util.zig");
 
 const Provider = root.Provider;
@@ -530,7 +531,7 @@ fn signRsaSha256WithOpenSsl(
     const temp_dir = try platform.getTempDir(allocator);
     defer allocator.free(temp_dir);
 
-    const filename = try std.fmt.allocPrint(allocator, "nullclaw-vertex-sa-{x}.pem", .{std_compat.crypto.random.int(u64)});
+    const filename = try std.fmt.allocPrint(allocator, temp_sweep.vertex_key_prefix ++ "{x}.pem", .{std_compat.crypto.random.int(u64)});
     defer allocator.free(filename);
 
     const key_path = try std_compat.fs.path.join(allocator, &.{ temp_dir, filename });
