@@ -549,7 +549,9 @@ pub const ReliableProvider = struct {
         };
     }
 
-    /// Try a single provider with retries for chatWithSystem.
+    /// Try a single provider with retries for chatWithSystem. Null when it
+    /// failed and the walk may go on; `error.CurlInterrupted` when the user
+    /// cancelled the turn, which ends the whole walk (see `isUserCancel`).
     fn tryChatWithSystemProvider(
         self: *ReliableProvider,
         prov: Provider,
@@ -557,7 +559,7 @@ pub const ReliableProvider = struct {
         system_prompt: ?[]const u8,
         message: []const u8,
         current_model: []const u8,
-    ) ?[]const u8 {
+    ) error{CurlInterrupted}!?[]const u8 {
         var backoff_ms = self.base_backoff_ms;
         var attempt: u32 = 0;
         while (attempt <= self.max_retries) : (attempt += 1) {
@@ -565,6 +567,7 @@ pub const ReliableProvider = struct {
             if (prov.chatWithSystem(allocator, system_prompt, message, current_model, 0.7)) |result| {
                 return result;
             } else |err| {
+                if (isUserCancel(err)) return error.CurlInterrupted;
                 maybeRecordFallbackErrorDetail(prov, err);
                 self.storeErrorName(err);
                 const err_slice = self.lastErrorSlice();
@@ -586,14 +589,16 @@ pub const ReliableProvider = struct {
         return null;
     }
 
-    /// Try a single provider with retries for chat.
+    /// Try a single provider with retries for chat. Null when it failed and
+    /// the walk may go on; `error.CurlInterrupted` when the user cancelled the
+    /// turn, which ends the whole walk (see `isUserCancel`).
     fn tryChatProvider(
         self: *ReliableProvider,
         prov: Provider,
         allocator: std.mem.Allocator,
         request: ChatRequest,
         current_model: []const u8,
-    ) ?ChatResponse {
+    ) error{CurlInterrupted}!?ChatResponse {
         var backoff_ms = self.base_backoff_ms;
         var attempt: u32 = 0;
         while (attempt <= self.max_retries) : (attempt += 1) {
@@ -610,6 +615,7 @@ pub const ReliableProvider = struct {
                 }
                 return annotated;
             } else |err| {
+                if (isUserCancel(err)) return error.CurlInterrupted;
                 maybeRecordFallbackErrorDetail(prov, err);
                 self.storeErrorName(err);
                 const err_slice = self.lastErrorSlice();
@@ -672,7 +678,7 @@ pub const ReliableProvider = struct {
 
             if (target.explicit) {
                 if (trace.noteAttempt(target.provider.getName(), target.model)) |line| log.warn("{s}", .{line});
-                if (self.tryChatWithSystemProvider(
+                if (try self.tryChatWithSystemProvider(
                     target.provider,
                     allocator,
                     system_prompt,
@@ -688,7 +694,7 @@ pub const ReliableProvider = struct {
 
             // Try primary provider
             if (trace.noteAttempt(self.inner.getName(), current_model)) |line| log.warn("{s}", .{line});
-            if (self.tryChatWithSystemProvider(
+            if (try self.tryChatWithSystemProvider(
                 self.inner,
                 allocator,
                 system_prompt,
@@ -704,7 +710,7 @@ pub const ReliableProvider = struct {
             for (self.extras) |entry| {
                 if (!extraMayServeModel(entry, chain_has_fallbacks)) continue;
                 if (trace.noteAttempt(entry.provider.getName(), current_model)) |line| log.warn("{s}", .{line});
-                if (self.tryChatWithSystemProvider(
+                if (try self.tryChatWithSystemProvider(
                     entry.provider,
                     allocator,
                     system_prompt,
@@ -781,7 +787,7 @@ pub const ReliableProvider = struct {
                 if (!needs_vision or target.provider.supportsVisionForModel(target.model)) {
                     if (needs_vision) attempted_vision_provider = true;
                     if (trace.noteAttempt(target.provider.getName(), target.model)) |line| log.warn("{s}", .{line});
-                    if (self.tryChatProvider(
+                    if (try self.tryChatProvider(
                         target.provider,
                         allocator,
                         request,
@@ -799,7 +805,7 @@ pub const ReliableProvider = struct {
             if (!skip_this and (!needs_vision or self.inner.supportsVisionForModel(current_model))) {
                 if (needs_vision) attempted_vision_provider = true;
                 if (trace.noteAttempt(self.inner.getName(), current_model)) |line| log.warn("{s}", .{line});
-                if (self.tryChatProvider(
+                if (try self.tryChatProvider(
                     self.inner,
                     allocator,
                     request,
@@ -817,7 +823,7 @@ pub const ReliableProvider = struct {
                 if (!needs_vision or entry.provider.supportsVisionForModel(current_model)) {
                     if (needs_vision) attempted_vision_provider = true;
                     if (trace.noteAttempt(entry.provider.getName(), current_model)) |line| log.warn("{s}", .{line});
-                    if (self.tryChatProvider(
+                    if (try self.tryChatProvider(
                         entry.provider,
                         allocator,
                         request,
@@ -955,10 +961,18 @@ pub const ReliableProvider = struct {
         return false;
     }
 
+    /// The user stopped the turn: providers report a cancelled request as
+    /// `error.CurlInterrupted` (the curl paths in http_util; CLI providers map
+    /// their interrupted run to it). Neither a retry nor another target may
+    /// run after that, so the walk returns this error to the caller at once.
+    fn isUserCancel(err: anyerror) bool {
+        return err == error.CurlInterrupted;
+    }
+
     /// Errors another provider cannot fix, or that the caller handles itself.
     fn streamErrorAllowsFallback(err: anyerror) bool {
         return err != error.OutOfMemory and
-            err != error.CurlInterrupted and
+            !isUserCancel(err) and
             err != error.ProviderDoesNotSupportVision;
     }
 
@@ -2206,6 +2220,78 @@ test "CLI run timeout moves to the next fallback without a retry" {
     var response = try reliable.provider().chat(std.testing.allocator, .{ .messages = &messages }, "MiniMax-M3", 0.7);
     defer response.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 2), muse.call_count);
+}
+
+test "user cancel on the primary stops the chain: no retry, no extra, no fallback model" {
+    // Regression: a cancelled turn (CurlInterrupted) was retried with backoff
+    // and then handed to every further provider and fallback model, running
+    // (and billing) more models after the user pressed stop.
+    var primary = MockInnerProvider{ .call_count = 0, .fail_until = 100, .fail_error = error.CurlInterrupted, .supports_tools = false, .name = "primary" };
+    var muse = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "muse-cli" };
+    var last = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "deepseek" };
+    const extras = [_]ProviderEntry{
+        .{ .name = "muse-cli", .provider = muse.toProvider() },
+        .{ .name = "deepseek", .provider = last.toProvider() },
+    };
+    const fallbacks = [_][]const u8{ "muse-cli/muse-ember-1.1", "deepseek/deepseek-flash" };
+    const model_fallbacks = [_]ModelFallbackEntry{.{ .model = "MiniMax-M3", .fallbacks = &fallbacks }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 2, 1)
+        .withExtras(&extras)
+        .withModelFallbacks(&model_fallbacks);
+    const prov = reliable.provider();
+
+    try std.testing.expectError(error.CurlInterrupted, prov.chatWithSystem(std.testing.allocator, null, "hi", "MiniMax-M3", 0.7));
+    try std.testing.expectEqual(@as(u32, 1), primary.call_count);
+    try std.testing.expectEqual(@as(u32, 0), muse.call_count);
+    try std.testing.expectEqual(@as(u32, 0), last.call_count);
+
+    const messages = [_]root.ChatMessage{.{ .role = .user, .content = "hi" }};
+    try std.testing.expectError(error.CurlInterrupted, prov.chat(std.testing.allocator, .{ .messages = &messages }, "MiniMax-M3", 0.7));
+    try std.testing.expectEqual(@as(u32, 2), primary.call_count);
+    try std.testing.expectEqual(@as(u32, 0), muse.call_count);
+    try std.testing.expectEqual(@as(u32, 0), last.call_count);
+}
+
+test "user cancel on a fallback target stops the rest of the chain" {
+    var primary = MockInnerProvider{ .call_count = 0, .fail_until = 100, .supports_tools = false, .name = "primary" };
+    var muse = MockInnerProvider{ .call_count = 0, .fail_until = 100, .fail_error = error.CurlInterrupted, .supports_tools = false, .name = "muse-cli" };
+    var last = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "deepseek" };
+    const extras = [_]ProviderEntry{
+        .{ .name = "muse-cli", .provider = muse.toProvider() },
+        .{ .name = "deepseek", .provider = last.toProvider() },
+    };
+    const fallbacks = [_][]const u8{ "muse-cli/muse-ember-1.1", "deepseek/deepseek-flash" };
+    const model_fallbacks = [_]ModelFallbackEntry{.{ .model = "MiniMax-M3", .fallbacks = &fallbacks }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 2, 1)
+        .withExtras(&extras)
+        .withModelFallbacks(&model_fallbacks);
+    const prov = reliable.provider();
+
+    try std.testing.expectError(error.CurlInterrupted, prov.chatWithSystem(std.testing.allocator, null, "hi", "MiniMax-M3", 0.7));
+    // An ordinary failure is still retried; the cancel is not.
+    try std.testing.expectEqual(@as(u32, 3), primary.call_count);
+    try std.testing.expectEqual(@as(u32, 1), muse.call_count);
+    try std.testing.expectEqual(@as(u32, 0), last.call_count);
+
+    const messages = [_]root.ChatMessage{.{ .role = .user, .content = "hi" }};
+    try std.testing.expectError(error.CurlInterrupted, prov.chat(std.testing.allocator, .{ .messages = &messages }, "MiniMax-M3", 0.7));
+    try std.testing.expectEqual(@as(u32, 6), primary.call_count);
+    try std.testing.expectEqual(@as(u32, 2), muse.call_count);
+    try std.testing.expectEqual(@as(u32, 0), last.call_count);
+}
+
+test "user cancel on the primary skips cross-provider extras for a model without a chain" {
+    var primary = MockInnerProvider{ .call_count = 0, .fail_until = 100, .fail_error = error.CurlInterrupted, .supports_tools = false, .name = "primary" };
+    var extra = MockInnerProvider{ .call_count = 0, .fail_until = 0, .supports_tools = false, .name = "other" };
+    const extras = [_]ProviderEntry{.{ .name = "other", .provider = extra.toProvider() }};
+    var reliable = ReliableProvider.initWithProvider(primary.toProvider(), 2, 1).withExtras(&extras);
+    const prov = reliable.provider();
+
+    try std.testing.expectError(error.CurlInterrupted, prov.chatWithSystem(std.testing.allocator, null, "hi", "model", 0.7));
+    const messages = [_]root.ChatMessage{.{ .role = .user, .content = "hi" }};
+    try std.testing.expectError(error.CurlInterrupted, prov.chat(std.testing.allocator, .{ .messages = &messages }, "model", 0.7));
+    try std.testing.expectEqual(@as(u32, 2), primary.call_count);
+    try std.testing.expectEqual(@as(u32, 0), extra.call_count);
 }
 
 test "model without a fallback chain still falls back across extras" {

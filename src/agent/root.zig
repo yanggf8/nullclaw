@@ -2651,6 +2651,7 @@ pub const Agent = struct {
                     self.stream_callback.?,
                     self.stream_ctx.?,
                 ) catch |err| retry_stream: {
+                    if (err == error.CurlInterrupted) return self.endTurnOnCancelledCall(err, turn_model_name);
                     const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
                     self.recordLlmFailureEvent(turn_model_name, fail_duration, @errorName(err));
 
@@ -2688,6 +2689,7 @@ pub const Agent = struct {
                             self.stream_callback.?,
                             self.stream_ctx.?,
                         ) catch |retry_err| {
+                            if (retry_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_err, turn_model_name);
                             if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_err);
                             self.emitUsageFailure(turn_model_name);
                             return retry_err;
@@ -2727,6 +2729,7 @@ pub const Agent = struct {
                     turn_model_name,
                     self.temperature,
                 ) catch |err| retry_blk: {
+                    if (err == error.CurlInterrupted) return self.endTurnOnCancelledCall(err, turn_model_name);
                     // Record the failed attempt
                     const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
                     self.recordLlmFailureEvent(turn_model_name, fail_duration, @errorName(err));
@@ -2763,6 +2766,7 @@ pub const Agent = struct {
                             turn_model_name,
                             self.temperature,
                         ) catch |retry_err| {
+                            if (retry_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_err, turn_model_name);
                             if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_err);
                             self.emitUsageFailure(turn_model_name);
                             return retry_err;
@@ -2802,6 +2806,7 @@ pub const Agent = struct {
                             turn_model_name,
                             self.temperature,
                         ) catch |retry_after_compact_err| {
+                            if (retry_after_compact_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_after_compact_err, turn_model_name);
                             if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_after_compact_err);
                             self.emitUsageFailure(turn_model_name);
                             return retry_after_compact_err;
@@ -2835,6 +2840,7 @@ pub const Agent = struct {
                         turn_model_name,
                         self.temperature,
                     ) catch |retry_err| {
+                        if (retry_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_err, turn_model_name);
                         // Context exhaustion recovery: if we have enough history,
                         // force-compress and retry once more
                         if (self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and self.forceCompressHistory()) {
@@ -2865,6 +2871,7 @@ pub const Agent = struct {
                                 turn_model_name,
                                 self.temperature,
                             ) catch |retry_after_compact_err| {
+                                if (retry_after_compact_err == error.CurlInterrupted) return self.endTurnOnCancelledCall(retry_after_compact_err, turn_model_name);
                                 if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_after_compact_err);
                                 self.emitUsageFailure(turn_model_name);
                                 return retry_after_compact_err;
@@ -4106,6 +4113,15 @@ pub const Agent = struct {
             .usage = response.usage,
             .success = success,
         });
+    }
+
+    /// A provider call the user cancelled (`error.CurlInterrupted`) ends the
+    /// turn at once: no retry, no compaction retry, no route degradation. With
+    /// /stop requested the turn gets the usual stop reply, else the error.
+    fn endTurnOnCancelledCall(self: *Agent, err: anyerror, model_name: []const u8) anyerror![]const u8 {
+        self.emitUsageFailure(model_name);
+        if (self.isInterruptRequested()) return self.interruptedReply();
+        return err;
     }
 
     fn emitUsageFailure(self: *Agent, model_name: []const u8) void {
@@ -6275,6 +6291,170 @@ test "turn still retries non-rate-limited provider failures once" {
 
     try std.testing.expectError(error.ProviderFailed, agent.turn("hello"));
     try std.testing.expectEqual(@as(u32, 2), state.calls);
+}
+
+/// Test provider whose chat/streamChat fail with `errors` in order and then
+/// answer. A scripted `CurlInterrupted` can also raise the agent's interrupt
+/// flag, as a /stop arriving during the call does.
+const CancelScriptProvider = struct {
+    errors: []const anyerror,
+    interrupt_flag: ?*std.atomic.Value(bool) = null,
+    calls: u32 = 0,
+
+    const vtable = Provider.VTable{
+        .chatWithSystem = chatWithSystem,
+        .chat = chat,
+        .supportsNativeTools = supportsNativeTools,
+        .getName = getName,
+        .deinit = deinitFn,
+        .supports_streaming = supportsStreaming,
+        .stream_chat = streamChat,
+    };
+
+    fn provider(self: *CancelScriptProvider) Provider {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn nextError(self: *CancelScriptProvider) ?anyerror {
+        self.calls += 1;
+        if (self.calls > self.errors.len) return null;
+        const err = self.errors[self.calls - 1];
+        if (err == error.CurlInterrupted) {
+            if (self.interrupt_flag) |flag| flag.store(true, .release);
+        }
+        return err;
+    }
+
+    fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        return allocator.dupe(u8, "");
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+        const self: *CancelScriptProvider = @ptrCast(@alignCast(ptr));
+        if (self.nextError()) |err| return err;
+        return .{
+            .content = try allocator.dupe(u8, "answered"),
+            .tool_calls = &.{},
+            .usage = .{},
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn streamChat(ptr: *anyopaque, _: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64, _: providers.StreamCallback, _: *anyopaque) anyerror!providers.StreamChatResult {
+        const self: *CancelScriptProvider = @ptrCast(@alignCast(ptr));
+        if (self.nextError()) |err| return err;
+        return error.TestUnexpectedResult; // the tests never let a stream succeed
+    }
+
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return false;
+    }
+    fn supportsStreaming(_: *anyopaque) bool {
+        return true;
+    }
+    fn getName(_: *anyopaque) []const u8 {
+        return "cancel-script";
+    }
+    fn deinitFn(_: *anyopaque) void {}
+};
+
+/// Agent over `provider` with a system prompt and `extra_history` alternating
+/// user/assistant messages: more than CONTEXT_RECOVERY_MIN_HISTORY of them
+/// makes a failed retry eligible for the compaction retry.
+fn cancelTestAgent(allocator: std.mem.Allocator, provider: Provider, extra_history: usize) !Agent {
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = observability.NoopObserver.observer(&cancel_test_noop_observer),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 2,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .has_system_prompt = true,
+    };
+    errdefer agent.deinit();
+    try agent.history.append(allocator, .{ .role = .system, .content = try allocator.dupe(u8, "sys") });
+    for (0..extra_history) |idx| {
+        try agent.history.append(allocator, .{
+            .role = if (idx % 2 == 0) .user else .assistant,
+            .content = try std.fmt.allocPrint(allocator, "m{d}", .{idx}),
+        });
+    }
+    return agent;
+}
+
+var cancel_test_noop_observer = observability.NoopObserver{};
+
+test "turn does not retry a provider call the user cancelled" {
+    // Regression: a cancelled call (CurlInterrupted) went through the
+    // "retry once" path: a 500 ms sleep and a second model call after stop.
+    const allocator = std.testing.allocator;
+    var script = CancelScriptProvider{ .errors = &.{error.CurlInterrupted} };
+    var agent = try cancelTestAgent(allocator, script.provider(), 0);
+    defer agent.deinit();
+
+    try std.testing.expectError(error.CurlInterrupted, agent.turn("hello"));
+    try std.testing.expectEqual(@as(u32, 1), script.calls);
+}
+
+test "turn does not run the compaction retry after a cancelled retry" {
+    // The first call fails for an ordinary reason and is retried once; that
+    // retry is cancelled. With enough history the compaction retry used to
+    // call the model a third time.
+    const allocator = std.testing.allocator;
+    var script = CancelScriptProvider{ .errors = &.{ error.ProviderFailed, error.CurlInterrupted } };
+    var agent = try cancelTestAgent(allocator, script.provider(), 7);
+    defer agent.deinit();
+
+    try std.testing.expectError(error.CurlInterrupted, agent.turn("hello"));
+    try std.testing.expectEqual(@as(u32, 2), script.calls);
+}
+
+test "turn answers a cancelled provider call with the stop reply when /stop was requested" {
+    const allocator = std.testing.allocator;
+    var script = CancelScriptProvider{ .errors = &.{error.CurlInterrupted} };
+    var agent = try cancelTestAgent(allocator, script.provider(), 0);
+    defer agent.deinit();
+    script.interrupt_flag = &agent.interrupt_requested;
+
+    const response = try agent.turn("hello");
+    defer allocator.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "Interrupted by /stop") != null);
+    try std.testing.expectEqual(@as(u32, 1), script.calls);
+    try std.testing.expect(!agent.isInterruptRequested());
+}
+
+test "streaming turn answers a cancelled stream with the stop reply when /stop was requested" {
+    const allocator = std.testing.allocator;
+    var script = CancelScriptProvider{ .errors = &.{error.CurlInterrupted} };
+    var agent = try cancelTestAgent(allocator, script.provider(), 0);
+    defer agent.deinit();
+    script.interrupt_flag = &agent.interrupt_requested;
+    var ctx: u8 = 0;
+    agent.stream_callback = struct {
+        fn cb(_: *anyopaque, _: providers.StreamChunk) void {}
+    }.cb;
+    agent.stream_ctx = @ptrCast(&ctx);
+
+    const response = try agent.turn("hello");
+    defer allocator.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "Interrupted by /stop") != null);
+    try std.testing.expectEqual(@as(u32, 1), script.calls);
+
+    // Without /stop the stream's error is returned as before, still once.
+    var plain = CancelScriptProvider{ .errors = &.{error.CurlInterrupted} };
+    var plain_agent = try cancelTestAgent(allocator, plain.provider(), 0);
+    defer plain_agent.deinit();
+    plain_agent.stream_callback = agent.stream_callback;
+    plain_agent.stream_ctx = @ptrCast(&ctx);
+    try std.testing.expectError(error.CurlInterrupted, plain_agent.turn("hello"));
+    try std.testing.expectEqual(@as(u32, 1), plain.calls);
 }
 
 test "turn records llm request for immediate context-compaction retry" {

@@ -90,7 +90,24 @@ const ProcessWatcherCtx = struct {
     timeout_ns: ?u64,
     done: *AtomicBool,
     timed_out: *AtomicBool,
+    /// Set once the watcher has terminated the child on a timeout or cancel,
+    /// so the owner reading stdout starts its bounded post-stop drain.
+    stopped: *AtomicBool,
+    /// The drain reading the child's stderr, if any. The watcher stops it
+    /// when it ends the child: the owner may already be waiting in its
+    /// `finish()` (stdout at EOF), and off Linux nothing else ends that wait
+    /// while a descendant that escaped the kill holds stderr open.
+    stderr_drain: ?*StderrDrain = null,
 };
+
+/// After the watcher has stopped the child, how long `run` keeps reading
+/// stdout the group wrote before it died. EOF normally arrives at once (the
+/// whole group is dead); the bound only matters when a descendant that left
+/// the group still holds the pipe, which must not hold `run` past its timeout.
+const post_stop_drain_ns: u64 = 200 * std.time.ns_per_ms;
+/// While a timeout or cancel is possible, how long one wait for stdout data
+/// lasts before `run` looks at the watcher's stop flag again.
+const stdout_stop_poll_ms: i32 = 50;
 
 fn terminateWindowsProcessTreeByPid(pid: std.os.windows.DWORD) void {
     if (pid == 0) return;
@@ -588,6 +605,73 @@ pub const StderrDrain = struct {
     }
 };
 
+/// Read a child's stdout to EOF with the limit `readToEndAlloc` applied:
+/// output that reaches `max_bytes` is `error.StreamTooLong`, a failed read is
+/// `error.ReadFailed`.
+///
+/// Without `stopped` (no timeout or cancel possible) it blocks in read() as
+/// `readToEndAlloc` did. With it, it never waits for good: it waits for data
+/// in slices of `stdout_stop_poll_ms` and, once the watcher has terminated the
+/// child, reads for at most `post_stop_drain_ns` more and returns what it has
+/// — even when a descendant that escaped the kill still holds the pipe, so EOF
+/// never comes. POSIX waits with poll(); Windows peeks the pipe the way
+/// `StderrDrain` does; WASI blocks as before.
+fn readStdoutUntilStop(
+    allocator: std.mem.Allocator,
+    file: std_compat.fs.File,
+    max_bytes: usize,
+    stopped: ?*const AtomicBool,
+) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    var drain_deadline_ns: ?i128 = null;
+    while (true) {
+        if (out.items.len >= max_bytes) return error.StreamTooLong;
+        if (stopped) |flag| {
+            if (drain_deadline_ns == null and flag.load(.acquire)) drain_deadline_ns = deadlineAfter(post_stop_drain_ns);
+            var wait_ms: i32 = stdout_stop_poll_ms;
+            if (drain_deadline_ns) |dl| {
+                const left_ns = dl - std_compat.time.monotonicNanoTimestamp();
+                if (left_ns <= 0) break;
+                const left_ms = @divTrunc(left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                wait_ms = @intCast(@min(left_ms, @as(i128, stdout_stop_poll_ms)));
+            }
+            if (!try waitReadable(file, wait_ms)) continue;
+        }
+        const want = @min(chunk.len, max_bytes - out.items.len);
+        const n = file.read(chunk[0..want]) catch return error.ReadFailed;
+        if (n == 0) break;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Wait up to `timeout_ms` for `file` (a pipe) to have something for read():
+/// data, EOF or an error. False when the wait ran out with nothing.
+fn waitReadable(file: std_compat.fs.File, timeout_ms: i32) error{ReadFailed}!bool {
+    if (comptime builtin.os.tag == .windows) {
+        // No poll() on Windows pipes. A failed peek means every writer is
+        // gone (or the pipe broke): read() then returns EOF or the error.
+        var avail: std.os.windows.DWORD = 0;
+        if (PeekNamedPipe(file.handle, null, 0, null, &avail, null).toBool() and avail == 0) {
+            std_compat.thread.sleep(@as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms);
+            return false;
+        }
+        return true;
+    } else if (comptime builtin.os.tag == .wasi) {
+        return true;
+    } else {
+        var fds = [_]std.posix.pollfd{.{
+            .fd = file.handle,
+            .events = std.posix.POLL.IN | std.posix.POLL.HUP,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&fds, timeout_ms) catch return error.ReadFailed;
+        return ready != 0;
+    }
+}
+
 /// Close and forget the child's stdio pipes — what `Child.kill()`/`wait()`
 /// do on the way out, for a child whose `term` was recorded without them.
 pub fn closeChildStdio(child: *std_compat.process.Child) void {
@@ -680,6 +764,14 @@ fn childAndGroupGone(pid: std.posix.pid_t) bool {
     return processExitedOrZombie(pid) and !processGroupAlive(pid);
 }
 
+/// End the child for a timeout or cancel, stop the stderr drain, and tell the
+/// owner's stdout reader to start its bounded post-stop drain.
+fn watcherStopChild(ctx: *ProcessWatcherCtx) void {
+    terminateChild(ctx.child);
+    if (ctx.stderr_drain) |drain| drain.requestStop();
+    ctx.stopped.store(true, .release);
+}
+
 fn processWatcherMain(ctx: *ProcessWatcherCtx) void {
     const poll_ns = 20 * std.time.ns_per_ms;
     const deadline_ns: ?i128 = if (ctx.timeout_ns) |limit| deadlineAfter(limit) else null;
@@ -687,14 +779,14 @@ fn processWatcherMain(ctx: *ProcessWatcherCtx) void {
     while (!ctx.done.load(.acquire)) {
         if (ctx.cancel_flag) |flag| {
             if (flag.load(.acquire)) {
-                terminateChild(ctx.child);
+                watcherStopChild(ctx);
                 break;
             }
         }
         if (deadline_ns) |dl| {
             if (deadlinePassed(dl)) {
                 ctx.timed_out.store(true, .release);
-                terminateChild(ctx.child);
+                watcherStopChild(ctx);
                 break;
             }
         }
@@ -706,6 +798,22 @@ fn processWatcherMain(ctx: *ProcessWatcherCtx) void {
         }
         pollSleep(step_ns);
     }
+}
+
+/// Test seam: when set, `run` fails to start its timeout/cancel watcher, as
+/// if the thread could not be created, and records the child's pid here so
+/// the test can check that nothing was left running. Always null outside
+/// tests; threadlocal so it cannot reach concurrently running tests.
+threadlocal var test_force_watcher_spawn_failure: ?*std_compat.process.Child.Id = null;
+
+fn spawnProcessWatcher(ctx: *ProcessWatcherCtx, child: *const std_compat.process.Child) std.Thread.SpawnError!std.Thread {
+    if (comptime builtin.is_test) {
+        if (test_force_watcher_spawn_failure) |pid_out| {
+            pid_out.* = child.id;
+            return error.SystemResources;
+        }
+    }
+    return std.Thread.spawn(.{}, processWatcherMain, .{ctx});
 }
 
 fn wasInterrupted(cancel_flag: ?*const AtomicBool) bool {
@@ -929,6 +1037,12 @@ pub fn runGit(
 
 /// Run a child process, capture stdout and stderr, and return the result.
 ///
+/// With a timeout or cancel flag, a watcher thread terminates the child (and
+/// its process group on POSIX) when either fires; `run` then returns within a
+/// short bounded drain even if a descendant that escaped the kill still holds
+/// stdout or stderr open. If that watcher cannot be started, the child is
+/// aborted and the spawn error is returned rather than running unbounded.
+///
 /// The caller owns the returned stdout and stderr buffers.
 /// Use `result.deinit(allocator)` to free them.
 pub fn run(
@@ -970,6 +1084,7 @@ pub fn run(
         null;
     var cancel_done = AtomicBool.init(false);
     var timed_out = AtomicBool.init(false);
+    var watcher_stopped = AtomicBool.init(false);
     var cancel_watcher: ?std.Thread = null;
     var watcher_ctx: ProcessWatcherCtx = undefined;
     if (effective_cancel_flag != null or effective_timeout_ns != null) {
@@ -979,16 +1094,24 @@ pub fn run(
             .timeout_ns = effective_timeout_ns,
             .done = &cancel_done,
             .timed_out = &timed_out,
+            .stopped = &watcher_stopped,
+            .stderr_drain = &stderr_drain,
         };
-        cancel_watcher = std.Thread.spawn(.{}, processWatcherMain, .{&watcher_ctx}) catch null;
+        // Without the watcher the child would run with no timeout and no
+        // cancel: fail instead, and let the errdefers above end the child.
+        cancel_watcher = spawnProcessWatcher(&watcher_ctx, &child) catch |err| {
+            std.log.warn("child pid={any}: timeout/cancel watcher not started ({s}); aborting the child", .{ child.id, @errorName(err) });
+            return err;
+        };
     }
     defer {
         cancel_done.store(true, .release);
         if (cancel_watcher) |t| t.join();
     }
 
+    const stdout_stop: ?*const AtomicBool = if (cancel_watcher != null) &watcher_stopped else null;
     var stdout = if (child.stdout) |stdout_file| blk: {
-        break :blk stdout_file.readToEndAlloc(allocator, opts.max_output_bytes) catch |err| {
+        break :blk readStdoutUntilStop(allocator, stdout_file, opts.max_output_bytes, stdout_stop) catch |err| {
             if (wasInterrupted(effective_cancel_flag) or timed_out.load(.acquire)) {
                 break :blk try allocator.dupe(u8, "");
             }
@@ -1000,6 +1123,7 @@ pub fn run(
 
     // After a timeout or cancel the rest of stderr is not wanted, and a
     // process that escaped the kill may keep the pipe open: stop at once.
+    // (The watcher also stops the drain, for when finish() is already waiting.)
     if (wasInterrupted(effective_cancel_flag) or timed_out.load(.acquire)) stderr_drain.requestStop();
     stderr_drain.finish();
     var stderr = blk: {
@@ -1583,6 +1707,325 @@ test "run returns once the child is gone even if an escaped descendant keeps wri
     try std.testing.expect(!result.timed_out);
     try std.testing.expectEqualStrings("out\n", result.stdout);
     try std.testing.expect(elapsed_ns < 5 * std.time.ns_per_s);
+}
+
+/// Test aid: the pid a test child wrote to `path`, waiting up to `wait_ns` for
+/// it. Null if it never came.
+fn readPidFileForTest(allocator: std.mem.Allocator, path: []const u8, wait_ns: u64) ?std.posix.pid_t {
+    const deadline_ns = deadlineAfter(wait_ns);
+    while (true) {
+        if (std_compat.fs.cwd().readFileAlloc(allocator, path, 64)) |bytes| {
+            defer allocator.free(bytes);
+            if (std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, bytes, " \t\r\n"), 10)) |pid| return pid else |_| {}
+        } else |_| {}
+        if (deadlinePassed(deadline_ns)) return null;
+        std_compat.thread.sleep(20 * std.time.ns_per_ms);
+    }
+}
+
+/// Which of the child's pipes the escaped descendant keeps open.
+const EscapedPipeForTest = enum { stdout, stderr };
+
+/// `sh -c` command for the escape tests. A setsid'd descendant leaves the
+/// child's process group, keeping `held` open, and publishes its pid to
+/// `pid_path` atomically (write, then rename). Only once that file exists does
+/// the child print "ready" — so a "ready" line in the captured stdout proves
+/// the escaped process was in place before any timeout or cancel. The child
+/// then waits on a plain sleep the group kill does reach; with `.stderr` held
+/// it first closes its stdout, so `run` sees stdout EOF before the timeout.
+fn escapedPipeHolderCommandForTest(allocator: std.mem.Allocator, pid_path: []const u8, held: EscapedPipeForTest) ![]u8 {
+    const escapee_redirect = switch (held) {
+        .stdout => "2>/dev/null",
+        .stderr => ">/dev/null",
+    };
+    const child_tail = switch (held) {
+        .stdout => "exec sleep 30",
+        .stderr => "exec sleep 30 >&-",
+    };
+    return std.fmt.allocPrint(
+        allocator,
+        "setsid sh -c 'echo $$ > \"{0s}.tmp\" && mv \"{0s}.tmp\" \"{0s}\"; exec sleep 30' {1s} & " ++
+            "while [ ! -s \"{0s}\" ]; do sleep 0.01; done; echo ready; {2s}",
+        .{ pid_path, escapee_redirect, child_tail },
+    );
+}
+
+/// How long after its timeout or cancel `run` may take in the escape tests:
+/// the watcher's kill plus the post-stop drain, with ample slack.
+const escape_test_return_bound_ns: i128 = 2 * std.time.ns_per_s;
+/// How long the cancel test waits for the escaped process before cancelling.
+const escape_test_ready_wait_ns: u64 = 10 * std.time.ns_per_s;
+
+/// Timeouts the timeout escape tests try in turn. A timeout only exercises the
+/// escape if the child got "ready" before it fired; on a loaded machine it may
+/// not, so the run is repeated with a longer timeout. The first is the
+/// unloaded case, the last tolerates heavy load and is still far below the 30 s
+/// the escaped process and the child live.
+const escape_test_timeouts_ns = [_]u64{
+    1500 * std.time.ns_per_ms,
+    5 * std.time.ns_per_s,
+    12 * std.time.ns_per_s,
+};
+
+/// A timeout escape run whose child got "ready" before the timeout fired.
+const EscapeTimeoutRunForTest = struct {
+    result: RunResult,
+    elapsed_ns: i128,
+    timeout_ns: u64,
+    escapee: std.posix.pid_t,
+};
+
+/// Run the escape scenario holding `held` under the timeouts of
+/// `escape_test_timeouts_ns` until one attempt got "ready" first, and return
+/// that attempt. Earlier attempts, cut short by load, are discarded and any
+/// escaped process they left is killed. Fails with
+/// `error.EscapeScenarioNeverReady` if no attempt got ready, so a test can
+/// never pass without having exercised the escape.
+fn runEscapeTimeoutScenarioForTest(
+    allocator: std.mem.Allocator,
+    tmp_path: []const u8,
+    held: EscapedPipeForTest,
+) !EscapeTimeoutRunForTest {
+    for (escape_test_timeouts_ns, 0..) |timeout_ns, attempt| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "escapee{d}", .{attempt});
+        const pid_path = try std_compat.fs.path.join(allocator, &.{ tmp_path, name });
+        defer allocator.free(pid_path);
+        const command = try escapedPipeHolderCommandForTest(allocator, pid_path, held);
+        defer allocator.free(command);
+
+        const start_ns = std_compat.time.monotonicNanoTimestamp();
+        const result = try run(allocator, &.{ "/bin/sh", "-c", command }, .{ .timeout_ns = timeout_ns });
+        const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - start_ns;
+
+        // "ready" is printed only after the pid file exists, so the pid is
+        // there at once; without it, give a late escapee a moment to show up
+        // so it can be killed rather than left running.
+        const ready = std.mem.eql(u8, result.stdout, "ready\n");
+        const escapee = readPidFileForTest(allocator, pid_path, if (ready) std.time.ns_per_s else 300 * std.time.ns_per_ms);
+        if (ready) {
+            if (escapee) |pid| return .{ .result = result, .elapsed_ns = elapsed_ns, .timeout_ns = timeout_ns, .escapee = pid };
+        }
+        if (escapee) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        result.deinit(allocator);
+        std.log.warn("escape test attempt {d}: not ready before the {d} ms timeout; retrying with a longer one", .{ attempt, timeout_ns / std.time.ns_per_ms });
+    }
+    return error.EscapeScenarioNeverReady;
+}
+
+test "run returns on timeout even if an escaped descendant holds stdout open" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    // Regression: stdout was read to EOF with a blocking read. The timeout
+    // kills the child's group, but a setsid'd descendant keeps the pipe open,
+    // so EOF never came and run() outlived its timeout by as long as it lived.
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const outcome = try runEscapeTimeoutScenarioForTest(allocator, tmp_path, .stdout);
+    defer outcome.result.deinit(allocator);
+    defer std.posix.kill(outcome.escapee, std.posix.SIG.KILL) catch {};
+
+    try std.testing.expect(outcome.result.timed_out);
+    try std.testing.expect(!outcome.result.interrupted);
+    try std.testing.expect(!outcome.result.success);
+    try std.testing.expect(outcome.elapsed_ns < @as(i128, outcome.timeout_ns) + escape_test_return_bound_ns);
+}
+
+test "run returns on cancel even if an escaped descendant holds stdout open" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+    const pid_path = try std_compat.fs.path.join(allocator, &.{ tmp_path, "escapee" });
+    defer allocator.free(pid_path);
+    const command = try escapedPipeHolderCommandForTest(allocator, pid_path, .stdout);
+    defer allocator.free(command);
+
+    var cancel = AtomicBool.init(false);
+    const Outcome = struct {
+        res: ?RunResult = null,
+        err: ?anyerror = null,
+        finished_ns: i128 = 0,
+    };
+    var outcome = Outcome{};
+    const Runner = struct {
+        fn runThread(alloc: std.mem.Allocator, argv_cmd: []const u8, flag: *const AtomicBool, out: *Outcome) void {
+            defer out.finished_ns = std_compat.time.monotonicNanoTimestamp();
+            out.res = run(alloc, &.{ "/bin/sh", "-c", argv_cmd }, .{ .cancel_flag = flag }) catch |err| {
+                out.err = err;
+                return;
+            };
+        }
+    };
+
+    const t = try std.Thread.spawn(.{}, Runner.runThread, .{ allocator, command, &cancel, &outcome });
+    // Cancel only once the escaped process is in place (or after the
+    // generous wait, in which case the asserts below fail).
+    const escapee = readPidFileForTest(allocator, pid_path, escape_test_ready_wait_ns);
+    defer if (escapee) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    const cancel_ns = std_compat.time.monotonicNanoTimestamp();
+    cancel.store(true, .release);
+    t.join();
+
+    try std.testing.expect(escapee != null);
+    try std.testing.expect(outcome.err == null);
+    const result = outcome.res orelse return error.TestUnexpectedResult;
+    defer result.deinit(allocator);
+    try std.testing.expect(result.interrupted);
+    try std.testing.expect(!result.timed_out);
+    try std.testing.expect(!result.success);
+    try std.testing.expect(outcome.finished_ns - cancel_ns < escape_test_return_bound_ns);
+}
+
+test "run returns after the timeout when stdout closed early and an escaped descendant holds stderr" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    // stdout reaches EOF first, so run() is already waiting in the stderr
+    // drain's finish() when the timeout kills the group. The escaped holder
+    // keeps stderr open. Off Linux nothing else ends that wait; on Linux the
+    // drain's liveness check also ends it, so here this pins the bound and
+    // the watcher test below pins the stop itself.
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+
+    const outcome = try runEscapeTimeoutScenarioForTest(allocator, tmp_path, .stderr);
+    defer outcome.result.deinit(allocator);
+    defer std.posix.kill(outcome.escapee, std.posix.SIG.KILL) catch {};
+
+    try std.testing.expect(outcome.result.timed_out);
+    try std.testing.expect(outcome.elapsed_ns < @as(i128, outcome.timeout_ns) + escape_test_return_bound_ns);
+}
+
+test "process watcher stops the stderr drain when it ends the child" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    // run() may already be blocked in the drain's finish() (stdout at EOF)
+    // when the timeout or cancel fires; only the watcher is awake then, so it
+    // must stop the drain itself. Without that, a stderr holder that escaped
+    // the kill keeps finish() waiting wherever the liveness check cannot tell
+    // (macOS, Windows).
+    const allocator = std.testing.allocator;
+    const Mode = enum { timeout, cancel };
+    for ([_]Mode{ .timeout, .cancel }) |mode| {
+        var child = std_compat.process.Child.init(&.{ "sh", "-c", "exec sleep 20" }, allocator);
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Ignore;
+        child.stderr_behavior = .Pipe;
+        applyProcessGroupPolicy(&child, false);
+        try child.spawn();
+        var drain: StderrDrain = .{ .limit = 4096 };
+        defer drain.deinit();
+        drain.start(&child);
+        defer {
+            drain.abort(&child);
+            abortChild(&child);
+        }
+
+        var done = AtomicBool.init(false);
+        var timed_out = AtomicBool.init(false);
+        var stopped = AtomicBool.init(false);
+        var cancel = AtomicBool.init(mode == .cancel);
+        var ctx: ProcessWatcherCtx = .{
+            .child = &child,
+            .cancel_flag = if (mode == .cancel) &cancel else null,
+            .timeout_ns = if (mode == .timeout) 100 * std.time.ns_per_ms else null,
+            .done = &done,
+            .timed_out = &timed_out,
+            .stopped = &stopped,
+            .stderr_drain = &drain,
+        };
+        processWatcherMain(&ctx);
+
+        try std.testing.expect(stopped.load(.acquire));
+        try std.testing.expect(drain.stop.load(.acquire));
+    }
+}
+
+test "run aborts the child and fails when the timeout watcher cannot start" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    // Regression: a failed watcher spawn was dropped (`catch null`) and the
+    // child then ran with no timeout and no cancel at all.
+    const allocator = std.testing.allocator;
+    var child_pid: std_compat.process.Child.Id = 0;
+    test_force_watcher_spawn_failure = &child_pid;
+    defer test_force_watcher_spawn_failure = null;
+    defer if (child_pid != 0 and !processExitedOrZombie(child_pid)) std.posix.kill(child_pid, std.posix.SIG.KILL) catch {};
+
+    const start_ns = std_compat.time.monotonicNanoTimestamp();
+    const result = run(allocator, &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 10" }, .{
+        .timeout_ns = 300 * std.time.ns_per_ms,
+    });
+    const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - start_ns;
+    if (result) |ok| ok.deinit(allocator) else |_| {}
+
+    try std.testing.expectError(error.SystemResources, result);
+    try std.testing.expect(child_pid != 0);
+    try std.testing.expect(processExitedOrZombie(child_pid));
+    try std.testing.expect(elapsed_ns < 3 * std.time.ns_per_s);
+}
+
+test "run fails when the cancel watcher cannot start" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var child_pid: std_compat.process.Child.Id = 0;
+    test_force_watcher_spawn_failure = &child_pid;
+    defer test_force_watcher_spawn_failure = null;
+    defer if (child_pid != 0 and !processExitedOrZombie(child_pid)) std.posix.kill(child_pid, std.posix.SIG.KILL) catch {};
+
+    var cancel = AtomicBool.init(false);
+    const start_ns = std_compat.time.monotonicNanoTimestamp();
+    const result = run(allocator, &.{ "/bin/sh", "-c", "exec sleep 10" }, .{ .cancel_flag = &cancel });
+    const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - start_ns;
+    if (result) |ok| ok.deinit(allocator) else |_| {}
+
+    try std.testing.expectError(error.SystemResources, result);
+    try std.testing.expect(processExitedOrZombie(child_pid));
+    try std.testing.expect(elapsed_ns < 3 * std.time.ns_per_s);
+}
+
+test "run without timeout or cancel does not start a watcher" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    // The seam is only consulted when there is something to watch.
+    const allocator = std.testing.allocator;
+    var child_pid: std_compat.process.Child.Id = 0;
+    test_force_watcher_spawn_failure = &child_pid;
+    defer test_force_watcher_spawn_failure = null;
+    const saved_flag = thread_interrupt_flag;
+    thread_interrupt_flag = null;
+    defer thread_interrupt_flag = saved_flag;
+
+    const result = try run(allocator, &.{ "sh", "-c", "echo ok" }, .{});
+    defer result.deinit(allocator);
+    try std.testing.expect(result.success);
+    try std.testing.expectEqualStrings("ok\n", result.stdout);
+    try std.testing.expectEqual(@as(std_compat.process.Child.Id, 0), child_pid);
+}
+
+test "run keeps stdout limit semantics: output reaching max_output_bytes fails" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    // Pins the limit `readToEndAlloc` applied: stdout reaching the limit is
+    // StreamTooLong, one byte under it is kept — with and without a watcher.
+    const allocator = std.testing.allocator;
+    const timeouts = [_]?u64{ null, 5 * std.time.ns_per_s };
+    for (timeouts) |timeout_ns| {
+        try std.testing.expectError(error.StreamTooLong, run(allocator, &.{ "sh", "-c", "head -c 4096 /dev/zero" }, .{
+            .max_output_bytes = 4096,
+            .timeout_ns = timeout_ns,
+        }));
+        const result = try run(allocator, &.{ "sh", "-c", "head -c 4095 /dev/zero | tr '\\0' o" }, .{
+            .max_output_bytes = 4096,
+            .timeout_ns = timeout_ns,
+        });
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 4095), result.stdout.len);
+        try std.testing.expect(!result.timed_out);
+    }
 }
 
 test "run keeps stderr of exactly max_output_bytes" {
