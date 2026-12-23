@@ -47,7 +47,7 @@ git config core.hooksPath .githooks
 ```
 
 - **pre-commit**: blocks if `zig fmt --check src/` fails
-- **pre-push**: blocks if `zig build test --summary all` fails
+- **pre-push**: blocks if `zig build test --summary all` fails, or the same suite without SQLite (`-Dengines=base`) fails
 
 ## Project Overview
 

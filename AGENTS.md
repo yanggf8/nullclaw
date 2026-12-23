@@ -511,7 +511,7 @@ Hooks:
 | Hook | What it does |
 |------|-------------|
 | `pre-commit` | Runs `zig fmt --check src/` — blocks commit if any file is not formatted |
-| `pre-push` | Runs `zig build test --summary all` — blocks push if any test fails or leaks |
+| `pre-push` | Runs `zig build test --summary all`, then again with `-Dengines=base` (no SQLite) — blocks push if any test fails or leaks |
 
 To bypass a hook in an emergency: `git commit --no-verify` / `git push --no-verify`.
 

@@ -25,3 +25,13 @@ if [ $? -ne 0 ]; then
     echo "Tests failed. Fix before pushing."
     exit 1
 fi
+
+echo "Running tests without SQLite (-Dengines=base)..."
+# Only a build with the SQLite engine compiled out catches code that calls
+# something the sqlite_disabled stub lacks; that build rotted unnoticed
+# before this step existed.
+zig build test -Dengines=base --test-timeout 60s --summary all 2>&1
+if [ $? -ne 0 ]; then
+    echo "Tests without SQLite failed. Fix before pushing."
+    exit 1
+fi
