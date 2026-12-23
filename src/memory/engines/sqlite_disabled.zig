@@ -25,6 +25,7 @@ pub const c = struct {
     pub const SQLITE_OPEN_READONLY: c_int = 0x00000001;
     pub const SQLITE_OPEN_READWRITE: c_int = 0x00000002;
     pub const SQLITE_OPEN_CREATE: c_int = 0x00000004;
+    pub const SQLITE_OPEN_URI: c_int = 0x00000040;
     pub const SQLITE_OPEN_NOMUTEX: c_int = 0x00008000;
 
     pub fn sqlite3_open(_: [*c]const u8, db: *?*sqlite3) c_int {
@@ -46,6 +47,10 @@ pub const c = struct {
         return SQLITE_ERROR;
     }
 
+    pub fn sqlite3_busy_timeout(_: ?*sqlite3, _: c_int) c_int {
+        return SQLITE_ERROR;
+    }
+
     pub fn sqlite3_free(_: ?[*c]u8) void {}
 
     pub fn sqlite3_prepare_v2(_: ?*sqlite3, _: [*c]const u8, _: c_int, stmt: *?*sqlite3_stmt, _: ?*?[*c]const u8) c_int {
@@ -58,6 +63,14 @@ pub const c = struct {
     }
 
     pub fn sqlite3_finalize(_: ?*sqlite3_stmt) c_int {
+        return SQLITE_OK;
+    }
+
+    pub fn sqlite3_reset(_: ?*sqlite3_stmt) c_int {
+        return SQLITE_OK;
+    }
+
+    pub fn sqlite3_clear_bindings(_: ?*sqlite3_stmt) c_int {
         return SQLITE_OK;
     }
 
@@ -116,6 +129,10 @@ pub const c = struct {
     pub fn sqlite3_changes(_: ?*sqlite3) c_int {
         return 0;
     }
+
+    pub fn sqlite3_last_insert_rowid(_: ?*sqlite3) i64 {
+        return 0;
+    }
 };
 
 pub const SQLITE_STATIC: c.sqlite3_destructor_type = null;
@@ -165,6 +182,14 @@ pub const SqliteMemory = struct {
 
     fn implHealthCheck(_: *anyopaque) bool {
         return false;
+    }
+
+    pub fn recordRecallImpl(_: *anyopaque, _: []const u8) anyerror!void {
+        return error.SqliteDisabled;
+    }
+
+    pub fn recordSuccessImpl(_: *anyopaque, _: []const u8) anyerror!void {
+        return error.SqliteDisabled;
     }
 
     fn implDeinit(ptr: *anyopaque) void {

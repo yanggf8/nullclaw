@@ -134,13 +134,22 @@ pub const CronAddTool = struct {
     }
 };
 
+/// Test-only: cron DB path (a tmpDir path) that loadScheduler gives the
+/// scheduler it returns, so a test can drive a tool's persistence end to end
+/// without touching the real cron.db. Ignored outside builtin.is_test.
+pub threadlocal var test_db_path: ?[:0]const u8 = null;
+
 /// Load the CronScheduler from persisted state (~/.nullclaw/cron.db, falling back to cron.json).
 /// Shared by cron_add, cron_list, cron_remove, and schedule tools.
 /// Under builtin.is_test, uses an in-memory-only scheduler (no DB) to prevent
 /// tests from contaminating the real ~/.nullclaw/cron.db.
 pub fn loadScheduler(allocator: std.mem.Allocator) !CronScheduler {
     var scheduler = CronScheduler.init(allocator, 1024, true);
-    if (builtin.is_test) return scheduler; // Skip loading from real DB in tests
+    if (builtin.is_test) {
+        // Skip loading from real DB in tests
+        scheduler.db_path = test_db_path;
+        return scheduler;
+    }
     cron.loadJobs(&scheduler) catch {};
     return scheduler;
 }

@@ -36,7 +36,7 @@ const inbound_router = @import("inbound_router.zig");
 const Observer = observability.Observer;
 const tools_mod = @import("tools/root.zig");
 const cron_mod = @import("cron.zig");
-const cron_add_mod = @import("tools/cron_add.zig");
+const build_options = @import("build_options");
 const Tool = tools_mod.Tool;
 const SecurityPolicy = @import("security/policy.zig").SecurityPolicy;
 const streaming = @import("streaming.zig");
@@ -4614,28 +4614,44 @@ test "setTurnToolContext prefers delivery chat target over direct peer session i
     try testing.expectEqualStrings("dm-channel-42", schedule_tool.getContextChatId().?);
     try testing.expectEqualStrings("user-42", schedule_tool.getContextPeerId().?);
 
-    // Also verify the full execute→persist→load path when DB is available.
+    // Also verify the full execute→persist→load path against an isolated
+    // store: a tmpDir cron.db with SQLite, the per-thread cron.json in the
+    // isolated test home without it.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(tmp_path);
+    const db_path = try std.fs.path.joinZ(testing.allocator, &.{ tmp_path, "cron_test.db" });
+    defer testing.allocator.free(db_path);
+    const cron_add_mod = @import("tools/cron_add.zig");
+    cron_add_mod.test_db_path = db_path;
+    defer cron_add_mod.test_db_path = null;
+
+    // Without SQLite the job lands in this thread's cron.json, which later
+    // tests on the thread share: leave it empty whatever happens below.
+    defer if (!build_options.enable_sqlite) {
+        var empty = cron_mod.CronScheduler.init(testing.allocator, 1024, true);
+        defer empty.deinit();
+        cron_mod.saveJobs(&empty) catch |err| std.debug.print("emptying the test cron.json failed: {s}\n", .{@errorName(err)});
+    };
+
     const parsed = try tools_mod.parseTestArgs("{\"action\":\"once\",\"delay\":\"1m\",\"prompt\":\"ping\"}");
     defer parsed.deinit();
 
     const result = try schedule_tool.execute(testing.allocator, parsed.value.object);
     defer if (result.output.len > 0) testing.allocator.free(result.output);
     defer if (result.error_msg) |e| testing.allocator.free(e);
-    // In test mode, persistSchedulerOrFail may fail due to DB isolation.
-    if (!result.success) return;
+    if (result.error_msg) |e| std.debug.print("schedule once failed: {s}\n", .{e});
+    try testing.expect(result.success);
 
-    var scheduler = cron_add_mod.loadScheduler(testing.allocator) catch return error.TestUnexpectedResult;
+    var scheduler = cron_mod.CronScheduler.init(testing.allocator, 1024, true);
+    scheduler.db_path = db_path;
     defer scheduler.deinit();
-    defer {
-        for (scheduler.listJobs()) |job| {
-            _ = scheduler.removeJob(job.id);
-        }
-        cron_mod.saveJobs(&scheduler) catch {};
-    }
+    try cron_mod.loadJobsStrict(&scheduler);
 
     const jobs = scheduler.listJobs();
-    try testing.expect(jobs.len > 0);
-    const job = jobs[jobs.len - 1];
+    try testing.expectEqual(@as(usize, 1), jobs.len);
+    const job = jobs[0];
     try testing.expect(job.delivery.to != null);
     try testing.expectEqualStrings("dm-channel-42", job.delivery.to.?);
     try testing.expect(job.delivery.peer_id != null);

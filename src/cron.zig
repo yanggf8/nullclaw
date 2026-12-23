@@ -10045,6 +10045,7 @@ test "CronScheduler getJob found and missing" {
 }
 
 test "db upsert and load roundtrip" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_path = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
@@ -10134,7 +10135,7 @@ test "load agent job without command field falls back to prompt" {
         defer std.testing.allocator.free(path);
         try ensureCronDir(std.testing.allocator); // config dir not guaranteed on Windows
         defer std_compat.fs.deleteFileAbsolute(path) catch {}; // don't leave test cron.json behind
-        const file = try std.fs.createFileAbsolute(path, .{});
+        const file = try std_compat.fs.createFileAbsolute(path, .{});
         defer file.close();
         try file.writeAll(json);
 
@@ -10187,7 +10188,7 @@ test "load agent job without prompt field falls back to command" {
         defer std.testing.allocator.free(path);
         try ensureCronDir(std.testing.allocator); // config dir not guaranteed on Windows
         defer std_compat.fs.deleteFileAbsolute(path) catch {}; // don't leave test cron.json behind
-        const file = try std.fs.createFileAbsolute(path, .{});
+        const file = try std_compat.fs.createFileAbsolute(path, .{});
         defer file.close();
         try file.writeAll(json);
 
@@ -10210,6 +10211,7 @@ test "trimOwnedRight duplicates trimmed allocation" {
 }
 
 test "save and load roundtrip keeps delivery account routing" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_path = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
@@ -10258,6 +10260,7 @@ test "save and load roundtrip keeps delivery account routing" {
 }
 
 test "cliRunJob persists last status and timestamp" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_path = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
@@ -10350,6 +10353,7 @@ test "reloadJobs auto-recovers malformed store and keeps runtime jobs" {
 }
 
 test "db upsert and load roundtrip with special command characters" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_path = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");
@@ -10379,6 +10383,7 @@ test "db upsert and load roundtrip with special command characters" {
 }
 
 test "db upsert and load roundtrip keeps agent fields" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_path = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(std.testing.allocator, ".");

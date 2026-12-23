@@ -1,6 +1,7 @@
 const std = @import("std");
 const std_compat = @import("compat");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const config_paths = @import("../config_paths.zig");
 const config_types = @import("../config_types.zig");
 const fs_compat = @import("../fs_compat.zig");
@@ -1629,6 +1630,7 @@ test "buildSystemPrompt injects BOOTSTRAP.md when present" {
 }
 
 test "buildSystemPrompt reads bootstrap docs from sqlite provider when workspace files are absent" {
+    if (!build_options.enable_memory_sqlite) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1668,7 +1670,10 @@ test "buildSystemPrompt reads bootstrap docs from sqlite provider when workspace
 }
 
 test "buildSystemPrompt project context stays equivalent across markdown hybrid and sqlite backends" {
-    const backends = [_][]const u8{ "markdown", "hybrid", "sqlite" };
+    const backends = if (build_options.enable_memory_sqlite)
+        [_][]const u8{ "markdown", "hybrid", "sqlite" }
+    else
+        [_][]const u8{ "markdown", "hybrid" };
     var expected_fingerprint: ?u64 = null;
     var expected_project_context: ?[]u8 = null;
     defer if (expected_project_context) |value| std.testing.allocator.free(value);

@@ -27,8 +27,7 @@ const core_tool_names = [_][]const u8{
     "delegate",
     "schedule",
     "spawn",
-    "sqlite_query",
-};
+} ++ (if (build_options.enable_sqlite) [_][]const u8{"sqlite_query"} else [_][]const u8{});
 
 const optional_tool_names = [_][]const u8{
     "http_request",

@@ -3616,6 +3616,7 @@ test "channelSupervisorThread respects shutdown" {
 }
 
 test "schedulerThread DB-direct path wires CronTicker and exits on shutdown" {
+    if (!build_options.enable_sqlite) return error.SkipZigTest;
     // Start with shutdown=false so schedulerThread enters its while loop and
     // hits the DB-direct branch (hasDbScheduler() → sharedDbBackend() →
     // CronTicker.run inline). A short delay then signals shutdown; the ticker's
