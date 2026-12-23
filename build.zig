@@ -632,11 +632,30 @@ pub fn build(b: *std.Build) void {
         const exe_tests = b.addTest(.{ .root_module = exe.root_module });
         const lib_tests_run = b.addRunArtifact(lib_tests);
         const exe_tests_run = b.addRunArtifact(exe_tests);
+
+        // The SQLite lock-order test reconfigures SQLite process-wide, so it
+        // runs in its own process against the same vendored SQLite build.
+        const lock_order_tests_run: ?*std.Build.Step.Run = if (sqlite3) |lib| blk: {
+            const lock_order_tests = b.addTest(.{ .root_module = b.createModule(.{
+                .root_source_file = b.path("src/sqlite_lock_order_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{.{ .name = "compat", .module = compat_module }},
+            }) });
+            lock_order_tests.root_module.linkLibrary(lib);
+            break :blk b.addRunArtifact(lock_order_tests);
+        } else null;
+
         // No test may ever reach the developer's real ~/.nullclaw (cron.db,
         // config, secrets), whatever the invoking shell exports.
-        _ = IsolatedTestHome.create(b, &.{ compat_tests_run, lib_tests_run, exe_tests_run });
+        _ = IsolatedTestHome.create(b, if (lock_order_tests_run) |run|
+            &.{ compat_tests_run, lib_tests_run, exe_tests_run, run }
+        else
+            &.{ compat_tests_run, lib_tests_run, exe_tests_run });
         test_step.dependOn(&lib_tests_run.step);
         test_step.dependOn(&exe_tests_run.step);
+        if (lock_order_tests_run) |run| test_step.dependOn(&run.step);
     }
 }
 
