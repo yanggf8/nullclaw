@@ -548,31 +548,34 @@ fn mergeSchedulerTickChangesAndSave(
     runtime: *const CronScheduler,
     before_tick: *const std.StringHashMapUnmanaged(SchedulerJobSnapshot),
 ) !void {
-    var latest = CronScheduler.init(allocator, runtime.max_tasks, runtime.enabled);
-    latest.db_path = runtime.db_path;
-    defer latest.deinit();
-    try cron.loadJobsStrict(&latest);
+    // Load, merge and save under the cron store lock: a run-queue worker
+    // saving a run status or a CLI edit lands before or after, not in between.
+    const Merge = struct {
+        runtime: *const CronScheduler,
+        before_tick: *const std.StringHashMapUnmanaged(SchedulerJobSnapshot),
 
-    var runtime_ids: std.StringHashMapUnmanaged(void) = .empty;
-    defer runtime_ids.deinit(allocator);
+        fn apply(self: @This(), merge_allocator: std.mem.Allocator, latest: *CronScheduler) !void {
+            var runtime_ids: std.StringHashMapUnmanaged(void) = .empty;
+            defer runtime_ids.deinit(merge_allocator);
 
-    for (runtime.listJobs()) |job| {
-        try runtime_ids.put(allocator, job.id, {});
-        if (before_tick.get(job.id)) |snapshot| {
-            if (!schedulerJobChanged(&job, snapshot)) continue;
+            for (self.runtime.listJobs()) |job| {
+                try runtime_ids.put(merge_allocator, job.id, {});
+                if (self.before_tick.get(job.id)) |snapshot| {
+                    if (!schedulerJobChanged(&job, snapshot)) continue;
+                }
+                try upsertSchedulerRuntimeJob(merge_allocator, latest, &job);
+            }
+
+            var removed_it = self.before_tick.iterator();
+            while (removed_it.next()) |entry| {
+                const job_id = entry.key_ptr.*;
+                if (!runtime_ids.contains(job_id)) {
+                    _ = latest.removeJob(job_id);
+                }
+            }
         }
-        try upsertSchedulerRuntimeJob(allocator, &latest, &job);
-    }
-
-    var removed_it = before_tick.iterator();
-    while (removed_it.next()) |entry| {
-        const job_id = entry.key_ptr.*;
-        if (!runtime_ids.contains(job_id)) {
-            _ = latest.removeJob(job_id);
-        }
-    }
-
-    try cron.saveJobs(&latest);
+    };
+    try cron.updateCronStore(allocator, runtime, Merge{ .runtime = runtime, .before_tick = before_tick }, Merge.apply);
 }
 
 /// How long the legacy scheduler path sleeps between checks while the gateway
@@ -3585,6 +3588,80 @@ test "mergeSchedulerTickChangesAndSave preserves routing fields on existing job 
     try std.testing.expectEqualStrings("peer-99", job.delivery.peer_id.?);
     try std.testing.expect(job.delivery.thread_id != null);
     try std.testing.expectEqualStrings("thread-7", job.delivery.thread_id.?);
+}
+
+/// One legacy tick and one run-queue worker status save of the same job, in
+/// either order: the lock serialises the two read-modify-writes, so these are
+/// the orders they can land in. As in production, both act on one in-memory
+/// scheduler (the daemon's, shared with the gateway worker). Checks that the
+/// store ends up with what each side wrote.
+fn tickAndStatusSaveOneJob(merge_first: bool) !void {
+    const test_env = @import("test_env.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    var home_env = try test_env.EnvOverride.init(allocator, "NULLCLAW_HOME", base);
+    defer home_env.restore();
+
+    var runtime = CronScheduler.init(allocator, 8, true);
+    defer runtime.deinit();
+    const id = try allocator.dupe(u8, (try runtime.addJob("0 4 1 1 1", "echo tick")).id);
+    defer allocator.free(id);
+    try cron.saveJobs(&runtime);
+
+    var before_tick: std.StringHashMapUnmanaged(SchedulerJobSnapshot) = .empty;
+    defer {
+        clearSchedulerSnapshot(allocator, &before_tick);
+        before_tick.deinit(allocator);
+    }
+    try buildSchedulerSnapshot(allocator, &runtime, &before_tick);
+    // The tick advances the job's next run (collectDueJobs) ...
+    const next_run = runtime.getJob(id).?.next_run_secs + 3600;
+    runtime.getMutableJob(id).?.next_run_secs = next_run;
+
+    // ... and the worker records a finished run: status, time and output.
+    const recordRun = struct {
+        fn f(sched: *CronScheduler, job_id: []const u8) !void {
+            const job = sched.getMutableJob(job_id).?;
+            job.last_run_secs = 1_700_000_000;
+            job.last_status = "error";
+            job.last_output = try sched.allocator.dupe(u8, "worker output");
+            try cron.saveJobRunStatus(sched, job);
+        }
+    }.f;
+
+    if (merge_first) {
+        try mergeSchedulerTickChangesAndSave(allocator, &runtime, &before_tick);
+        try recordRun(&runtime, id);
+    } else {
+        try recordRun(&runtime, id);
+        try mergeSchedulerTickChangesAndSave(allocator, &runtime, &before_tick);
+    }
+
+    var stored = CronScheduler.init(allocator, 8, true);
+    defer stored.deinit();
+    try cron.loadJobsStrict(&stored);
+    const job = stored.getJob(id) orelse return error.JobMissingFromCronStore;
+    try std.testing.expectEqual(next_run, job.next_run_secs);
+    try std.testing.expectEqual(@as(?i64, 1_700_000_000), job.last_run_secs);
+    try std.testing.expectEqualStrings("error", job.last_status orelse "");
+    try std.testing.expectEqualStrings("worker output", job.last_output orelse "");
+}
+
+test "tick merge-save then a worker status save keep both changes to one job" {
+    if (build_options.enable_sqlite) return error.SkipZigTest;
+    // Env-override test: skipped on Windows like the others (see config.zig).
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    try tickAndStatusSaveOneJob(true);
+}
+
+test "worker status save then a tick merge-save keep both changes to one job" {
+    if (build_options.enable_sqlite) return error.SkipZigTest;
+    // Env-override test: skipped on Windows like the others (see config.zig).
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    try tickAndStatusSaveOneJob(false);
 }
 
 test "channelSupervisorThread respects shutdown" {

@@ -3810,8 +3810,94 @@ fn saveJobsToDb(scheduler: *const CronScheduler) !void {
     try dbPruneOrphanJobs(db, scheduler);
 }
 
+/// Exclusive lock on the JSON cron store, held across a whole
+/// load-modify-save of cron.json so writers (CLI processes, the daemon's
+/// scheduler tick, the gateway's run-queue worker) apply their changes one
+/// after another instead of saving over each other. It is an advisory lock
+/// on cron.json.lock next to cron.json, taken per open file: it also excludes
+/// other threads of this process, and the OS drops it when the process dies.
+/// Re-entrant on one thread, since saveJobsToJson takes it too. A no-op with
+/// SQLite, where cron.db is the store.
+pub const JsonStoreLock = struct {
+    held: bool = false,
+    file: ?std_compat.fs.File = null,
+
+    pub fn release(self: *JsonStoreLock) void {
+        if (!self.held) return;
+        self.held = false;
+        json_store_lock_depth -= 1;
+        if (self.file) |file| file.close();
+        self.file = null;
+    }
+};
+
+/// JsonStoreLock guards this thread holds: only the outermost one locks the
+/// file, so a save inside a locked read-modify-write does not wait on itself.
+threadlocal var json_store_lock_depth: u32 = 0;
+
+pub fn lockJsonStore(allocator: std.mem.Allocator) !JsonStoreLock {
+    if (build_options.enable_sqlite) return .{};
+    if (json_store_lock_depth > 0) {
+        json_store_lock_depth += 1;
+        return .{ .held = true };
+    }
+    try ensureCronDir(allocator);
+    const lock_path = try jsonStoreLockPath(allocator);
+    defer allocator.free(lock_path);
+    const file = try std_compat.fs.createFileAbsolute(lock_path, .{ .truncate = false, .lock = .exclusive });
+    json_store_lock_depth = 1;
+    return .{ .held = true, .file = file };
+}
+
+fn jsonStoreLockPath(allocator: std.mem.Allocator) ![]u8 {
+    const path = try cronJsonPath(allocator);
+    defer allocator.free(path);
+    return std.fmt.allocPrint(allocator, "{s}.lock", .{path});
+}
+
+/// Read-modify-write of the cron store: load its latest content into a
+/// scheduler shaped like `like` (limits, db_path), let `apply` change it, and
+/// save it, all under the JSON store lock. Allocations go to `allocator`.
+pub fn updateCronStore(
+    allocator: std.mem.Allocator,
+    like: *const CronScheduler,
+    context: anytype,
+    comptime apply: fn (@TypeOf(context), std.mem.Allocator, *CronScheduler) anyerror!void,
+) !void {
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
+    var latest = CronScheduler.init(allocator, like.max_tasks, like.enabled);
+    latest.db_path = like.db_path;
+    defer latest.deinit();
+    try loadJobsStrict(&latest);
+    try apply(context, allocator, &latest);
+    try saveJobs(&latest);
+}
+
+/// Record a finished run of `job` (one of `scheduler`'s jobs) in the cron
+/// store. Only its run status (last_run_secs, last_status, last_output)
+/// changes there, so edits other writers made since `scheduler` last loaded
+/// the store survive. A job no longer in the store is not written back.
+pub fn saveJobRunStatus(scheduler: *const CronScheduler, job: *const CronJob) !void {
+    const Status = struct {
+        job: *const CronJob,
+
+        fn apply(self: @This(), allocator: std.mem.Allocator, latest: *CronScheduler) !void {
+            const dst = latest.getMutableJob(self.job.id) orelse return;
+            const output = if (self.job.last_output) |o| try allocator.dupe(u8, o) else null;
+            if (dst.last_output) |old| allocator.free(old);
+            dst.last_output = output;
+            dst.last_run_secs = self.job.last_run_secs;
+            dst.last_status = self.job.last_status;
+        }
+    };
+    try updateCronStore(scheduler.allocator, scheduler, Status{ .job = job }, Status.apply);
+}
+
 /// Save scheduler jobs to ~/.nullclaw/cron.json (legacy / fallback).
 fn saveJobsToJson(scheduler: *const CronScheduler) !void {
+    var store_lock = try lockJsonStore(scheduler.allocator);
+    defer store_lock.release();
     try ensureCronDir(scheduler.allocator);
     const path = try cronJsonPath(scheduler.allocator);
     defer scheduler.allocator.free(path);
@@ -3819,6 +3905,9 @@ fn saveJobsToJson(scheduler: *const CronScheduler) !void {
     const body = try buildJobsJson(scheduler.allocator, scheduler.jobs.items);
     defer scheduler.allocator.free(body);
 
+    // Holding the store lock: no other writer is mid-write, so any temp file
+    // of ours still here is a crashed write's leftover.
+    removeStaleAtomicWriteTemps(scheduler.allocator, path);
     try writeFileAtomic(scheduler.allocator, path, body);
 }
 
@@ -3931,8 +4020,68 @@ pub fn reloadJobs(scheduler: *CronScheduler) !void {
     std.mem.swap(std.ArrayListUnmanaged(CronJob), &scheduler.jobs, &loaded.jobs);
 }
 
+/// Temp file for one atomic write of `path`, unique per write (random
+/// suffix): two writers never write or rename each other's temp file.
+fn atomicWriteTempPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var suffix: [8]u8 = undefined;
+    std_compat.crypto.random.bytes(&suffix);
+    return std.fmt.allocPrint(allocator, "{s}.{s}.tmp", .{ path, std.fmt.bytesToHex(suffix, .lower) });
+}
+
+/// Whether `name` is a temp file atomicWriteTempPath makes for a file named
+/// `target`: `<target>.<16 lowercase hex>.tmp`.
+fn isAtomicWriteTempName(name: []const u8, target: []const u8) bool {
+    const hex_len = 16;
+    if (name.len != target.len + 1 + hex_len + ".tmp".len) return false;
+    if (!std.mem.startsWith(u8, name, target) or name[target.len] != '.') return false;
+    if (!std.mem.endsWith(u8, name, ".tmp")) return false;
+    for (name[target.len + 1 ..][0..hex_len]) |ch| switch (ch) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// Delete the temp files crashed atomic writes of `path` left in its
+/// directory. Only call it holding the lock every writer of `path` takes, so
+/// none of them is mid-write. Failures are logged and otherwise ignored.
+fn removeStaleAtomicWriteTemps(allocator: std.mem.Allocator, path: []const u8) void {
+    const dir_path = std_compat.fs.path.dirname(path) orelse return;
+    const target = std_compat.fs.path.basename(path);
+    var dir = std_compat.fs.openDirAbsolute(dir_path, .{ .iterate = true }) catch |err| {
+        log.warn("cron store temp cleanup: cannot open {s}: {s}", .{ dir_path, @errorName(err) });
+        return;
+    };
+    defer dir.close();
+
+    // Collect first, delete after: no deleting under a live directory iterator.
+    var stale: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (stale.items) |name| allocator.free(name);
+        stale.deinit(allocator);
+    }
+    var it = dir.iterate();
+    while (it.next() catch |err| {
+        log.warn("cron store temp cleanup: cannot list {s}: {s}", .{ dir_path, @errorName(err) });
+        return;
+    }) |entry| {
+        if (entry.kind != .file or !isAtomicWriteTempName(entry.name, target)) continue;
+        const name = allocator.dupe(u8, entry.name) catch return;
+        stale.append(allocator, name) catch {
+            allocator.free(name);
+            return;
+        };
+    }
+    for (stale.items) |name| {
+        dir.deleteFile(name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => log.warn("cron store temp cleanup: cannot delete {s}: {s}", .{ name, @errorName(err) }),
+        };
+    }
+}
+
 fn writeFileAtomic(allocator: std.mem.Allocator, path: []const u8, data: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    const tmp_path = try atomicWriteTempPath(allocator, path);
     defer allocator.free(tmp_path);
 
     const tmp_file = try std_compat.fs.createFileAbsolute(tmp_path, .{});
@@ -5204,6 +5353,9 @@ pub fn cliAddJob(
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
+    // cron.json: hold the store lock from this load to the save below.
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
     try loadJobs(&scheduler);
 
     const job = try scheduler.addJob(expression, command);
@@ -5266,6 +5418,9 @@ pub fn cliAddAgentJob(
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
+    // cron.json: hold the store lock from this load to the save below.
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
     try loadJobs(&scheduler);
 
     const job = try buildCliAgentJob(&scheduler, expression, prompt, model, session_target, delivery, tz_offset_s, verification_mode, repair_policy);
@@ -5320,6 +5475,9 @@ pub fn cliAddSkillJob(
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
+    // cron.json: hold the store lock from this load to the save below.
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
     try loadJobs(&scheduler);
 
     const job = try scheduler.addSkillJob(expression, skill_name, skill_args, delivery, timeout_secs);
@@ -5353,6 +5511,9 @@ pub fn cliAddOnce(allocator: std.mem.Allocator, delay: []const u8, command: []co
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
+    // cron.json: hold the store lock from this load to the save below.
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
     try loadJobs(&scheduler);
 
     const job = try scheduler.addOnce(delay, command);
@@ -5416,6 +5577,9 @@ pub fn cliAddAgentOnce(
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
+    // cron.json: hold the store lock from this load to the save below.
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
     try loadJobs(&scheduler);
 
     const job = try buildCliAgentOnceJob(&scheduler, delay, prompt, model, session_target, delivery);
@@ -5450,6 +5614,9 @@ pub fn cliRemoveJob(allocator: std.mem.Allocator, id: []const u8) !void {
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
+    // cron.json: hold the store lock from this load to the save below.
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
     try loadJobs(&scheduler);
 
     if (scheduler.removeJob(id)) {
@@ -5488,6 +5655,9 @@ pub fn cliPauseJob(allocator: std.mem.Allocator, id: []const u8) !void {
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
+    // cron.json: hold the store lock from this load to the save below.
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
     try loadJobs(&scheduler);
 
     if (scheduler.pauseJob(id)) {
@@ -5526,6 +5696,9 @@ pub fn cliResumeJob(allocator: std.mem.Allocator, id: []const u8) !void {
 
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
+    // cron.json: hold the store lock from this load to the save below.
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
     try loadJobs(&scheduler);
 
     if (scheduler.resumeJob(id)) {
@@ -6291,6 +6464,9 @@ pub fn cliUpdateJob(
     // then write back. saveJobs writes to DB (primary) or JSON (fallback).
     var scheduler = CronScheduler.init(allocator, 1024, true);
     defer scheduler.deinit();
+    // cron.json: hold the store lock from this load to the save below.
+    var store_lock = try lockJsonStore(allocator);
+    defer store_lock.release();
     try loadJobs(&scheduler);
 
     if (session_target != null) {
@@ -9775,6 +9951,133 @@ fn resetCronStoreForTest(allocator: std.mem.Allocator) !void {
         error.FileNotFound => {},
         else => return err,
     };
+}
+
+/// Whether another holder could take the JSON store lock now: a second open
+/// of cron.json.lock, which is what another process or thread uses.
+fn jsonStoreLockIsFreeForTest(allocator: std.mem.Allocator) !bool {
+    const lock_path = try jsonStoreLockPath(allocator);
+    defer allocator.free(lock_path);
+    const file = std_compat.fs.createFileAbsolute(lock_path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch |err| switch (err) {
+        error.WouldBlock => return false,
+        else => return err,
+    };
+    file.close();
+    return true;
+}
+
+test "lockJsonStore keeps other holders out until the outermost guard is released" {
+    if (build_options.enable_sqlite) return error.SkipZigTest;
+    // Env-override test: skipped on Windows like the others (see config.zig).
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const test_env = @import("test_env.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    var home_env = try test_env.EnvOverride.init(allocator, "NULLCLAW_HOME", base);
+    defer home_env.restore();
+
+    var outer = try lockJsonStore(allocator);
+    try std.testing.expect(!try jsonStoreLockIsFreeForTest(allocator));
+    // A save inside a locked read-modify-write re-enters without waiting.
+    var inner = try lockJsonStore(allocator);
+    inner.release();
+    try std.testing.expect(!try jsonStoreLockIsFreeForTest(allocator));
+    outer.release();
+    try std.testing.expect(try jsonStoreLockIsFreeForTest(allocator));
+}
+
+test "updateCronStore holds the JSON store lock from load to save" {
+    if (build_options.enable_sqlite) return error.SkipZigTest;
+    // Env-override test: skipped on Windows like the others (see config.zig).
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const test_env = @import("test_env.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    var home_env = try test_env.EnvOverride.init(allocator, "NULLCLAW_HOME", base);
+    defer home_env.restore();
+
+    const Probe = struct {
+        free_while_applying: *?bool,
+
+        fn apply(self: @This(), probe_allocator: std.mem.Allocator, latest: *CronScheduler) !void {
+            _ = latest;
+            self.free_while_applying.* = try jsonStoreLockIsFreeForTest(probe_allocator);
+        }
+    };
+    var free_while_applying: ?bool = null;
+    var like = CronScheduler.init(allocator, 4, true);
+    defer like.deinit();
+    try updateCronStore(allocator, &like, Probe{ .free_while_applying = &free_while_applying }, Probe.apply);
+    try std.testing.expectEqual(@as(?bool, false), free_while_applying);
+    try std.testing.expect(try jsonStoreLockIsFreeForTest(allocator));
+}
+
+test "atomic writes of the JSON store get a fresh temp file each time" {
+    // Regression: every writer used cron.json.tmp, so two writers could
+    // truncate or rename each other's half-written temp file.
+    const allocator = std.testing.allocator;
+    const first = try atomicWriteTempPath(allocator, "/store/cron.json");
+    defer allocator.free(first);
+    const second = try atomicWriteTempPath(allocator, "/store/cron.json");
+    defer allocator.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    for ([_][]const u8{ first, second }) |p| {
+        try std.testing.expect(std.mem.startsWith(u8, p, "/store/cron.json."));
+        try std.testing.expect(std.mem.endsWith(u8, p, ".tmp"));
+    }
+}
+
+test "saving the JSON store removes a crashed write's temp file and nothing else" {
+    if (build_options.enable_sqlite) return error.SkipZigTest;
+    // Env-override test: skipped on Windows like the others (see config.zig).
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const test_env = @import("test_env.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = std_compat.fs.Dir.wrap(tmp.dir);
+    const base = try dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    var home_env = try test_env.EnvOverride.init(allocator, "NULLCLAW_HOME", base);
+    defer home_env.restore();
+
+    const store_path = try cronJsonPath(allocator);
+    defer allocator.free(store_path);
+    const store = std_compat.fs.path.basename(store_path);
+    const stale = try std.fmt.allocPrint(allocator, "{s}.0123456789abcdef.tmp", .{store});
+    defer allocator.free(stale);
+    // Not the temp shape: a backup, a non-hex or short suffix, another file's temp.
+    const kept = [_][]const u8{
+        try std.fmt.allocPrint(allocator, "{s}.bak", .{store}),
+        try std.fmt.allocPrint(allocator, "{s}.foo.tmp", .{store}),
+        try std.fmt.allocPrint(allocator, "{s}.0123456789abcdeg.tmp", .{store}),
+        try std.fmt.allocPrint(allocator, "{s}.0123456789abcde.tmp", .{store}),
+        try allocator.dupe(u8, "other.json.0123456789abcdef.tmp"),
+    };
+    defer for (kept) |name| allocator.free(name);
+    try dir.writeFile(.{ .sub_path = stale, .data = "half-written" });
+    for (kept) |name| try dir.writeFile(.{ .sub_path = name, .data = "keep" });
+
+    var sched = CronScheduler.init(allocator, 4, true);
+    defer sched.deinit();
+    _ = try sched.addJob("0 4 1 1 1", "echo saved");
+    try saveJobs(&sched);
+
+    try std.testing.expectError(error.FileNotFound, dir.access(stale, .{}));
+    for (kept) |name| try dir.access(name, .{});
+    // The save itself left no temp file behind.
+    var it = dir.iterate();
+    while (try it.next()) |entry| try std.testing.expect(!isAtomicWriteTempName(entry.name, store));
 }
 
 test "parseDuration minutes" {

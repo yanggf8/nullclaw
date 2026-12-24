@@ -5049,7 +5049,7 @@ fn runQueueWorker(state: *GatewayState) void {
                             if (sched.getMutableJob(id)) |j| {
                                 j.last_run_secs = now;
                                 j.last_status = "error";
-                                _ = cron_mod.dbUpsertAndVerify(sched, j) catch {};
+                                persistLegacyJobStatus(sched, j);
                             }
                             state.scheduler_mutex.unlock();
                             continue;
@@ -5060,7 +5060,7 @@ fn runQueueWorker(state: *GatewayState) void {
                             if (sched.getMutableJob(id)) |j| {
                                 j.last_run_secs = now;
                                 j.last_status = "error";
-                                _ = cron_mod.dbUpsertAndVerify(sched, j) catch {};
+                                persistLegacyJobStatus(sched, j);
                             }
                             state.scheduler_mutex.unlock();
                             continue;
@@ -5075,9 +5075,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     defer shell_env.deinit();
@@ -5097,9 +5097,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     errdefer tools_mod.process_util.abortChild(&shell_child);
@@ -5121,9 +5121,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     const shell_term = shell_child.wait() catch |err| {
@@ -5132,9 +5132,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     if (shell_timed_out) log.warn("job '{s}' shell command timed out after {d}s", .{ id, timeout });
@@ -5153,6 +5153,7 @@ fn runQueueWorker(state: *GatewayState) void {
                             j.last_status = if (success) "ok" else "error";
                             if (j.last_output) |old| sched.allocator.free(old);
                             j.last_output = if (raw_output.len > 0) sched.allocator.dupe(u8, raw_output) catch null else null;
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
                     }
@@ -5165,10 +5166,6 @@ fn runQueueWorker(state: *GatewayState) void {
                             log.warn("[{s}] output not delivered (len={d}): {s}...", .{ id, output.len, output[0..@min(200, output.len)] });
                         }
                     }
-                    _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse {
-                        log.info("[{s}] completed ({s})", .{ id, if (success) "ok" else "error" });
-                        continue;
-                    }) catch |err| log.err("[{s}] db persist failed: {s}", .{ id, @errorName(err) });
                     log.info("[{s}] completed ({s})", .{ id, if (success) "ok" else "error" });
                 },
                 .agent => {
@@ -5181,9 +5178,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     defer allocator.free(agent_result.output);
@@ -5197,6 +5194,7 @@ fn runQueueWorker(state: *GatewayState) void {
                             j.last_status = if (agent_result.success) "ok" else "error";
                             if (j.last_output) |old| sched.allocator.free(old);
                             j.last_output = if (raw_agent.len > 0) sched.allocator.dupe(u8, raw_agent) catch null else null;
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
                     }
@@ -5209,10 +5207,6 @@ fn runQueueWorker(state: *GatewayState) void {
                             log.warn("[{s}] output not delivered (len={d}): {s}...", .{ id, agent_output.len, agent_output[0..@min(200, agent_output.len)] });
                         }
                     }
-                    _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse {
-                        log.info("[{s}] completed ({s})", .{ id, if (agent_result.success) "ok" else "error" });
-                        continue;
-                    }) catch |err| log.err("[{s}] db persist failed: {s}", .{ id, @errorName(err) });
                     log.info("[{s}] completed ({s})", .{ id, if (agent_result.success) "ok" else "error" });
                 },
                 .skill => {
@@ -5223,9 +5217,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     defer allocator.free(raw_skill_cmd);
@@ -5242,9 +5236,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     defer skill_env.deinit();
@@ -5264,9 +5258,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     errdefer tools_mod.process_util.abortChild(&skill_child);
@@ -5288,9 +5282,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     const skill_term = skill_child.wait() catch |err| {
@@ -5299,9 +5293,9 @@ fn runQueueWorker(state: *GatewayState) void {
                         if (sched.getMutableJob(id)) |j| {
                             j.last_run_secs = now;
                             j.last_status = "error";
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
-                        _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse continue) catch {};
                         continue;
                     };
                     if (skill_timed_out) log.warn("[{s}] skill timed out after {d}s", .{ id, timeout });
@@ -5318,14 +5312,11 @@ fn runQueueWorker(state: *GatewayState) void {
                             j.last_status = if (skill_ok) "ok" else "error";
                             if (j.last_output) |old| sched.allocator.free(old);
                             j.last_output = if (skill_output.len > 0) sched.allocator.dupe(u8, skill_output) catch null else null;
+                            persistLegacyJobStatus(sched, j);
                         }
                         state.scheduler_mutex.unlock();
                     }
                     // Skills self-deliver — no cron delivery.
-                    _ = cron_mod.dbUpsertAndVerify(sched, sched.getJob(id) orelse {
-                        log.info("[{s}] skill completed ({s}): (no output)", .{ id, if (skill_ok) "ok" else "error" });
-                        continue;
-                    }) catch |err| log.err("[{s}] db persist failed: {s}", .{ id, @errorName(err) });
                     if (skill_output.len > 0) {
                         const nl2 = std.mem.indexOfScalar(u8, skill_output, '\n') orelse skill_output.len;
                         log.info("[{s}] skill completed ({s}): {s}", .{ id, if (skill_ok) "ok" else "error", skill_output[0..@min(nl2, 120)] });
@@ -5336,6 +5327,49 @@ fn runQueueWorker(state: *GatewayState) void {
             }
         }
     }
+}
+
+/// Write a legacy queued job's run status (last_run_secs, last_status,
+/// last_output) to the store this build keeps cron jobs in: the job's cron.db
+/// row with SQLite; without it, only this job's status fields in cron.json,
+/// read-modify-written under the store lock so other writers' edits survive.
+/// The daemon scheduler reloads that store every tick, so a status not
+/// written there is lost at the next tick.
+/// Caller holds state.scheduler_mutex.
+fn saveLegacyJobStatus(sched: *const cron_mod.CronScheduler, job: *const cron_mod.CronJob) !void {
+    if (build_options.enable_sqlite) return cron_mod.dbUpsertAndVerify(sched, job);
+    return cron_mod.saveJobRunStatus(sched, job);
+}
+
+/// The run-status save failures persistLegacyJobStatus logged, recorded for
+/// tests only (builtin.is_test): how many, and the job id and error of the
+/// last one.
+const LegacyStatusSaveFailures = struct {
+    count: usize = 0,
+    last_err: ?anyerror = null,
+    last_job_id_buf: [64]u8 = undefined,
+    last_job_id_len: usize = 0,
+
+    fn lastJobId(self: *const LegacyStatusSaveFailures) []const u8 {
+        return self.last_job_id_buf[0..self.last_job_id_len];
+    }
+};
+var legacy_status_save_failures: LegacyStatusSaveFailures = .{};
+
+/// saveLegacyJobStatus, logging a failure instead of failing the run: the job
+/// has run, only its recorded status is missing from the store.
+/// Caller holds state.scheduler_mutex.
+fn persistLegacyJobStatus(sched: *const cron_mod.CronScheduler, job: *const cron_mod.CronJob) void {
+    saveLegacyJobStatus(sched, job) catch |err| {
+        log.warn("[{s}] saving the run status to the cron store failed: {s}", .{ job.id, @errorName(err) });
+        if (builtin.is_test) {
+            const f = &legacy_status_save_failures;
+            f.count += 1;
+            f.last_err = err;
+            f.last_job_id_len = @min(job.id.len, f.last_job_id_buf.len);
+            @memcpy(f.last_job_id_buf[0..f.last_job_id_len], job.id[0..f.last_job_id_len]);
+        }
+    };
 }
 
 fn pauseCronJobForRepair(state: *GatewayState, job_id: []const u8) bool {
@@ -11489,6 +11523,179 @@ test "run-queue worker keeps a manual failure out of the scheduled shell streak"
         .{ fx.job_id, try fx.trace(2) },
     );
     try std.testing.expectEqualStrings(want, msg.content);
+}
+
+/// Legacy (in-memory scheduler) run-queue path: queue `ids` and run the worker
+/// on this thread until it has drained them. The queue is closed first, so the
+/// worker returns once it is empty. The policy allows only `echo`, so each
+/// command is blocked before anything spawns and the worker records
+/// last_run_secs / last_status = "error" for it.
+fn drainLegacyBlockedJobs(sched: *cron_mod.CronScheduler, ids: []const []const u8) !void {
+    const allocator = std.testing.allocator;
+    var state = GatewayState.init(allocator);
+    defer state.deinit();
+    state.shutdown_probe = probeFalse;
+    state.scheduler = sched;
+    // GatewayState.deinit frees both with state.allocator.
+    const tracker = try allocator.create(security.RateTracker);
+    tracker.* = security.RateTracker.init(allocator, 100);
+    state.security_tracker = tracker;
+    const pol = try allocator.create(security.SecurityPolicy);
+    pol.* = .{ .autonomy = .supervised, .allowed_commands = &.{"echo"}, .tracker = tracker };
+    state.security_policy = pol;
+
+    for (ids) |id| {
+        const owned = try allocator.dupe(u8, id);
+        state.enqueueRunJob(owned) catch |err| {
+            allocator.free(owned);
+            return err;
+        };
+    }
+    {
+        state.run_queue_mutex.lock();
+        defer state.run_queue_mutex.unlock();
+        state.run_queue_stop = true;
+    }
+    runQueueWorker(&state);
+}
+
+/// An isolated cron store for the legacy worker tests: NULLCLAW_HOME (where
+/// cron.json lives) and the cron.db path both inside a tmpDir. With `blocked`
+/// they sit under a regular file, so every write to the store fails.
+const LegacyStoreFixture = struct {
+    tmp: std.testing.TmpDir,
+    home_env: @import("test_env.zig").EnvOverride,
+    db_path: [:0]u8,
+
+    fn init(self: *LegacyStoreFixture, blocked: bool) !void {
+        const allocator = std.testing.allocator;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const base = try std_compat.fs.Dir.wrap(self.tmp.dir).realpathAlloc(allocator, ".");
+        defer allocator.free(base);
+        if (blocked) try std_compat.fs.Dir.wrap(self.tmp.dir).writeFile(.{ .sub_path = "blocker", .data = "" });
+        const root = try std_compat.fs.path.join(allocator, if (blocked) &.{ base, "blocker" } else &.{base});
+        defer allocator.free(root);
+        self.home_env = try @import("test_env.zig").EnvOverride.init(allocator, "NULLCLAW_HOME", root);
+        errdefer self.home_env.restore();
+        const db_path = try std_compat.fs.path.join(allocator, &.{ root, "cron.db" });
+        defer allocator.free(db_path);
+        self.db_path = try allocator.dupeZ(u8, db_path);
+    }
+
+    fn deinit(self: *LegacyStoreFixture) void {
+        std.testing.allocator.free(self.db_path);
+        self.home_env.restore();
+        self.tmp.cleanup();
+    }
+
+    /// A scheduler on this store, empty or loaded from it.
+    fn scheduler(self: *const LegacyStoreFixture, load: bool) !cron_mod.CronScheduler {
+        var sched = cron_mod.CronScheduler.init(std.testing.allocator, 8, true);
+        errdefer sched.deinit();
+        sched.db_path = self.db_path;
+        if (load) try cron_mod.loadJobsStrict(&sched);
+        return sched;
+    }
+};
+
+test "legacy run-queue worker saves a run's status to the cron store" {
+    // Regression: the legacy runner persisted run status only through
+    // dbUpsertAndVerify and dropped its error, so without SQLite (always
+    // SqliteDisabled) last_run_secs / last_status never reached cron.json,
+    // and the daemon's next reload of cron.json threw them away.
+    // Env-override test: skipped on Windows like the others (see config.zig).
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    var fx: LegacyStoreFixture = undefined;
+    try fx.init(false);
+    defer fx.deinit();
+
+    var sched = try fx.scheduler(false);
+    defer sched.deinit();
+    const id = try std.testing.allocator.dupe(u8, (try sched.addJob("0 4 1 1 1", "exit 127")).id);
+    defer std.testing.allocator.free(id);
+    try cron_mod.saveJobs(&sched);
+
+    try drainLegacyBlockedJobs(&sched, &.{id});
+
+    // Read the store back the way the daemon's reload does: cron.db with
+    // SQLite, cron.json without it.
+    var stored = try fx.scheduler(true);
+    defer stored.deinit();
+    const job = stored.getJob(id) orelse return error.JobMissingFromCronStore;
+    try std.testing.expectEqualStrings("error", job.last_status orelse "");
+    try std.testing.expect(job.last_run_secs != null);
+}
+
+test "legacy run-queue worker keeps a job another writer added after the scheduler loaded" {
+    // Regression: without SQLite the status save wrote the scheduler's whole
+    // in-memory job list to cron.json, dropping a job the CLI had added since
+    // the daemon's last reload.
+    // Env-override test: skipped on Windows like the others (see config.zig).
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fx: LegacyStoreFixture = undefined;
+    try fx.init(false);
+    defer fx.deinit();
+
+    var sched = try fx.scheduler(false);
+    defer sched.deinit();
+    const id = try allocator.dupe(u8, (try sched.addJob("0 4 1 1 1", "exit 127")).id);
+    defer allocator.free(id);
+    try cron_mod.saveJobs(&sched);
+
+    // Another writer (`nullclaw cron add`) loads the store and adds a job.
+    const added_id = blk: {
+        var other = try fx.scheduler(true);
+        defer other.deinit();
+        const added = try allocator.dupe(u8, (try other.addJob("0 6 1 1 1", "echo added")).id);
+        errdefer allocator.free(added);
+        try cron_mod.saveJobs(&other);
+        break :blk added;
+    };
+    defer allocator.free(added_id);
+
+    try drainLegacyBlockedJobs(&sched, &.{id});
+
+    var stored = try fx.scheduler(true);
+    defer stored.deinit();
+    try std.testing.expect(stored.getJob(added_id) != null);
+    const job = stored.getJob(id) orelse return error.JobMissingFromCronStore;
+    try std.testing.expectEqualStrings("error", job.last_status orelse "");
+}
+
+test "legacy run-queue worker keeps running when saving a run's status fails" {
+    // The store sits under a regular file, so every write fails: cron.json
+    // cannot get its directory and cron.db cannot be opened. The worker logs
+    // the failure; the run still counts and the worker goes on to the next job.
+    // Env-override test: skipped on Windows like the others (see config.zig).
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fx: LegacyStoreFixture = undefined;
+    try fx.init(true);
+    defer fx.deinit();
+
+    var sched = try fx.scheduler(false);
+    defer sched.deinit();
+    const first = try allocator.dupe(u8, (try sched.addJob("0 4 1 1 1", "exit 127")).id);
+    defer allocator.free(first);
+    const second = try allocator.dupe(u8, (try sched.addJob("0 5 1 1 1", "exit 127")).id);
+    defer allocator.free(second);
+
+    const failures_before = legacy_status_save_failures.count;
+    try drainLegacyBlockedJobs(&sched, &.{ first, second });
+    // The worker itself reported both failed saves, the last one for `second`.
+    try std.testing.expectEqual(failures_before + 2, legacy_status_save_failures.count);
+    try std.testing.expectEqualStrings(second, legacy_status_save_failures.lastJobId());
+    if (build_options.enable_sqlite)
+        try std.testing.expectEqual(@as(?anyerror, error.SqliteOpenFailed), legacy_status_save_failures.last_err)
+    else
+        try std.testing.expect(legacy_status_save_failures.last_err != null);
+    for ([_][]const u8{ first, second }) |id| {
+        const job = sched.getJob(id).?;
+        try std.testing.expectEqualStrings("error", job.last_status orelse "");
+        try std.testing.expect(job.last_run_secs != null);
+    }
 }
 
 // ── Bearer Token Validation tests ───────────────────────────────
