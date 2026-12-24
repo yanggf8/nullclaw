@@ -481,6 +481,13 @@ pub const Agent = struct {
     usage_record_ctx: ?*anyopaque = null,
     /// Cross-thread interrupt flag used to stop in-flight tool loops.
     interrupt_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The last turn ended by /stop: its reply is the stop notice, not an
+    /// answer (callers that parse the reply, such as skill state, check it).
+    last_turn_stopped: bool = false,
+    /// The last turn was stopped before it started: nothing of it ran (no
+    /// slash command, cache, memory step or model call). Set only by
+    /// `stoppedTurnReply`; persistence keeps such a turn as plain text.
+    last_turn_stopped_before_start: bool = false,
     /// Tracks currently running tool and effective interruptions for user-facing reporting.
     tool_state_mu: std_compat.sync.Mutex = .{},
     active_tool_name: ?[]u8 = null,
@@ -806,7 +813,7 @@ pub const Agent = struct {
         self.interrupt_requested.store(false, .release);
     }
 
-    fn isInterruptRequested(self: *const Agent) bool {
+    pub fn isInterruptRequested(self: *const Agent) bool {
         return self.interrupt_requested.load(.acquire);
     }
 
@@ -860,8 +867,24 @@ pub const Agent = struct {
         return null;
     }
 
+    /// Reply for a message that a /stop ended before it ran: a turn that
+    /// starts with /stop pending, or (SessionManager) a message drained
+    /// later in the span the stop was sent in. It records the message as
+    /// sent, then the stop reply, and fires `turn_complete`; no usage
+    /// record, and no slash command, response cache, memory step or model
+    /// call runs.
+    pub fn stoppedTurnReply(self: *Agent, user_message: []const u8) ![]const u8 {
+        const owned = try self.allocator.dupe(u8, user_message);
+        const safe = try self.redactOwnedForHistory(owned);
+        try self.appendOwnedHistoryMessage(.{ .role = .user, .content = safe });
+        const reply = try self.interruptedReply();
+        self.last_turn_stopped_before_start = true;
+        return reply;
+    }
+
     fn interruptedReply(self: *Agent) ![]const u8 {
         self.clearInterruptRequest();
+        self.last_turn_stopped = true;
         const summary = try self.takeInterruptedToolsSummary();
         defer if (summary) |s| self.allocator.free(s);
         const msg = if (summary) |tools|
@@ -2344,6 +2367,13 @@ pub const Agent = struct {
     /// execute tools, and loop until a final text response is produced.
     pub fn turn(self: *Agent, user_message: []const u8) ![]const u8 {
         self.traceTiming("entered");
+        // A /stop belongs to the turn it arrives during, or to the one about
+        // to start (SessionManager accepts it once `turn_running` is set,
+        // before this runs), so it is not cleared on entry. One that arrives
+        // too late to affect this turn (after its last model call) is
+        // dropped when the turn ends, however it ends, so it cannot stop the
+        // caller's next turn.
+        defer self.clearInterruptRequest();
         self.last_turn_truncated = false;
         self.resetTurnToolTrace();
         defer self.resetTurnToolTrace();
@@ -2353,6 +2383,11 @@ pub const Agent = struct {
         self.reflection_estimated_cost_usd = 0.0;
         self.last_judged_candidate_hash = 0;
         self.last_judged_tool_trace_len = 0;
+        self.last_turn_stopped = false;
+        self.last_turn_stopped_before_start = false;
+        // A turn that starts with /stop pending ends here, before anything
+        // that can act (slash command, response cache, memory, model call).
+        if (self.isInterruptRequested()) return self.stoppedTurnReply(user_message);
         commands.refreshSubagentToolContext(self);
 
         const effective_user_message = blk: {
@@ -8387,6 +8422,100 @@ test "a stop during the post-turn reflection keeps the answer and is consumed" {
     try std.testing.expect(std.mem.endsWith(u8, second, "stop-then-answer reply"));
     try std.testing.expectEqual(@as(u32, 2), prov_state.chat_calls);
     try std.testing.expectEqual(@as(u32, 2), prov_state.system_calls);
+}
+
+/// Test observer that raises /stop (the agent's interrupt flag) the first
+/// time it sees `on`: `.turn_complete` is after the turn's last model call
+/// (no reflection or judge runs), `.llm_request` is just before a model call.
+const LateStopObserver = struct {
+    const Self = @This();
+
+    stop: *std.atomic.Value(bool),
+    on: enum { turn_complete, llm_request },
+    raised: bool = false,
+
+    const vtable = Observer.VTable{
+        .record_event = recordEvent,
+        .record_metric = recordMetric,
+        .flush = flush,
+        .name = getName,
+        .get_trace_id = getTraceId,
+        .set_trace_id = setTraceId,
+    };
+
+    fn observer(self: *Self) Observer {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn recordEvent(ptr: *anyopaque, event: *const ObserverEvent) void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        if (self.raised) return;
+        const hit = switch (event.*) {
+            .turn_complete => self.on == .turn_complete,
+            .llm_request => self.on == .llm_request,
+            else => false,
+        };
+        if (!hit) return;
+        self.raised = true;
+        self.stop.store(true, .release);
+    }
+
+    fn recordMetric(_: *anyopaque, _: *const observability.ObserverMetric) void {}
+    fn flush(_: *anyopaque) void {}
+    fn getName(_: *anyopaque) []const u8 {
+        return "late-stop";
+    }
+    fn getTraceId(_: *anyopaque) ?[32]u8 {
+        return null;
+    }
+    fn setTraceId(_: *anyopaque, _: [32]u8) void {}
+};
+
+test "a stop arriving after the turn's last model call does not stop the next turn" {
+    // A direct Agent caller (CLI, subagent) has no SessionManager to clear
+    // the flag at turn end: the late /stop must not reach the next turn.
+    const allocator = std.testing.allocator;
+    var stop_holder = std.atomic.Value(bool).init(false);
+    var prov_state = StopThenAnswerProvider{ .stop = &stop_holder, .on = .system };
+    var agent = try stopThenAnswerAgent(allocator, prov_state.provider(), 4);
+    defer agent.deinit();
+    var late_stop = LateStopObserver{ .stop = &agent.interrupt_requested, .on = .turn_complete };
+    agent.observer = late_stop.observer();
+
+    const first = try agent.turn("hello");
+    defer allocator.free(first);
+    // Too late to affect turn 1: it keeps its normal answer.
+    try std.testing.expectEqualStrings("stop-then-answer reply", first);
+    try std.testing.expect(late_stop.raised);
+    try std.testing.expect(!agent.interrupt_requested.load(.acquire));
+
+    const second = try agent.turn("again");
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings("stop-then-answer reply", second);
+    try std.testing.expectEqual(@as(u32, 2), prov_state.chat_calls);
+}
+
+test "a stop arriving during the turn still stops that turn and not the next" {
+    const allocator = std.testing.allocator;
+    var stop_holder = std.atomic.Value(bool).init(false);
+    var prov_state = StopThenAnswerProvider{ .stop = &stop_holder, .on = .system };
+    var agent = try stopThenAnswerAgent(allocator, prov_state.provider(), 4);
+    defer agent.deinit();
+    var mid_stop = LateStopObserver{ .stop = &agent.interrupt_requested, .on = .llm_request };
+    agent.observer = mid_stop.observer();
+
+    const first = try agent.turn("hello");
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings("Interrupted by /stop.", first);
+    try std.testing.expect(mid_stop.raised);
+    for (agent.history.items) |msg| {
+        try std.testing.expect(std.mem.indexOf(u8, msg.content, "stop-then-answer reply") == null);
+    }
+    try std.testing.expect(!agent.interrupt_requested.load(.acquire));
+
+    const second = try agent.turn("again");
+    defer allocator.free(second);
+    try std.testing.expectEqualStrings("stop-then-answer reply", second);
 }
 
 test "stop during a ReliableProvider model call runs no fallback provider" {

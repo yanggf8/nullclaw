@@ -9,6 +9,7 @@
 //! sessions are processed in parallel.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const std_compat = @import("compat");
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
@@ -221,6 +222,24 @@ pub const Session = struct {
     injection_mu: std_compat.sync.Mutex = .{},
     /// Pending mid-turn message; owned by the SessionManager allocator.
     injection_pending: ?[]u8 = null,
+    /// Orders /stop (`requestStop`) against the end of a turn span, so a
+    /// stop is either taken by the running span or dropped, never left set
+    /// for the next one. Leaf lock: nothing else is locked while it is held.
+    stop_mu: std_compat.sync.Mutex = .{},
+    /// A /stop arrived during the current turn span (guarded by `stop_mu`).
+    /// Messages drained later in the same span get the stop reply too.
+    stop_requested_in_span: bool = false,
+    /// Test seam: runs inside `requestStop` between its `turn_running`
+    /// check and its flag stores.
+    stop_check_hook: if (builtin.is_test) ?TestHook else void = if (builtin.is_test) null else {},
+    /// Test seam: runs in the late-drain loop after the span-stop check
+    /// found no stop, just before the drained message's turn starts.
+    drained_turn_hook: if (builtin.is_test) ?TestHook else void = if (builtin.is_test) null else {},
+
+    pub const TestHook = struct {
+        ctx: *anyopaque,
+        func: *const fn (ctx: *anyopaque, session: *Session) void,
+    };
 
     pub fn deinit(self: *Session, allocator: Allocator) void {
         self.agent.deinit();
@@ -254,6 +273,48 @@ pub const Session = struct {
         if (self.injection_pending) |old| allocator.free(old);
         self.injection_pending = duped;
         return true;
+    }
+
+    /// Start a turn span: /stop is accepted from here until `endTurnSpan`.
+    fn beginTurnSpan(self: *Session) void {
+        self.stop_mu.lock();
+        defer self.stop_mu.unlock();
+        self.turn_running.store(true, .release);
+    }
+
+    /// End a turn span: later /stop requests are refused, and a stop this
+    /// span did not use is dropped.
+    fn endTurnSpan(self: *Session) void {
+        self.stop_mu.lock();
+        defer self.stop_mu.unlock();
+        self.endTurnSpanLocked();
+    }
+
+    fn endTurnSpanLocked(self: *Session) void {
+        self.turn_running.store(false, .release);
+        self.stop_requested_in_span = false;
+        self.agent.clearInterruptRequest();
+    }
+
+    /// /stop for the running span. Returns false (and changes nothing) when
+    /// no span is running.
+    fn requestStop(self: *Session) bool {
+        self.stop_mu.lock();
+        defer self.stop_mu.unlock();
+        if (!self.turn_running.load(.acquire)) return false;
+        if (builtin.is_test) {
+            if (self.stop_check_hook) |hook| hook.func(hook.ctx, self);
+        }
+        self.stop_requested_in_span = true;
+        self.agent.requestInterrupt();
+        return true;
+    }
+
+    /// A /stop was sent during the running span.
+    fn spanStopRequested(self: *Session) bool {
+        self.stop_mu.lock();
+        defer self.stop_mu.unlock();
+        return self.stop_requested_in_span;
     }
 
     /// Returns true if there is a pending injection.
@@ -1748,6 +1809,40 @@ pub const SessionManager = struct {
         return try self.processMessage(session_key, content, conversation_context);
     }
 
+    /// Persist one completed turn of a span with its own input and reply,
+    /// right after it (history then ends with that turn). A turn stopped
+    /// before it started never ran: its message is kept as user text with
+    /// the stop reply and never replayed as a command (a /reset stopped
+    /// before it ran clears nothing). A turn stopped after it ran (a /reset
+    /// that cleared history, then a stopped model call) persists as usual.
+    fn persistSpanTurn(self: *SessionManager, session: *Session, session_key: []const u8, content: []const u8, response: []const u8, stopped_before_start: bool) void {
+        const store = session.agent.session_store orelse return;
+        const persisted_content = if (session.agent.redactor) |r|
+            r.redact(self.allocator, content) catch null
+        else
+            null;
+        defer if (persisted_content) |text| self.allocator.free(text);
+
+        const persisted_response = if (session.agent.redactor) |r|
+            r.redact(self.allocator, response) catch null
+        else
+            null;
+        defer if (persisted_response) |text| self.allocator.free(text);
+
+        const user_text = persisted_content orelse content;
+        const reply_text = persisted_response orelse response;
+        if (stopped_before_start) {
+            store.saveMessage(session_key, "user", user_text) catch {};
+            store.saveMessage(session_key, "assistant", reply_text) catch {};
+            store.saveUsage(session_key, session.agent.total_tokens) catch {};
+            return;
+        }
+        turn_persistence.persistTurn(store, .{
+            .history = session.agent.history.items,
+            .total_tokens = session.agent.total_tokens,
+        }, session_key, user_text, reply_text);
+    }
+
     /// Streaming variant of processInboundMessage.
     pub fn processInboundMessageStreaming(
         self: *SessionManager,
@@ -1773,11 +1868,8 @@ pub const SessionManager = struct {
 
         lockSessionForTurn(session);
         defer session.mutex.unlock();
-        session.turn_running.store(true, .release);
-        defer {
-            session.turn_running.store(false, .release);
-            session.agent.clearInterruptRequest();
-        }
+        session.beginTurnSpan();
+        defer session.endTurnSpan();
 
         session.agent.conversation_context = conversation_context;
         defer session.agent.conversation_context = null;
@@ -1856,11 +1948,8 @@ pub const SessionManager = struct {
 
         lockSessionForTurn(session);
         defer session.mutex.unlock();
-        session.turn_running.store(true, .release);
-        defer {
-            session.turn_running.store(false, .release);
-            session.agent.clearInterruptRequest();
-        }
+        session.beginTurnSpan();
+        defer session.endTurnSpan();
 
         // Set conversation context for this turn.
         session.agent.conversation_context = conversation_context;
@@ -1939,19 +2028,33 @@ pub const SessionManager = struct {
 
         var response = try runSessionTurn(session, session_key, content);
         var completed_turns: u64 = 1;
+        self.persistSpanTurn(session, session_key, content, response, session.agent.last_turn_stopped_before_start);
 
         var late_drain_count: u32 = 0;
         while (late_drain_count < MAX_POST_TURN_INJECTION_DRAINS) : (late_drain_count += 1) {
             const late_content = (try session.drainInjection(self.allocator, self.allocator)) orelse break;
             defer self.allocator.free(late_content);
 
+            // A /stop sent during this span stops the drained message too:
+            // it gets the stop reply without running (no command, cache,
+            // skill wrapper or model call).
             const previous_response = response;
-            response = runSessionTurn(session, session_key, late_content) catch |err| {
+            const span_stopped = session.spanStopRequested();
+            if (builtin.is_test) {
+                if (!span_stopped) {
+                    if (session.drained_turn_hook) |hook| hook.func(hook.ctx, session);
+                }
+            }
+            response = (if (span_stopped)
+                session.agent.stoppedTurnReply(late_content)
+            else
+                runSessionTurn(session, session_key, late_content)) catch |err| {
                 self.allocator.free(previous_response);
                 return err;
             };
             self.allocator.free(previous_response);
             completed_turns += 1;
+            self.persistSpanTurn(session, session_key, late_content, response, session.agent.last_turn_stopped_before_start);
         }
         if (late_drain_count == MAX_POST_TURN_INJECTION_DRAINS and session.hasInjection()) {
             log.warn("post-turn injection drain limit reached session=0x{x}", .{session_hash});
@@ -1963,26 +2066,6 @@ pub const SessionManager = struct {
         // Track consolidation timestamp
         if (session.agent.last_turn_compacted) {
             session.last_consolidated = @intCast(@max(0, std_compat.time.timestamp()));
-        }
-
-        // Persist messages via session store
-        if (session.agent.session_store) |store| {
-            const persisted_content = if (session.agent.redactor) |r|
-                r.redact(self.allocator, content) catch null
-            else
-                null;
-            defer if (persisted_content) |text| self.allocator.free(text);
-
-            const persisted_response = if (session.agent.redactor) |r|
-                r.redact(self.allocator, response) catch null
-            else
-                null;
-            defer if (persisted_response) |text| self.allocator.free(text);
-
-            turn_persistence.persistTurn(store, .{
-                .history = session.agent.history.items,
-                .total_tokens = session.agent.total_tokens,
-            }, session_key, persisted_content orelse content, persisted_response orelse response);
         }
 
         if (self.config.diagnostics.log_message_payloads) {
@@ -2111,8 +2194,7 @@ pub const SessionManager = struct {
         defer self.mutex.unlock();
 
         const session = self.sessions.get(session_key) orelse return .{};
-        if (!session.turn_running.load(.acquire)) return .{};
-        session.agent.requestInterrupt();
+        if (!session.requestStop()) return .{};
         return .{
             .requested = true,
             .active_tool = session.agent.snapshotActiveToolName(self.allocator) catch null,
@@ -4557,6 +4639,525 @@ test "processMessageStreaming drains late injection before completing turn" {
     try testing.expectEqualStrings("late message", provider.userMessage(1));
     try testing.expect(!session.hasInjection());
     try testing.expectEqual(@as(u64, 1), session.turn_count);
+}
+
+/// Test observer that acts once, at its first `on` event: `turn_complete`
+/// comes after that turn's last model call and its last in-turn injection
+/// drain; `agent_start` comes after the span started, before its first
+/// turn; `llm_request` comes just before a model call. It routes `late_message` (injected, as the span is running), then
+/// sends /stop through the SessionManager if `send_stop`.
+const SpanStopObserver = struct {
+    session_mgr: *SessionManager,
+    session_key: []const u8,
+    on: enum { turn_complete, agent_start, llm_request } = .turn_complete,
+    late_message: ?[]const u8 = "late message",
+    send_stop: bool = true,
+    fired: bool = false,
+    route_action: ?SessionManager.InboundRouteAction = null,
+    requested: bool = false,
+
+    const vtable = observability.Observer.VTable{
+        .record_event = recordEvent,
+        .record_metric = recordMetric,
+        .flush = flush,
+        .name = getName,
+        .get_trace_id = getTraceId,
+        .set_trace_id = setTraceId,
+    };
+
+    fn observer(self: *SpanStopObserver) observability.Observer {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn recordEvent(ptr: *anyopaque, event: *const observability.ObserverEvent) void {
+        const self: *SpanStopObserver = @ptrCast(@alignCast(ptr));
+        const hit = switch (event.*) {
+            .turn_complete => self.on == .turn_complete,
+            .agent_start => self.on == .agent_start,
+            .llm_request => self.on == .llm_request,
+            else => false,
+        };
+        if (self.fired or !hit) return;
+        self.fired = true;
+        if (self.late_message) |message| {
+            self.route_action = self.session_mgr.routeInbound(self.session_key, message);
+        }
+        if (!self.send_stop) return;
+        var res = self.session_mgr.requestTurnInterrupt(self.session_key);
+        defer res.deinit(testing.allocator);
+        self.requested = res.requested;
+    }
+
+    fn recordMetric(_: *anyopaque, _: *const observability.ObserverMetric) void {}
+    fn flush(_: *anyopaque) void {}
+    fn getName(_: *anyopaque) []const u8 {
+        return "span-stop";
+    }
+    fn getTraceId(_: *anyopaque) ?[32]u8 {
+        return null;
+    }
+    fn setTraceId(_: *anyopaque, _: [32]u8) void {}
+};
+
+test "processMessageStreaming gives a late-drained message the stop reply after a /stop in the span" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+    const session_key = "inject:late-stop";
+
+    const session = try sm.getOrCreate(session_key);
+    session.agent.queue_mode = .latest;
+    var span_stop = SpanStopObserver{ .session_mgr = &sm, .session_key = session_key };
+    session.agent.observer = span_stop.observer();
+
+    // Turn A answers; after its last model call a message is injected and
+    // then /stop arrives, both in the same span.
+    const resp = try sm.processMessage(session_key, "initial", null);
+    defer testing.allocator.free(resp);
+    try testing.expectEqual(SessionManager.InboundRouteAction.skip, span_stop.route_action.?);
+    try testing.expect(span_stop.requested);
+    // The drained message gets the stop reply without a model call.
+    try testing.expectEqualStrings("Interrupted by /stop.", resp);
+    try testing.expectEqual(@as(usize, 1), mock.chat_calls);
+    try testing.expect(!session.hasInjection());
+    // As a turn stopped at its first check: the user message, then the stop reply.
+    try expectHistoryEndsWithStoppedMessage(session, "late message");
+    try testing.expect(!session.agent.interrupt_requested.load(.acquire));
+
+    // The next span (a new user message) runs normally.
+    const next = try sm.processMessage(session_key, "next", null);
+    defer testing.allocator.free(next);
+    try testing.expectEqualStrings("ok", next);
+    try testing.expectEqual(@as(usize, 2), mock.chat_calls);
+}
+
+fn expectHistoryEndsWithStoppedMessage(session: *Session, message: []const u8) !void {
+    const items = session.agent.history.items;
+    try testing.expect(items.len >= 2);
+    try testing.expect(items[items.len - 2].role == .user);
+    try testing.expectEqualStrings(message, items[items.len - 2].content);
+    try testing.expect(items[items.len - 1].role == .assistant);
+    try testing.expectEqualStrings("Interrupted by /stop.", items[items.len - 1].content);
+}
+
+fn historyHasUserMessage(session: *Session, message: []const u8) bool {
+    for (session.agent.history.items) |msg| {
+        if (msg.role == .user and std.mem.eql(u8, msg.content, message)) return true;
+    }
+    return false;
+}
+
+test "a late-drained message after a span stop is not answered from the response cache" {
+    var response_cache = try memory_mod.cache.ResponseCache.init(":memory:", 60, 1000);
+    defer response_cache.deinit();
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+    const session_key = "inject:late-stop-cache";
+    const session = try sm.getOrCreate(session_key);
+    session.agent.queue_mode = .latest;
+    session.agent.response_cache = &response_cache;
+
+    // "late message" has a cached answer: asked twice, one model call.
+    for (0..2) |_| {
+        const warm = try sm.processMessage(session_key, "late message", null);
+        testing.allocator.free(warm);
+    }
+    try testing.expectEqual(@as(usize, 1), mock.chat_calls);
+
+    var span_stop = SpanStopObserver{ .session_mgr = &sm, .session_key = session_key };
+    session.agent.observer = span_stop.observer();
+    const resp = try sm.processMessage(session_key, "initial", null);
+    defer testing.allocator.free(resp);
+    try testing.expect(span_stop.requested);
+    try testing.expectEqualStrings("Interrupted by /stop.", resp);
+    try testing.expectEqual(@as(usize, 2), mock.chat_calls);
+    try expectHistoryEndsWithStoppedMessage(session, "late message");
+
+    const next = try sm.processMessage(session_key, "next", null);
+    defer testing.allocator.free(next);
+    try testing.expectEqualStrings("ok", next);
+    try testing.expectEqual(@as(usize, 3), mock.chat_calls);
+}
+
+test "a late-drained message after a span stop in an interactive skill session gets the stop reply" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_dir = std_compat.fs.Dir.wrap(tmp.dir);
+    const base = try tmp_dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(base);
+    try tmp_dir.makePath("skill");
+    {
+        const f = try tmp_dir.createFile("skill/state-schema.json", .{});
+        defer f.close();
+        try f.writeAll("{\"version\":1,\"fields\":{\"step\":\"integer\"}}");
+    }
+    const skill_dir = try std.fs.path.join(testing.allocator, &.{ base, "skill" });
+    defer testing.allocator.free(skill_dir);
+    const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
+    defer testing.allocator.free(config_path);
+
+    var cfg = testConfig();
+    cfg.workspace_dir = base;
+    cfg.config_path = config_path;
+    var mock = MockProvider{ .response = "{\"patch\":{\"step\":1},\"reply\":\"done\"}" };
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+    const session_key = "inject:late-stop-skill";
+    const session = try sm.getOrCreate(session_key);
+    session.agent.queue_mode = .latest;
+    session.agent.active_skill_name = "test-skill";
+    session.agent.active_skill_path = skill_dir;
+    session.agent.active_skill_instructions = "Track the step.";
+    session.agent.active_skill_interactive = true;
+    var span_stop = SpanStopObserver{ .session_mgr = &sm, .session_key = session_key };
+    session.agent.observer = span_stop.observer();
+
+    // The skill wrapper would parse the stop reply as its JSON envelope.
+    const resp = try sm.processMessage(session_key, "initial", null);
+    defer testing.allocator.free(resp);
+    try testing.expect(span_stop.requested);
+    try testing.expectEqualStrings("Interrupted by /stop.", resp);
+    try testing.expectEqual(@as(usize, 1), mock.chat_calls);
+
+    const next = try sm.processMessage(session_key, "next", null);
+    defer testing.allocator.free(next);
+    try testing.expectEqualStrings("done", next);
+    try testing.expectEqual(@as(usize, 2), mock.chat_calls);
+}
+
+test "a late-drained local command after a span stop does not run" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+    const session_key = "inject:late-stop-reset";
+    const session = try sm.getOrCreate(session_key);
+    session.agent.queue_mode = .latest;
+    var span_stop = SpanStopObserver{ .session_mgr = &sm, .session_key = session_key, .late_message = "/reset" };
+    session.agent.observer = span_stop.observer();
+
+    const resp = try sm.processMessage(session_key, "initial", null);
+    defer testing.allocator.free(resp);
+    try testing.expect(span_stop.requested);
+    try testing.expectEqualStrings("Interrupted by /stop.", resp);
+    try testing.expectEqual(@as(usize, 1), mock.chat_calls);
+    // /reset did not run: turn A's history is still there.
+    try testing.expect(historyHasUserMessage(session, "initial"));
+    try expectHistoryEndsWithStoppedMessage(session, "/reset");
+
+    const next = try sm.processMessage(session_key, "next", null);
+    defer testing.allocator.free(next);
+    try testing.expectEqualStrings("ok", next);
+    try testing.expectEqual(@as(usize, 2), mock.chat_calls);
+    try testing.expect(historyHasUserMessage(session, "initial"));
+}
+
+/// Sends /stop in the late-drain loop after the span-stop check found
+/// none, just before the drained message's turn starts.
+const DrainedTurnStopHook = struct {
+    session_mgr: *SessionManager,
+    requested: bool = false,
+
+    fn run(ctx: *anyopaque, session: *Session) void {
+        const self: *DrainedTurnStopHook = @ptrCast(@alignCast(ctx));
+        var res = self.session_mgr.requestTurnInterrupt(session.session_key);
+        defer res.deinit(testing.allocator);
+        self.requested = res.requested;
+    }
+};
+
+const PreTurnStopMessage = enum { reset, cache_hit, skill };
+
+/// /stop arrives just before the turn for `kind`'s message starts: as the
+/// span's first turn (`drained` false: the stop comes at `agent_start`) or
+/// as a message drained after turn A (the stop comes after the span-stop
+/// check found none). The message gets the stop reply and nothing of it
+/// runs (no command, cache answer, skill envelope or model call); the next
+/// span answers normally.
+fn expectStopJustBeforeTurn(kind: PreTurnStopMessage, drained: bool) !void {
+    var response_cache: ?memory_mod.cache.ResponseCache = if (kind == .cache_hit)
+        try memory_mod.cache.ResponseCache.init(":memory:", 60, 1000)
+    else
+        null;
+    defer if (response_cache) |*rc| rc.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_dir = std_compat.fs.Dir.wrap(tmp.dir);
+    const base = try tmp_dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(base);
+    try tmp_dir.makePath("skill");
+    {
+        const f = try tmp_dir.createFile("skill/state-schema.json", .{});
+        defer f.close();
+        try f.writeAll("{\"version\":1,\"fields\":{\"step\":\"integer\"}}");
+    }
+    const skill_dir = try std.fs.path.join(testing.allocator, &.{ base, "skill" });
+    defer testing.allocator.free(skill_dir);
+    const config_path = try std.fmt.allocPrint(testing.allocator, "{s}/config.json", .{base});
+    defer testing.allocator.free(config_path);
+
+    var cfg = testConfig();
+    cfg.workspace_dir = base;
+    cfg.config_path = config_path;
+    const answer: []const u8 = if (kind == .skill) "done" else "ok";
+    const envelope: []const u8 = "{\"patch\":{\"step\":1},\"reply\":\"done\"}";
+    var mock = MockProvider{ .response = if (kind == .skill) envelope else "ok" };
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+    const session_key = "stop:pre-turn";
+    const session = try sm.getOrCreate(session_key);
+    session.agent.queue_mode = .latest;
+    if (response_cache) |*rc| session.agent.response_cache = rc;
+    if (kind == .skill) {
+        session.agent.active_skill_name = "test-skill";
+        session.agent.active_skill_path = skill_dir;
+        session.agent.active_skill_instructions = "Track the step.";
+        session.agent.active_skill_interactive = true;
+    }
+    const message: []const u8 = switch (kind) {
+        .reset => "/reset",
+        .cache_hit => "cached question",
+        .skill => "skill step",
+    };
+
+    // State the message could act on: history (for /reset) and, for the
+    // cache case, a cached answer (asked twice, one model call).
+    for (0..2) |_| {
+        const warm = try sm.processMessage(session_key, if (kind == .cache_hit) message else "initial", null);
+        testing.allocator.free(warm);
+    }
+    const calls_before = mock.chat_calls;
+    const warm_calls: usize = if (kind == .cache_hit) 1 else 2;
+    try testing.expectEqual(warm_calls, calls_before);
+
+    var span_stop = SpanStopObserver{
+        .session_mgr = &sm,
+        .session_key = session_key,
+        .on = if (drained) .turn_complete else .agent_start,
+        .late_message = if (drained) message else null,
+        .send_stop = !drained,
+    };
+    session.agent.observer = span_stop.observer();
+    var hook = DrainedTurnStopHook{ .session_mgr = &sm };
+    if (drained) session.drained_turn_hook = .{ .ctx = @ptrCast(&hook), .func = DrainedTurnStopHook.run };
+    const resp = try sm.processMessage(session_key, if (drained) "turn a" else message, null);
+    defer testing.allocator.free(resp);
+    session.drained_turn_hook = null;
+
+    try testing.expect(if (drained) hook.requested else span_stop.requested);
+    try testing.expectEqualStrings("Interrupted by /stop.", resp);
+    // Only turn A (drained case) called the model.
+    try testing.expectEqual(calls_before + @as(usize, if (drained) 1 else 0), mock.chat_calls);
+    try testing.expect(!session.agent.interrupt_requested.load(.acquire));
+    switch (kind) {
+        .reset => {
+            // /reset did not run: earlier history is still there.
+            try testing.expect(historyHasUserMessage(session, "initial"));
+            try expectHistoryEndsWithStoppedMessage(session, message);
+        },
+        .cache_hit => try expectHistoryEndsWithStoppedMessage(session, message),
+        // The skill wrapper discards its prompt history after each turn.
+        .skill => {},
+    }
+
+    const next = try sm.processMessage(session_key, "next", null);
+    defer testing.allocator.free(next);
+    try testing.expectEqualStrings(answer, next);
+    try testing.expectEqual(calls_before + @as(usize, if (drained) 2 else 1), mock.chat_calls);
+}
+
+test "a /stop just before a /reset turn starts keeps the history" {
+    try expectStopJustBeforeTurn(.reset, false);
+}
+
+test "a /stop just before a drained /reset turn starts keeps the history" {
+    try expectStopJustBeforeTurn(.reset, true);
+}
+
+test "a /stop just before a turn starts is not answered from the response cache" {
+    try expectStopJustBeforeTurn(.cache_hit, false);
+}
+
+test "a /stop just before a drained turn starts is not answered from the response cache" {
+    try expectStopJustBeforeTurn(.cache_hit, true);
+}
+
+test "a /stop just before an interactive skill turn starts gets the stop reply" {
+    try expectStopJustBeforeTurn(.skill, false);
+}
+
+test "a /stop just before a drained interactive skill turn starts gets the stop reply" {
+    try expectStopJustBeforeTurn(.skill, true);
+}
+
+/// After a span with turn A and a drained message (stopped or not), the
+/// store holds each turn with its own input and reply, the same sequence
+/// as the live history, and a new SessionManager restores exactly that.
+fn expectSpanPersistedPerTurn(late_message: []const u8, stop: bool, expected: []const [2][]const u8) !void {
+    var sqlite_mem = try memory_mod.SqliteMemory.init(testing.allocator, ":memory:");
+    defer sqlite_mem.deinit();
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    const session_key = "persist:span";
+    {
+        var sm = testSessionManagerWithMemory(testing.allocator, &mock, &cfg, null, sqlite_mem.sessionStore());
+        defer sm.deinit();
+        const session = try sm.getOrCreate(session_key);
+        session.agent.queue_mode = .latest;
+        var span_stop = SpanStopObserver{ .session_mgr = &sm, .session_key = session_key, .late_message = late_message, .send_stop = stop };
+        session.agent.observer = span_stop.observer();
+        const resp = try sm.processMessage(session_key, "initial", null);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(SessionManager.InboundRouteAction.skip, span_stop.route_action.?);
+        try expectNonSystemHistory(session, expected);
+        try expectStoredHistory(sqlite_mem.sessionStore(), session_key, expected);
+    }
+
+    var restored_sm = testSessionManagerWithMemory(testing.allocator, &mock, &cfg, null, sqlite_mem.sessionStore());
+    defer restored_sm.deinit();
+    const restored = try restored_sm.getOrCreate(session_key);
+    try expectNonSystemHistory(restored, expected);
+}
+
+fn expectStoredHistory(store: memory_mod.SessionStore, session_key: []const u8, expected: []const [2][]const u8) !void {
+    const stored = try store.loadMessagesDetailed(testing.allocator, session_key, 20, 0);
+    defer memory_mod.freeDetailedMessages(testing.allocator, stored);
+    try testing.expectEqual(expected.len, stored.len);
+    for (expected, stored) |want, got| {
+        try testing.expectEqualStrings(want[0], got.role);
+        try testing.expectEqualStrings(want[1], got.content);
+    }
+}
+
+test "a /reset whose model call /stop interrupts persists like a normal reset" {
+    var sqlite_mem = try memory_mod.SqliteMemory.init(testing.allocator, ":memory:");
+    defer sqlite_mem.deinit();
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    const session_key = "persist:reset-stop";
+    const expected = [_][2][]const u8{
+        .{ "user", agent_commands.BARE_SESSION_RESET_PROMPT },
+        .{ "assistant", "Interrupted by /stop." },
+    };
+    {
+        var sm = testSessionManagerWithMemory(testing.allocator, &mock, &cfg, null, sqlite_mem.sessionStore());
+        defer sm.deinit();
+        const warm = try sm.processMessage(session_key, "initial", null);
+        testing.allocator.free(warm);
+        const session = try sm.getOrCreate(session_key);
+        var span_stop = SpanStopObserver{ .session_mgr = &sm, .session_key = session_key, .on = .llm_request, .late_message = null };
+        session.agent.observer = span_stop.observer();
+
+        // /reset runs (clears the session), then /stop cuts its model call.
+        const resp = try sm.processMessage(session_key, "/reset", null);
+        defer testing.allocator.free(resp);
+        try testing.expect(span_stop.requested);
+        try testing.expectEqualStrings("Interrupted by /stop.", resp);
+        try testing.expectEqual(@as(usize, 2), mock.chat_calls);
+        try expectNonSystemHistory(session, &expected);
+        // The store is cleared like a normal reset.
+        try expectStoredHistory(sqlite_mem.sessionStore(), session_key, &expected);
+    }
+
+    var restored_sm = testSessionManagerWithMemory(testing.allocator, &mock, &cfg, null, sqlite_mem.sessionStore());
+    defer restored_sm.deinit();
+    const restored = try restored_sm.getOrCreate(session_key);
+    try expectNonSystemHistory(restored, &expected);
+}
+
+fn expectNonSystemHistory(session: *Session, expected: []const [2][]const u8) !void {
+    var i: usize = 0;
+    for (session.agent.history.items) |msg| {
+        if (msg.role == .system) continue;
+        try testing.expect(i < expected.len);
+        try testing.expectEqualStrings(expected[i][0], @tagName(msg.role));
+        try testing.expectEqualStrings(expected[i][1], msg.content);
+        i += 1;
+    }
+    try testing.expectEqual(expected.len, i);
+}
+
+test "processMessageStreaming persists a normal late-drained turn with its own input and reply" {
+    try expectSpanPersistedPerTurn("late message", false, &.{
+        .{ "user", "initial" },
+        .{ "assistant", "ok" },
+        .{ "user", "late message" },
+        .{ "assistant", "ok" },
+    });
+}
+
+test "processMessageStreaming persists a stopped late-drained message as text with the stop reply" {
+    try expectSpanPersistedPerTurn("late message", true, &.{
+        .{ "user", "initial" },
+        .{ "assistant", "ok" },
+        .{ "user", "late message" },
+        .{ "assistant", "Interrupted by /stop." },
+    });
+}
+
+test "processMessageStreaming persists a stopped late-drained /reset without clearing the store" {
+    try expectSpanPersistedPerTurn("/reset", true, &.{
+        .{ "user", "initial" },
+        .{ "assistant", "ok" },
+        .{ "user", "/reset" },
+        .{ "assistant", "Interrupted by /stop." },
+    });
+}
+
+/// Stands in for the span end arriving while `requestStop` is between its
+/// `turn_running` check and its flag stores: it ends the span there if it
+/// can take the lock, as an unordered span end would.
+const SpanEndRaceHook = struct {
+    ended_in_window: bool = false,
+
+    fn run(ctx: *anyopaque, session: *Session) void {
+        const self: *SpanEndRaceHook = @ptrCast(@alignCast(ctx));
+        if (!session.stop_mu.tryLock()) return;
+        defer session.stop_mu.unlock();
+        session.endTurnSpanLocked();
+        self.ended_in_window = true;
+    }
+};
+
+test "requestTurnInterrupt racing the span end never stops the next span" {
+    var mock = MockProvider{ .response = "ok" };
+    const cfg = testConfig();
+    var sm = testSessionManager(testing.allocator, &mock, &cfg);
+    defer sm.deinit();
+    const session_key = "interrupt:race";
+    const session = try sm.getOrCreate(session_key);
+
+    // Order 1: the span ends, then /stop arrives: refused, nothing set.
+    session.beginTurnSpan();
+    session.endTurnSpan();
+    var late = sm.requestTurnInterrupt(session_key);
+    defer late.deinit(testing.allocator);
+    try testing.expect(!late.requested);
+    try testing.expect(!session.agent.interrupt_requested.load(.acquire));
+
+    // Order 2: /stop has seen the span running when the span end comes.
+    session.beginTurnSpan();
+    var race = SpanEndRaceHook{};
+    session.stop_check_hook = .{ .ctx = @ptrCast(&race), .func = SpanEndRaceHook.run };
+    var res = sm.requestTurnInterrupt(session_key);
+    defer res.deinit(testing.allocator);
+    session.stop_check_hook = null;
+    try testing.expect(res.requested);
+    // The span end waits for the stop, then drops it unused.
+    if (!race.ended_in_window) session.endTurnSpan();
+    try testing.expect(!session.turn_running.load(.acquire));
+    try testing.expect(!session.agent.interrupt_requested.load(.acquire));
+
+    // The next span is not stopped.
+    const next = try sm.processMessage(session_key, "next", null);
+    defer testing.allocator.free(next);
+    try testing.expectEqualStrings("ok", next);
+    try testing.expectEqual(@as(usize, 1), mock.chat_calls);
+    try testing.expect(!race.ended_in_window);
 }
 
 test "processMessage refreshes system prompt when conversation context is cleared" {

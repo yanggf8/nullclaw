@@ -6,6 +6,7 @@
 //! its keys and value types pass the skill's schema.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fs_compat = @import("../fs_compat.zig");
 const compat_io = @import("compat");
 const Agent = @import("root.zig").Agent;
@@ -153,9 +154,21 @@ fn discardPromptHistory(agent: *Agent) void {
     // Keep redactor mappings until the channel/CLI has rendered the reply.
 }
 
+/// Test seam: runs in `turn` after the preparation (lock, schema, state,
+/// prompt) and before the stop re-check and the wrapper's side effects.
+pub var test_before_side_effects: if (builtin.is_test) ?*const fn (agent: *Agent) void else void = if (builtin.is_test) null else {};
+
 /// Run one user turn through an active skill. The state file is keyed by both
 /// skill name and session id; a lock denies concurrent CLI writers.
 pub fn turn(agent: *Agent, session: []const u8, observation: []const u8) ![]const u8 {
+    // Like Agent.turn: a stop left over when this turn ends, on any return or
+    // error path (including the early stopped-turn returns below, whose
+    // turn_complete event can coincide with a second /stop), belongs to this
+    // turn and must not stop the next one.
+    defer agent.clearInterruptRequest();
+    // A /stop pending as the turn starts: the stopped-turn reply, before any
+    // wrapper side effect or error (busy lock, bad schema).
+    if (agent.isInterruptRequested()) return agent.stoppedTurnReply(observation);
     const skill_name = agent.active_skill_name orelse return error.SkillStateRequiresSkill;
     const skill_path = agent.active_skill_path orelse return error.SkillStateRequiresSkill;
     if (session.len == 0) return error.SkillStateRequiresSession;
@@ -185,9 +198,6 @@ pub fn turn(agent: *Agent, session: []const u8, observation: []const u8) ![]cons
     const digest_hex = std.fmt.bytesToHex(digest_bytes, .lower);
     const digest = digest_hex[0..];
     var state = try loadState(arena, paths.checkpoint, digest);
-
-    // The observation is durable before it can be reduced into state.
-    try appendObservation(arena, paths.observations, "user", observation);
     const state_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = state }, .{});
     const prompt = try std.fmt.allocPrint(
         arena,
@@ -198,6 +208,17 @@ pub fn turn(agent: *Agent, session: []const u8, observation: []const u8) ![]cons
             "Skill policy:\n{s}\n\nState schema:\n{s}\n\nCurrent state:\n{s}\n\nLatest observation:\n{s}",
         .{ instructions, schema_bytes, state_json, observation },
     );
+
+    // Preparation only creates the state directory and holds the lock; a
+    // /stop that came during it still stops the turn before the observation
+    // is recorded or history is cleared.
+    if (builtin.is_test) {
+        if (test_before_side_effects) |hook| hook(agent);
+    }
+    if (agent.isInterruptRequested()) return agent.stoppedTurnReply(observation);
+
+    // The observation is durable before it can be reduced into state.
+    try appendObservation(arena, paths.observations, "user", observation);
 
     // Prior turns never enter this prompt. The normal Agent loop can still use
     // tools within this bounded turn and applies its existing security policy.
@@ -218,6 +239,9 @@ pub fn turn(agent: *Agent, session: []const u8, observation: []const u8) ![]cons
         agent.reflect_after_turn = previous_reflect;
     }
     const raw = try agent.turn(prompt);
+    // A turn ended by /stop carries the stop notice, not an envelope: it is
+    // returned as is and the state is left unchanged.
+    if (agent.last_turn_stopped) return raw;
     defer agent.allocator.free(raw);
     try appendObservation(arena, paths.observations, "assistant", raw);
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, raw, .{});
@@ -317,6 +341,279 @@ const TestProvider = struct {
         .deinit = deinit,
     };
 };
+
+test "skill state turn returns the stop reply unchanged when the turn is stopped" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const base = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(base);
+    const skill_dir = try std.fs.path.join(allocator, &.{ base, "skill" });
+    defer allocator.free(skill_dir);
+    try fs_compat.makePath(skill_dir);
+    const schema_path = try std.fs.path.join(allocator, &.{ skill_dir, "state-schema.json" });
+    defer allocator.free(schema_path);
+    {
+        const file = try fs_compat.createPath(schema_path, .{});
+        defer file.close();
+        try file.writeAll("{\"version\":1,\"fields\":{\"step\":\"integer\"}}");
+    }
+
+    var noop = @import("../observability.zig").NoopObserver{};
+    var provider_state = TestProvider{};
+    const provider = @import("../providers/root.zig").Provider{ .ptr = @ptrCast(&provider_state), .vtable = &TestProvider.vtable };
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &.{},
+        .tool_specs = &.{},
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0,
+        .workspace_dir = base,
+        .max_tool_iterations = 2,
+        .max_history_messages = 8,
+        .auto_save = false,
+        .active_skill_name = "test-skill",
+        .active_skill_path = skill_dir,
+        .active_skill_instructions = "Track the step.",
+        .memory_session_id = "task-1",
+    };
+    defer agent.deinit();
+
+    // /stop pending as the turn starts: no envelope to parse, no state saved.
+    agent.requestInterrupt();
+    const stopped = try turn(&agent, "task-1", "start");
+    defer allocator.free(stopped);
+    try std.testing.expectEqualStrings("Interrupted by /stop.", stopped);
+    try std.testing.expectEqual(@as(usize, 0), provider_state.calls);
+    var paths_arena = std.heap.ArenaAllocator.init(allocator);
+    defer paths_arena.deinit();
+    const paths = try makePaths(paths_arena.allocator(), base, "test-skill", "task-1");
+    try std.testing.expectError(error.FileNotFound, fs_compat.accessPath(paths.checkpoint, .{}));
+
+    // The next turn runs normally.
+    const first = try turn(&agent, "task-1", "continue");
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings("first", first);
+}
+
+const PendingStopCase = enum { busy_lock, bad_schema, during_preparation };
+
+fn raiseStop(agent: *Agent) void {
+    agent.requestInterrupt();
+}
+
+/// A skill turn with /stop pending (before it starts, or arriving during its
+/// preparation) gets the stopped-turn reply: no error from a busy lock or a
+/// bad schema, no observation recorded, no model call, and the earlier
+/// history kept with the stopped message and the stop reply after it.
+fn expectSkillTurnStoppedWithoutSideEffects(case: PendingStopCase) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const base = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(base);
+    const skill_dir = try std.fs.path.join(allocator, &.{ base, "skill" });
+    defer allocator.free(skill_dir);
+    try fs_compat.makePath(skill_dir);
+    const schema_path = try std.fs.path.join(allocator, &.{ skill_dir, "state-schema.json" });
+    defer allocator.free(schema_path);
+    {
+        const file = try fs_compat.createPath(schema_path, .{});
+        defer file.close();
+        try file.writeAll(if (case == .bad_schema) "{not a schema" else "{\"version\":1,\"fields\":{\"step\":\"integer\"}}");
+    }
+
+    var noop = @import("../observability.zig").NoopObserver{};
+    var provider_state = TestProvider{};
+    const provider = @import("../providers/root.zig").Provider{ .ptr = @ptrCast(&provider_state), .vtable = &TestProvider.vtable };
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &.{},
+        .tool_specs = &.{},
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0,
+        .workspace_dir = base,
+        .max_tool_iterations = 2,
+        .max_history_messages = 8,
+        .auto_save = false,
+        .active_skill_name = "test-skill",
+        .active_skill_path = skill_dir,
+        .active_skill_instructions = "Track the step.",
+        .memory_session_id = "task-1",
+    };
+    defer agent.deinit();
+    // Earlier history that a running skill turn would clear.
+    try agent.history.append(allocator, .{ .role = .user, .content = try allocator.dupe(u8, "earlier") });
+
+    var paths_arena = std.heap.ArenaAllocator.init(allocator);
+    defer paths_arena.deinit();
+    const paths = try makePaths(paths_arena.allocator(), base, "test-skill", "task-1");
+
+    // Another writer holds the state lock.
+    try fs_compat.makePath(paths.dir);
+    const held = try fs_compat.createPath(paths.lock, .{ .truncate = false });
+    defer held.close();
+    var held_locked = false;
+    defer if (held_locked) held.toInner().unlock(compat_io.io());
+    if (case == .busy_lock) {
+        held_locked = try held.toInner().tryLock(compat_io.io(), .exclusive);
+        try std.testing.expect(held_locked);
+    }
+
+    if (case == .during_preparation) {
+        test_before_side_effects = raiseStop;
+    } else {
+        agent.requestInterrupt();
+    }
+    defer test_before_side_effects = null;
+
+    const reply = try turn(&agent, "task-1", "start");
+    defer allocator.free(reply);
+    try std.testing.expectEqualStrings("Interrupted by /stop.", reply);
+    try std.testing.expectEqual(@as(usize, 0), provider_state.calls);
+    try std.testing.expect(!agent.isInterruptRequested());
+    try std.testing.expectError(error.FileNotFound, fs_compat.accessPath(paths.observations, .{}));
+    try std.testing.expectError(error.FileNotFound, fs_compat.accessPath(paths.checkpoint, .{}));
+    const items = agent.history.items;
+    try std.testing.expectEqual(@as(usize, 3), items.len);
+    try std.testing.expectEqualStrings("earlier", items[0].content);
+    try std.testing.expect(items[1].role == .user);
+    try std.testing.expectEqualStrings("start", items[1].content);
+    try std.testing.expect(items[2].role == .assistant);
+    try std.testing.expectEqualStrings("Interrupted by /stop.", items[2].content);
+}
+
+test "skill state turn with a pending stop and a busy lock gets the stop reply" {
+    try expectSkillTurnStoppedWithoutSideEffects(.busy_lock);
+}
+
+test "skill state turn with a pending stop and a bad schema gets the stop reply" {
+    try expectSkillTurnStoppedWithoutSideEffects(.bad_schema);
+}
+
+test "skill state turn stopped during preparation records no observation and keeps history" {
+    try expectSkillTurnStoppedWithoutSideEffects(.during_preparation);
+}
+
+/// Test observer that requests a second /stop the first time the agent
+/// reports `turn_complete` (here: the stopped-turn reply's own event).
+const SecondStopObserver = struct {
+    agent: ?*Agent = null,
+    fired: bool = false,
+
+    const Observer = @import("../observability.zig").Observer;
+    const ObserverEvent = @import("../observability.zig").ObserverEvent;
+    const ObserverMetric = @import("../observability.zig").ObserverMetric;
+    const vtable = Observer.VTable{
+        .record_event = recordEvent,
+        .record_metric = recordMetric,
+        .flush = flush,
+        .name = getName,
+        .get_trace_id = getTraceId,
+        .set_trace_id = setTraceId,
+    };
+
+    fn observer(self: *SecondStopObserver) Observer {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn recordEvent(ptr: *anyopaque, event: *const ObserverEvent) void {
+        const self: *SecondStopObserver = @ptrCast(@alignCast(ptr));
+        if (self.fired or event.* != .turn_complete) return;
+        self.fired = true;
+        if (self.agent) |agent| agent.requestInterrupt();
+    }
+
+    fn recordMetric(_: *anyopaque, _: *const ObserverMetric) void {}
+    fn flush(_: *anyopaque) void {}
+    fn getName(_: *anyopaque) []const u8 {
+        return "second-stop";
+    }
+    fn getTraceId(_: *anyopaque) ?[32]u8 {
+        return null;
+    }
+    fn setTraceId(_: *anyopaque, _: [32]u8) void {}
+};
+
+/// A skill turn that ends at one of its early stopped-turn returns (the
+/// initial check, or the re-check after preparation) while a second /stop
+/// arrives during the stop reply's `turn_complete`: the flag is clear
+/// afterwards and the next turn answers normally.
+fn expectSecondStopDoesNotLeak(during_preparation: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const base = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer allocator.free(base);
+    const skill_dir = try std.fs.path.join(allocator, &.{ base, "skill" });
+    defer allocator.free(skill_dir);
+    try fs_compat.makePath(skill_dir);
+    const schema_path = try std.fs.path.join(allocator, &.{ skill_dir, "state-schema.json" });
+    defer allocator.free(schema_path);
+    {
+        const file = try fs_compat.createPath(schema_path, .{});
+        defer file.close();
+        try file.writeAll("{\"version\":1,\"fields\":{\"step\":\"integer\"}}");
+    }
+
+    var second_stop = SecondStopObserver{};
+    var provider_state = TestProvider{};
+    const provider = @import("../providers/root.zig").Provider{ .ptr = @ptrCast(&provider_state), .vtable = &TestProvider.vtable };
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &.{},
+        .tool_specs = &.{},
+        .mem = null,
+        .observer = second_stop.observer(),
+        .model_name = "test-model",
+        .temperature = 0,
+        .workspace_dir = base,
+        .max_tool_iterations = 2,
+        .max_history_messages = 8,
+        .auto_save = false,
+        .active_skill_name = "test-skill",
+        .active_skill_path = skill_dir,
+        .active_skill_instructions = "Track the step.",
+        .memory_session_id = "task-1",
+    };
+    defer agent.deinit();
+    second_stop.agent = &agent;
+
+    if (during_preparation) {
+        test_before_side_effects = raiseStop;
+    } else {
+        agent.requestInterrupt();
+    }
+    defer test_before_side_effects = null;
+
+    const stopped = try turn(&agent, "task-1", "start");
+    defer allocator.free(stopped);
+    try std.testing.expectEqualStrings("Interrupted by /stop.", stopped);
+    try std.testing.expect(second_stop.fired);
+    // The second /stop came during this turn: it does not outlive it.
+    try std.testing.expect(!agent.isInterruptRequested());
+    test_before_side_effects = null;
+
+    const next = try turn(&agent, "task-1", "continue");
+    defer allocator.free(next);
+    try std.testing.expectEqualStrings("first", next);
+    try std.testing.expectEqual(@as(usize, 1), provider_state.calls);
+}
+
+test "skill state turn stopped at its initial check drops a second stop" {
+    try expectSecondStopDoesNotLeak(false);
+}
+
+test "skill state turn stopped at its preparation re-check drops a second stop" {
+    try expectSecondStopDoesNotLeak(true);
+}
 
 test "skill state turn persists a patch and sends it on the next turn" {
     var tmp = std.testing.tmpDir(.{});
