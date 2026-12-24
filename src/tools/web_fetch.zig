@@ -103,21 +103,14 @@ pub const WebFetchTool = struct {
             "Accept: text/html,application/json,text/plain,*/*",
         };
 
-        const secret_url = http_util.urlMayCarrySecret(url);
         const body = blk: {
             const use_dns_pinning = shouldUseCurlResolve(host) and !std.mem.eql(u8, host, connect_host);
             if (use_dns_pinning) {
                 const resolve_entry = try buildCurlResolveEntry(allocator, host, resolved_port, connect_host);
                 defer allocator.free(resolve_entry);
-                break :blk if (secret_url)
-                    http_util.curlGetWithResolveSecretUrl(allocator, url, &headers, "30", resolve_entry)
-                else
-                    http_util.curlGetWithResolve(allocator, url, &headers, "30", resolve_entry);
+                break :blk http_util.curlGetWithResolve(allocator, url, &headers, "30", resolve_entry);
             }
-            break :blk if (secret_url)
-                http_util.curlGetSecretUrl(allocator, url, &headers, "30")
-            else
-                http_util.curlGet(allocator, url, &headers, "30");
+            break :blk http_util.curlGet(allocator, url, &headers, "30");
         } catch |err| {
             if (!builtin.is_test) {
                 // Host only: the URL may embed a credential.

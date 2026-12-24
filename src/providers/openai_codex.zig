@@ -415,14 +415,12 @@ fn buildCurlStreamCodexArgs(
 
     http_util.appendCurlResolveArgs(argv_buf, argc, resolve_entry);
 
-    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 3], argc, url, false, proxy, config_file);
-    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], argc, extra_headers, auth_header, header_file);
+    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 2], argc, url, proxy, config_file);
+    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 2], argc, extra_headers, auth_header, header_file);
 
     argv_buf[argc.*] = "--data-binary";
     argc.* += 1;
     argv_buf[argc.*] = "@-";
-    argc.* += 1;
-    argv_buf[argc.*] = url;
     argc.* += 1;
 }
 
@@ -1445,4 +1443,36 @@ test "buildCurlStreamCodexArgs keeps proxy userinfo and auth header out of argv"
     }
     try std.testing.expect(config_file != null);
     try std.testing.expect(header_file != null);
+}
+
+// Regression: a configured Codex endpoint may carry a credential in its path
+// or query; no request URL may reach curl argv.
+test "buildCurlStreamCodexArgs keeps any url out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [40][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+
+    try buildCurlStreamCodexArgs(
+        alloc,
+        "https://llm.internal.example/v1/tok_PATHSECRET/responses?x_custom_auth=QUERYSECRET",
+        "Authorization: Bearer sk-codex-secret",
+        &.{},
+        "60",
+        "60",
+        null,
+        null,
+        argv_buf[0..],
+        &argc,
+        &header_file,
+        &config_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "PATHSECRET") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "QUERYSECRET") == null);
+    }
+    try std.testing.expect(config_file != null);
 }

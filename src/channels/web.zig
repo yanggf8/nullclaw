@@ -1178,7 +1178,7 @@ pub const WebChannel = struct {
             return err;
         };
 
-        log.info("Web relay connected to {s}", .{relay_url});
+        log.info("Web relay connected to {f}", .{root.http_util.redactedUrl(relay_url)});
     }
 
     fn serverListenThread(self: *WebChannel) void {

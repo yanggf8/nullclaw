@@ -1335,9 +1335,9 @@ pub const SignalChannel = struct {
         };
         self.allocator.free(resp);
         if (self.use_rest_api) {
-            log.info("Signal channel started (REST polling at {s})", .{self.http_url});
+            log.info("Signal channel started (REST polling at {f})", .{root.http_util.redactedUrl(self.http_url)});
         } else {
-            log.info("Signal channel started (daemon at {s})", .{self.http_url});
+            log.info("Signal channel started (daemon at {f})", .{root.http_util.redactedUrl(self.http_url)});
         }
     }
 

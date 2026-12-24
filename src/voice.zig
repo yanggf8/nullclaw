@@ -283,15 +283,17 @@ fn curlPostFromFile(
     argv_buf[argc] = "POST";
     argc += 1;
 
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 2], &argc, url, null, &config_file);
+
     var header_file: ?http_util.CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
-    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], &argc, headers, null, &header_file);
+    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 2], &argc, headers, null, &header_file);
 
     argv_buf[argc] = "--data-binary";
     argc += 1;
     argv_buf[argc] = data_arg;
-    argc += 1;
-    argv_buf[argc] = url;
     argc += 1;
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
@@ -380,7 +382,7 @@ fn getFilePath(allocator: std.mem.Allocator, bot_token: []const u8, file_id: []c
     try json_util.appendJsonString(&body_list, allocator, file_id);
     try body_list.appendSlice(allocator, "}");
 
-    const resp = try http_util.curlPostSecretUrl(allocator, url, body_list.items, &.{});
+    const resp = try http_util.curlPost(allocator, url, body_list.items, &.{});
     defer allocator.free(resp);
 
     // Parse response
@@ -401,7 +403,7 @@ fn downloadTelegramFile(allocator: std.mem.Allocator, bot_token: []const u8, tg_
     try url_writer.print("https://api.telegram.org/file/bot{s}/{s}", .{ bot_token, tg_file_path });
     const url = url_writer.buffered();
 
-    const data = try http_util.curlGetSecretUrl(allocator, url, &.{}, "30");
+    const data = try http_util.curlGet(allocator, url, &.{}, "30");
     defer allocator.free(data);
 
     // Save to temp file (platform-aware temp dir)

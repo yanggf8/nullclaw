@@ -257,7 +257,7 @@ pub const Client = struct {
     pub fn downloadFile(self: Client, allocator: std.mem.Allocator, file_path: []const u8, timeout: []const u8) ![]u8 {
         var url_buf: [1024]u8 = undefined;
         const url = try self.fileUrl(&url_buf, file_path);
-        return root.http_util.curlGetWithProxySecretUrl(allocator, url, &.{}, timeout, self.proxy);
+        return root.http_util.curlGetWithProxy(allocator, url, &.{}, timeout, self.proxy);
     }
 
     fn buildPostMultipartArgs(
@@ -267,10 +267,13 @@ pub const Client = struct {
         chatid_arg: []const u8,
         thread_arg: ?[]const u8,
         file_arg: []const u8,
-        caption_arg: ?[]const u8,
+        media_url: ?[]const u8,
+        caption: ?[]const u8,
         argv_buf: [][]const u8,
         argc: *usize,
         config_file: *?root.http_util.CurlConfigFile,
+        media_file: *?root.http_util.CurlBodyFile,
+        caption_file: *?root.http_util.CurlBodyFile,
     ) !void {
         argv_buf[argc.*] = "curl";
         argc.* += 1;
@@ -281,8 +284,8 @@ pub const Client = struct {
         argv_buf[argc.*] = "120";
         argc.* += 1;
 
-        const tail_slots: usize = 4 + (if (thread_arg != null) @as(usize, 2) else 0) + (if (caption_arg != null) @as(usize, 2) else 0);
-        try root.http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, true, proxy, config_file);
+        const tail_slots: usize = 4 + (if (thread_arg != null) @as(usize, 2) else 0) + (if (caption != null) @as(usize, 2) else 0);
+        try root.http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, proxy, config_file);
 
         argv_buf[argc.*] = "-F";
         argc.* += 1;
@@ -296,16 +299,23 @@ pub const Client = struct {
             argc.* += 1;
         }
 
-        argv_buf[argc.*] = "-F";
-        argc.* += 1;
-        argv_buf[argc.*] = file_arg;
-        argc.* += 1;
-
-        if (caption_arg) |c_arg| {
+        // A media URL (`file_arg` is then `<field>=<`) may carry a signed
+        // token: curl reads it from a private file like the caption. A local
+        // media path (`<field>=@<path>`) stays inline.
+        if (media_url) |media| {
+            try root.http_util.appendCurlBodyFileArgs(allocator, argv_buf, argc, "-F", file_arg, media, media_file);
+        } else {
             argv_buf[argc.*] = "-F";
             argc.* += 1;
-            argv_buf[argc.*] = c_arg;
+            argv_buf[argc.*] = file_arg;
             argc.* += 1;
+        }
+
+        // The caption is message text: curl reads it from a private file
+        // (`caption=<path`), so it never reaches argv and a caption that
+        // starts with `@` or `<` cannot make curl upload a local file.
+        if (caption) |cap| {
+            try root.http_util.appendCurlBodyFileArgs(allocator, argv_buf, argc, "-F", "caption=<", cap, caption_file);
         }
     }
 
@@ -324,10 +334,10 @@ pub const Client = struct {
 
         var file_arg_buf: [1024]u8 = undefined;
         var file_writer: std.Io.Writer = .fixed(&file_arg_buf);
-        if (std.mem.startsWith(u8, media_path, "http://") or
-            std.mem.startsWith(u8, media_path, "https://"))
-        {
-            try file_writer.print("{s}={s}", .{ field_name, media_path });
+        const media_url: ?[]const u8 = if (std.mem.startsWith(u8, media_path, "http://") or
+            std.mem.startsWith(u8, media_path, "https://")) media_path else null;
+        if (media_url != null) {
+            try file_writer.print("{s}=<", .{field_name});
         } else {
             try file_writer.print("{s}=@{s}", .{ field_name, media_path });
         }
@@ -345,18 +355,15 @@ pub const Client = struct {
             break :blk thread_writer.buffered();
         } else null;
 
-        var caption_arg_buf: [1024]u8 = undefined;
-        const caption_arg: ?[]const u8 = if (caption) |cap| blk: {
-            var caption_writer: std.Io.Writer = .fixed(&caption_arg_buf);
-            try caption_writer.print("caption={s}", .{cap});
-            break :blk caption_writer.buffered();
-        } else null;
-
         var argv_buf: [24][]const u8 = undefined;
         var argc: usize = 0;
         var config_file: ?root.http_util.CurlConfigFile = null;
         defer if (config_file) |*f| f.deinit();
-        try buildPostMultipartArgs(allocator, url, self.proxy, chatid_arg, thread_arg, file_arg, caption_arg, argv_buf[0..], &argc, &config_file);
+        var media_file: ?root.http_util.CurlBodyFile = null;
+        defer if (media_file) |*f| f.deinit();
+        var caption_file: ?root.http_util.CurlBodyFile = null;
+        defer if (caption_file) |*f| f.deinit();
+        try buildPostMultipartArgs(allocator, url, self.proxy, chatid_arg, thread_arg, file_arg, media_url, caption, argv_buf[0..], &argc, &config_file, &media_file, &caption_file);
 
         var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
         child.stdout_behavior = .Pipe;
@@ -381,7 +388,7 @@ pub const Client = struct {
     fn post(self: Client, allocator: std.mem.Allocator, method: []const u8, body: []const u8, timeout: []const u8) ![]u8 {
         var url_buf: [512]u8 = undefined;
         const url = try self.apiUrl(&url_buf, method);
-        return root.http_util.curlPostWithProxySecretUrl(allocator, url, body, &.{}, self.proxy, timeout);
+        return root.http_util.curlPostWithProxy(allocator, url, body, &.{}, self.proxy, timeout);
     }
 
     fn fileUrl(self: Client, buf: []u8, file_path: []const u8) ![]const u8 {
@@ -602,6 +609,10 @@ test "telegram api send path keeps bot token and proxy userinfo out of argv" {
     var argc: usize = 0;
     var config_file: ?root.http_util.CurlConfigFile = null;
     defer if (config_file) |*f| f.deinit();
+    var media_file: ?root.http_util.CurlBodyFile = null;
+    defer if (media_file) |*f| f.deinit();
+    var caption_file: ?root.http_util.CurlBodyFile = null;
+    defer if (caption_file) |*f| f.deinit();
     try Client.buildPostMultipartArgs(
         alloc,
         url,
@@ -610,9 +621,12 @@ test "telegram api send path keeps bot token and proxy userinfo out of argv" {
         null,
         "photo=@/tmp/a.jpg",
         null,
+        null,
         argv_buf[0..],
         &argc,
         &config_file,
+        &media_file,
+        &caption_file,
     );
     for (argv_buf[0..argc]) |arg| {
         try std.testing.expect(std.mem.indexOf(u8, arg, "SECRET") == null);
@@ -629,4 +643,38 @@ test "telegram api send path keeps bot token and proxy userinfo out of argv" {
         "url = \"https://api.telegram.org/bot123456:SECRET/sendMessage\"\nproxy = \"http://u:p4ss@proxy:3128\"\n",
         content,
     );
+}
+
+test "buildPostMultipartArgs keeps the caption text and a media url out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [24][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?root.http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    var media_file: ?root.http_util.CurlBodyFile = null;
+    defer if (media_file) |*f| f.deinit();
+    var caption_file: ?root.http_util.CurlBodyFile = null;
+    defer if (caption_file) |*f| f.deinit();
+    try Client.buildPostMultipartArgs(
+        alloc,
+        "https://api.telegram.org/bot1:T/sendPhoto",
+        null,
+        "chat_id=42",
+        null,
+        "photo=<",
+        "https://cdn.example.com/a.jpg?sig=MEDIASECRET",
+        "@/etc/passwd CAPTIONSECRET",
+        argv_buf[0..],
+        &argc,
+        &config_file,
+        &media_file,
+        &caption_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "CAPTIONSECRET") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "/etc/passwd") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "MEDIASECRET") == null);
+    }
+    try std.testing.expect(caption_file != null);
+    try std.testing.expect(media_file != null);
 }

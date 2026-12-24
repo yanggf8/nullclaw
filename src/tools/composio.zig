@@ -238,19 +238,19 @@ pub const ComposioTool = struct {
         argc += 1;
         argv_buf[argc] = "POST";
         argc += 1;
+        var config_file: ?http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 4], &argc, "https://backend.composio.dev/api/v1/connectedAccounts", null, &config_file);
         var header_file: ?http_util.CurlHeaderFile = null;
         defer if (header_file) |*f| f.deinit();
-        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 5], &argc, &.{}, auth_header, &header_file);
+        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 4], &argc, &.{}, auth_header, &header_file);
         argv_buf[argc] = "-H";
         argc += 1;
         argv_buf[argc] = "Content-Type: application/json";
         argc += 1;
-        argv_buf[argc] = "-d";
-        argc += 1;
-        argv_buf[argc] = body;
-        argc += 1;
-        argv_buf[argc] = "https://backend.composio.dev/api/v1/connectedAccounts";
-        argc += 1;
+        var body_file: ?http_util.CurlBodyFile = null;
+        defer if (body_file) |*f| f.deinit();
+        try http_util.appendCurlBodyFileArgs(allocator, argv_buf[0..], &argc, "--data-binary", "@", body, &body_file);
 
         return self.runCurl(allocator, argv_buf[0..argc]);
     }
@@ -271,11 +271,12 @@ pub const ComposioTool = struct {
         argc += 1;
         argv_buf[argc] = "15";
         argc += 1;
+        var config_file: ?http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0..], &argc, url, null, &config_file);
         var header_file: ?http_util.CurlHeaderFile = null;
         defer if (header_file) |*f| f.deinit();
-        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 1], &argc, &.{}, auth_header, &header_file);
-        argv_buf[argc] = url;
-        argc += 1;
+        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0..], &argc, &.{}, auth_header, &header_file);
 
         return self.runCurl(allocator, argv_buf[0..argc]);
     }
@@ -298,19 +299,19 @@ pub const ComposioTool = struct {
         argc += 1;
         argv_buf[argc] = "POST";
         argc += 1;
+        var config_file: ?http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 4], &argc, url, null, &config_file);
         var header_file: ?http_util.CurlHeaderFile = null;
         defer if (header_file) |*f| f.deinit();
-        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 5], &argc, &.{}, auth_header, &header_file);
+        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 4], &argc, &.{}, auth_header, &header_file);
         argv_buf[argc] = "-H";
         argc += 1;
         argv_buf[argc] = "Content-Type: application/json";
         argc += 1;
-        argv_buf[argc] = "-d";
-        argc += 1;
-        argv_buf[argc] = body;
-        argc += 1;
-        argv_buf[argc] = url;
-        argc += 1;
+        var body_file: ?http_util.CurlBodyFile = null;
+        defer if (body_file) |*f| f.deinit();
+        try http_util.appendCurlBodyFileArgs(allocator, argv_buf[0..], &argc, "--data-binary", "@", body, &body_file);
 
         return self.runCurl(allocator, argv_buf[0..argc]);
     }

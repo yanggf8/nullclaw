@@ -761,7 +761,6 @@ pub const GeminiProvider = struct {
     fn buildCurlStreamGeminiArgs(
         allocator: std.mem.Allocator,
         url: []const u8,
-        secret_url: bool,
         headers: []const []const u8,
         timeout_str: ?[]const u8,
         fail_fast_arg: []const u8,
@@ -803,18 +802,14 @@ pub const GeminiProvider = struct {
 
         http_util.appendCurlResolveArgs(argv_buf, argc, resolve_entry);
 
-        const tail_slots: usize = if (secret_url) 2 else 3;
-        try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, secret_url, proxy, config_file);
+        const tail_slots: usize = 2;
+        try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, proxy, config_file);
         try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, headers, null, header_file);
 
         argv_buf[argc.*] = "--data-binary";
         argc.* += 1;
         argv_buf[argc.*] = "@-";
         argc.* += 1;
-        if (!secret_url) {
-            argv_buf[argc.*] = url;
-            argc.* += 1;
-        }
     }
 
     /// Run curl in SSE streaming mode for Gemini and parse output line by line.
@@ -827,19 +822,6 @@ pub const GeminiProvider = struct {
     pub fn curlStreamGemini(
         allocator: std.mem.Allocator,
         url: []const u8,
-        body: []const u8,
-        headers: []const []const u8,
-        timeout_secs: u64,
-        callback: root.StreamCallback,
-        ctx: *anyopaque,
-    ) !root.StreamChatResult {
-        return curlStreamGeminiInternal(allocator, url, false, body, headers, timeout_secs, callback, ctx);
-    }
-
-    fn curlStreamGeminiInternal(
-        allocator: std.mem.Allocator,
-        url: []const u8,
-        secret_url: bool,
         body: []const u8,
         headers: []const []const u8,
         timeout_secs: u64,
@@ -867,7 +849,7 @@ pub const GeminiProvider = struct {
         defer if (header_file) |*f| f.deinit();
         var config_file: ?http_util.CurlConfigFile = null;
         defer if (config_file) |*f| f.deinit();
-        try buildCurlStreamGeminiArgs(allocator, url, secret_url, headers, timeout_str, sse.curlFailFastArg(allocator), proxy, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file);
+        try buildCurlStreamGeminiArgs(allocator, url, headers, timeout_str, sse.curlFailFastArg(allocator), proxy, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file);
 
         var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
         child.stdin_behavior = .Pipe;
@@ -1057,7 +1039,7 @@ pub const GeminiProvider = struct {
         defer allocator.free(body);
 
         const resp_body = if (auth.isApiKey())
-            root.curlPostTimedSecretUrl(allocator, url, body, &.{}, 0) catch |err| return root.preserveCurlTransportError(err, error.GeminiApiError)
+            root.curlPostTimed(allocator, url, body, &.{}, 0) catch |err| return root.preserveCurlTransportError(err, error.GeminiApiError)
         else blk: {
             var auth_hdr_buf: [512]u8 = undefined;
             const auth_hdr = std.fmt.bufPrint(&auth_hdr_buf, "Authorization: Bearer {s}", .{auth.credential()}) catch return error.GeminiApiError;
@@ -1085,7 +1067,7 @@ pub const GeminiProvider = struct {
         defer allocator.free(body);
 
         const resp_body = if (auth.isApiKey())
-            root.curlPostTimedSecretUrl(allocator, url, body, &.{}, request.timeout_secs) catch |err| return root.preserveCurlTransportError(err, error.GeminiApiError)
+            root.curlPostTimed(allocator, url, body, &.{}, request.timeout_secs) catch |err| return root.preserveCurlTransportError(err, error.GeminiApiError)
         else blk: {
             var auth_hdr_buf: [512]u8 = undefined;
             const auth_hdr = std.fmt.bufPrint(&auth_hdr_buf, "Authorization: Bearer {s}", .{auth.credential()}) catch return error.GeminiApiError;
@@ -1145,12 +1127,12 @@ pub const GeminiProvider = struct {
         defer allocator.free(body);
 
         const stream_result = if (auth.isApiKey())
-            curlStreamGeminiInternal(allocator, url, true, body, &.{}, request.timeout_secs, callback, callback_ctx)
+            curlStreamGemini(allocator, url, body, &.{}, request.timeout_secs, callback, callback_ctx)
         else blk: {
             var auth_hdr_buf: [512]u8 = undefined;
             const auth_hdr = std.fmt.bufPrint(&auth_hdr_buf, "Authorization: Bearer {s}", .{auth.credential()}) catch return error.GeminiApiError;
             const headers = [_][]const u8{auth_hdr};
-            break :blk curlStreamGeminiInternal(allocator, url, false, body, &headers, request.timeout_secs, callback, callback_ctx);
+            break :blk curlStreamGemini(allocator, url, body, &headers, request.timeout_secs, callback, callback_ctx);
         };
 
         return stream_result catch |err| {
@@ -2077,7 +2059,6 @@ test "buildCurlStreamGeminiArgs keeps api key url and proxy userinfo out of argv
     try GeminiProvider.buildCurlStreamGeminiArgs(
         alloc,
         "https://generativelanguage.googleapis.com/v1beta/models/gemini:streamGenerateContent?key=SECRET_KEY&alt=sse",
-        true,
         &.{},
         "30",
         "-f",

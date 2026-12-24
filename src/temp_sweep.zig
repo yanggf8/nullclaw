@@ -41,7 +41,8 @@ pub const curl_config_prefix = "nullclaw_curl_config_";
 pub const curl_headers_prefix = "nullclaw_curl_headers_";
 /// `http_util.createPrivateTempFile`: Muse prompt text.
 pub const muse_prompt_prefix = "nullclaw_muse_prompt_";
-/// `http_util.createPrivateTempFile`: large / Windows SSE request body.
+/// `http_util.appendCurlBodyFileArgs`: any curl request body or multipart
+/// text field (the name dates from the SSE-only body file).
 pub const sse_body_prefix = "sse_body_";
 /// Muse `--workspace` directory (`<prefix><16 hex>`).
 pub const muse_workspace_prefix = "nullclaw_muse_ws_";

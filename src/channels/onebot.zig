@@ -409,7 +409,7 @@ pub const OneBotChannel = struct {
         errdefer self.running.store(false, .release);
         self.connected.store(false, .release);
         self.gateway_thread = try std.Thread.spawn(.{ .stack_size = thread_stacks.HEAVY_RUNTIME_STACK_SIZE }, gatewayLoop, .{self});
-        log.info("OneBot gateway loop started (url={s})", .{self.config.url});
+        log.info("OneBot gateway loop started (url={f})", .{root.http_util.redactedUrl(self.config.url)});
     }
 
     fn vtableStop(ptr: *anyopaque) void {

@@ -63,7 +63,6 @@ pub const serializeContentPart = helpers.serializeContentPart;
 pub const convertToolsAnthropic = helpers.convertToolsAnthropic;
 pub const convertToolsResponses = helpers.convertToolsResponses;
 pub const curlPostTimed = helpers.curlPostTimed;
-pub const curlPostTimedSecretUrl = helpers.curlPostTimedSecretUrl;
 pub const curlPostTimedWithAuth = helpers.curlPostTimedWithAuth;
 pub const curlPostFormTimed = helpers.curlPostFormTimed;
 pub const SplitThinkContent = helpers.SplitThinkContent;

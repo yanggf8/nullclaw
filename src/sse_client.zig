@@ -128,7 +128,7 @@ pub const SseConnection = struct {
         // Read via HTTP body reader so chunked framing is decoded correctly.
         self.body_reader = req.reader.bodyReader(&self.transfer_buf, response.head.transfer_encoding, response.head.content_length);
 
-        log.info("SSE connected to {s} (status: {d})", .{ self.url, status_code });
+        log.info("SSE connected to {f} (status: {d})", .{ http_util.redactedUrl(self.url), status_code });
         return status_code;
     }
 

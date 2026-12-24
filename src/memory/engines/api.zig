@@ -167,25 +167,27 @@ pub const ApiMemory = struct {
         argv_buf[argc] = "Content-Type: application/json";
         argc += 1;
 
+        const tail_slots: usize = if (payload != null) 4 else 2;
+        var config_file: ?http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        try http_util.appendCurlUrlAndProxyArgs(alloc, argv_buf[0 .. argv_buf.len - tail_slots], &argc, url, null, &config_file);
+
         var header_file: ?http_util.CurlHeaderFile = null;
         defer if (header_file) |*f| f.deinit();
         if (self.api_key) |key| {
             auth_header = try std.fmt.allocPrint(alloc, "Authorization: Bearer {s}", .{key});
-            try http_util.appendCurlHeaderArgs(alloc, argv_buf[0 .. argv_buf.len - (if (payload != null) @as(usize, 5) else @as(usize, 3))], &argc, &.{}, auth_header.?, &header_file);
+            try http_util.appendCurlHeaderArgs(alloc, argv_buf[0 .. argv_buf.len - tail_slots], &argc, &.{}, auth_header.?, &header_file);
         }
 
+        var body_file: ?http_util.CurlBodyFile = null;
+        defer if (body_file) |*f| f.deinit();
         if (payload) |body| {
-            argv_buf[argc] = "--data";
-            argc += 1;
-            argv_buf[argc] = body;
-            argc += 1;
+            try http_util.appendCurlBodyFileArgs(alloc, argv_buf[0 .. argv_buf.len - 2], &argc, "--data-binary", "@", body, &body_file);
         }
 
         argv_buf[argc] = "--write-out";
         argc += 1;
         argv_buf[argc] = "\n%{http_code}";
-        argc += 1;
-        argv_buf[argc] = url;
         argc += 1;
 
         var child = std_compat.process.Child.init(argv_buf[0..argc], alloc);

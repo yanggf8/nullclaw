@@ -243,9 +243,7 @@ fn buildCurlRequestArgs(
     header_file: *?http_util.CurlHeaderFile,
     config_file: *?http_util.CurlConfigFile,
 ) !void {
-    const secret_url = http_util.urlMayCarrySecret(url);
-    const reserved_tail_args: usize = (if (has_body) @as(usize, 4) else @as(usize, 2)) +
-        (if (secret_url) @as(usize, 0) else @as(usize, 1));
+    const reserved_tail_args: usize = if (has_body) @as(usize, 4) else @as(usize, 2);
 
     argv_buf[argc.*] = "curl";
     argc.* += 1;
@@ -267,16 +265,15 @@ fn buildCurlRequestArgs(
         argc.* += 1;
     }
 
-    if (secret_url) {
-        http_util.appendCurlSecretConfigArgs(allocator, argv_buf[0 .. argv_buf.len - reserved_tail_args], argc, url, null, config_file) catch |err| switch (err) {
-            error.ArgvBufferTooSmall => return error.CurlArgsOverflow,
-            else => return err,
-        };
-    }
+    // The URL never reaches argv (see appendCurlUrlAndProxyArgs).
+    http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - reserved_tail_args], argc, url, null, config_file) catch |err| switch (err) {
+        error.ArgvBufferTooSmall => return error.CurlArgsOverflow,
+        else => return err,
+    };
 
     // Route headers through the private-file helper (credentials must not
-    // reach argv), reserving room for trailing args (-w "<code>", optional
-    // <url>, and optional --data-binary @-) by capping the visible argv slice.
+    // reach argv), reserving room for trailing args (-w "<code>" and
+    // optional --data-binary @-) by capping the visible argv slice.
     // On overflow the helper has appended nothing, so retry with fewer
     // headers — the previous break-on-full truncation semantics.
     var used_headers = header_lines;
@@ -306,10 +303,6 @@ fn buildCurlRequestArgs(
     argc.* += 1;
     argv_buf[argc.*] = "\n%{http_code}";
     argc.* += 1;
-    if (!secret_url) {
-        argv_buf[argc.*] = url;
-        argc.* += 1;
-    }
 }
 
 fn runCurlRequestWithStatus(
@@ -1015,6 +1008,37 @@ test "buildCurlRequestArgs routes secret-bearing url through -K config" {
     );
     for (argv_buf[0..argc]) |arg| {
         try std.testing.expect(std.mem.indexOf(u8, arg, "SECRET_TOKEN") == null);
+    }
+    try std.testing.expect(config_file != null);
+}
+
+// Regression: the old heuristic missed unusual credential parameter names and
+// path-embedded tokens; every agent-supplied URL now goes through -K.
+test "buildCurlRequestArgs keeps an unrecognised secret url out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [64][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+
+    try buildCurlRequestArgs(
+        alloc,
+        "GET",
+        "https://files.example.com/dl/tok_PATHSECRET/report.pdf?x_custom_auth=QUERYSECRET",
+        "15",
+        null,
+        &.{},
+        false,
+        argv_buf[0..],
+        &argc,
+        &header_file,
+        &config_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "PATHSECRET") == null);
+        try std.testing.expect(std.mem.indexOf(u8, arg, "QUERYSECRET") == null);
     }
     try std.testing.expect(config_file != null);
 }

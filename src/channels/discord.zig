@@ -483,14 +483,15 @@ pub const DiscordChannel = struct {
         var auth_buf: [512]u8 = undefined;
         var auth_writer: std.Io.Writer = .fixed(&auth_buf);
         try auth_writer.print("Authorization: Bot {s}", .{self.token});
+        var config_file: ?root.http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        try root.http_util.appendCurlUrlAndProxyArgs(self.allocator, argv_buf[0 .. argv_buf.len - 2], &argc, url, null, &config_file);
         var header_file: ?root.http_util.CurlHeaderFile = null;
         defer if (header_file) |*f| f.deinit();
-        try root.http_util.appendCurlHeaderArgs(self.allocator, argv_buf[0 .. argv_buf.len - 3], &argc, &.{}, auth_writer.buffered(), &header_file);
+        try root.http_util.appendCurlHeaderArgs(self.allocator, argv_buf[0 .. argv_buf.len - 2], &argc, &.{}, auth_writer.buffered(), &header_file);
         argv_buf[argc] = "--data-binary";
         argc += 1;
         argv_buf[argc] = "@-";
-        argc += 1;
-        argv_buf[argc] = url;
         argc += 1;
 
         var child = std_compat.process.Child.init(argv_buf[0..argc], self.allocator);
@@ -797,7 +798,7 @@ pub const DiscordChannel = struct {
         const owned_body = body catch return;
         defer self.allocator.free(owned_body);
 
-        const resp = root.http_util.curlPostSecretUrl(self.allocator, url, owned_body, &.{}) catch return;
+        const resp = root.http_util.curlPost(self.allocator, url, owned_body, &.{}) catch return;
         self.allocator.free(resp);
     }
 
@@ -1386,7 +1387,7 @@ pub const DiscordChannel = struct {
                                 const attach_url = url_val.string;
 
                                 // Download it (Discord CDN URLs carry signed query params such as ?ex=...&is=...&hm=...)
-                                if (root.http_util.curlGetSecretUrl(self.allocator, attach_url, &.{}, "30")) |img_data| {
+                                if (root.http_util.curlGet(self.allocator, attach_url, &.{}, "30")) |img_data| {
                                     defer self.allocator.free(img_data);
 
                                     // Make temp file

@@ -241,7 +241,7 @@ pub const WhatsAppChannel = struct {
         const media_url = url_val.string;
 
         // Step 2: Download media bytes (Graph API returns a signed third-party CDN URL)
-        const media_resp = root.http_util.curlGetSecretUrl(allocator, media_url, &.{auth_header}, "30") catch return null;
+        const media_resp = root.http_util.curlGet(allocator, media_url, &.{auth_header}, "30") catch return null;
         defer allocator.free(media_resp);
 
         // Step 3: Write to tmp file

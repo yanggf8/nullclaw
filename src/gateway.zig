@@ -2799,6 +2799,7 @@ fn buildSendTelegramReplyArgs(
     argv_buf: [][]const u8,
     argc: *usize,
     config_file: *?http_util.CurlConfigFile,
+    body_file: *?http_util.CurlBodyFile,
 ) !void {
     argv_buf[argc.*] = "curl";
     argc.* += 1;
@@ -2812,10 +2813,8 @@ fn buildSendTelegramReplyArgs(
     argc.* += 1;
     argv_buf[argc.*] = "Content-Type: application/json";
     argc.* += 1;
-    argv_buf[argc.*] = "-d";
-    argc.* += 1;
-    argv_buf[argc.*] = body;
-    argc.* += 1;
+    // The reply text travels in a private body file, never in argv.
+    try http_util.appendCurlBodyFileArgs(allocator, argv_buf, argc, "--data-binary", "@", body, body_file);
     try http_util.appendCurlSecretConfigArgs(allocator, argv_buf, argc, url, null, config_file);
 }
 
@@ -2858,9 +2857,11 @@ pub fn sendTelegramReply(
 
     var config_file: ?http_util.CurlConfigFile = null;
     defer if (config_file) |*f| f.deinit();
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
     var argv_buf: [12][]const u8 = undefined;
     var argc: usize = 0;
-    try buildSendTelegramReplyArgs(allocator, url, body, argv_buf[0..], &argc, &config_file);
+    try buildSendTelegramReplyArgs(allocator, url, body, argv_buf[0..], &argc, &config_file, &body_file);
 
     var curl_child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     curl_child.stdout_behavior = .Pipe;
@@ -15259,6 +15260,8 @@ test "buildSendTelegramReplyArgs keeps bot token url out of argv" {
     var argc: usize = 0;
     var config_file: ?http_util.CurlConfigFile = null;
     defer if (config_file) |*f| f.deinit();
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
 
     try buildSendTelegramReplyArgs(
         alloc,
@@ -15267,9 +15270,33 @@ test "buildSendTelegramReplyArgs keeps bot token url out of argv" {
         argv_buf[0..],
         &argc,
         &config_file,
+        &body_file,
     );
     for (argv_buf[0..argc]) |arg| {
         try std.testing.expect(std.mem.indexOf(u8, arg, "SECRET") == null);
     }
     try std.testing.expect(config_file != null);
+}
+
+test "buildSendTelegramReplyArgs keeps the reply text out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [12][]const u8 = undefined;
+    var argc: usize = 0;
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
+
+    try buildSendTelegramReplyArgs(
+        alloc,
+        "https://api.telegram.org/bot123456:T/sendMessage",
+        "{\"chat_id\":1,\"text\":\"REPLYSECRET\"}",
+        argv_buf[0..],
+        &argc,
+        &config_file,
+        &body_file,
+    );
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "REPLYSECRET") == null);
+    }
 }

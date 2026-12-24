@@ -465,11 +465,8 @@ fn buildCurlDeleteArgs(
     argv_buf[argc.*] = "10";
     argc.* += 1;
 
-    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 3], argc, url, false, proxy, config_file);
-    try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 1], argc, &.{}, auth_header, header_file);
-
-    argv_buf[argc.*] = url;
-    argc.* += 1;
+    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 2], argc, url, proxy, config_file);
+    try http_util.appendCurlHeaderArgs(allocator, argv_buf, argc, &.{}, auth_header, header_file);
 }
 
 fn curlDelete(allocator: std.mem.Allocator, url: []const u8, auth_header: []const u8, proxy: ?[]const u8) !void {
@@ -527,8 +524,7 @@ fn buildCurlMultipartUploadArgs(
     argv_buf[argc.*] = "120";
     argc.* += 1;
 
-    // Upload URLs returned by /uploads may contain signed query tokens.
-    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 4], argc, url, true, proxy, config_file);
+    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 4], argc, url, proxy, config_file);
     try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 2], argc, &.{}, auth_header, header_file);
     argv_buf[argc.*] = "-F";
     argc.* += 1;
@@ -940,4 +936,20 @@ test "max api curlDelete and curlMultipartUpload keep proxy userinfo and upload 
         try std.testing.expect(std.mem.indexOf(u8, arg, "bot-secret") == null);
     }
     try std.testing.expect(up_cfg != null);
+}
+
+test "max api curlDelete keeps the request url out of argv" {
+    const alloc = std.testing.allocator;
+    var argv_buf: [14][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+
+    try buildCurlDeleteArgs(alloc, "https://platform-api.max.ru/messages?message_id=1&x_custom_auth=QUERYSECRET", "Authorization: bot-secret", null, argv_buf[0..], &argc, &header_file, &config_file);
+    for (argv_buf[0..argc]) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "QUERYSECRET") == null);
+    }
+    try std.testing.expect(config_file != null);
 }

@@ -899,15 +899,17 @@ pub const LarkChannel = struct {
         argv_buf[argc] = "DELETE";
         argc += 1;
 
+        var config_file: ?http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - 2], &argc, url, null, &config_file);
+
         var header_file: ?http_util.CurlHeaderFile = null;
         defer if (header_file) |*f| f.deinit();
-        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 3], &argc, headers, null, &header_file);
+        try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - 2], &argc, headers, null, &header_file);
 
         argv_buf[argc] = "-w";
         argc += 1;
         argv_buf[argc] = "\n%{http_code}";
-        argc += 1;
-        argv_buf[argc] = url;
         argc += 1;
 
         var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);

@@ -163,7 +163,7 @@ fn downloadImageAttachmentToLocal(
         break :blk header_buf[0..1];
     } else &.{};
 
-    const image_bytes = root.http_util.curlGetSecretUrl(allocator, image_url, headers, "30") catch {
+    const image_bytes = root.http_util.curlGet(allocator, image_url, headers, "30") catch {
         return null;
     };
     defer allocator.free(image_bytes);
@@ -1391,7 +1391,7 @@ pub const QQChannel = struct {
         else
             try buildSendUrl(&url_buf, base, target_id);
 
-        log.info("sendChunk: URL={s}", .{url});
+        log.info("sendChunk: URL={f}", .{root.http_util.redactedUrl(url)});
 
         const body = try buildSendBody(
             self.allocator,
@@ -1412,7 +1412,7 @@ pub const QQChannel = struct {
             return error.QQApiError;
         };
 
-        log.info("sendChunk: POSTing to {s} ...", .{url});
+        log.info("sendChunk: POSTing to {f} ...", .{root.http_util.redactedUrl(url)});
 
         const resp = root.http_util.curlPostWithStatus(self.allocator, url, body, &.{auth_header}) catch |err| {
             log.err("QQ API POST failed: {}", .{err});

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
+const http_util = @import("../http_util.zig");
 const sse = @import("sse.zig");
 const error_classify = @import("error_classify.zig");
 const text_helpers = @import("text_helpers.zig");
@@ -19,6 +20,14 @@ const log = std.log.scoped(.compatible);
 const DEFAULT_MAX_STREAMING_PROMPT_BYTES: usize = 32 * 1024;
 const STREAMING_FALLBACK_TIMEOUT_SECS: u64 = 90;
 
+/// The API error log line; shared with its test, which checks that no URL
+/// path token or query value reaches the log.
+const compatible_api_error_log_fmt = "{s} {s}: {f} {s}";
+
+fn compatibleApiErrorLogArgs(provider_name: []const u8, err: anyerror, url: []const u8, preview: []const u8) struct { []const u8, []const u8, http_util.RedactedUrl, []const u8 } {
+    return .{ provider_name, @errorName(err), http_util.redactedUrl(url), preview };
+}
+
 fn logCompatibleApiError(
     allocator: std.mem.Allocator,
     provider_name: []const u8,
@@ -30,7 +39,7 @@ fn logCompatibleApiError(
     defer if (sanitized) |body| allocator.free(body);
 
     const preview = sanitized orelse "<api error body unavailable>";
-    log.err("{s} {s}: {s} {s}", .{ provider_name, @errorName(err), url, preview });
+    log.err(compatible_api_error_log_fmt, compatibleApiErrorLogArgs(provider_name, err, url, preview));
 }
 
 fn returnLoggedCompatibleApiError(
@@ -3308,4 +3317,18 @@ test "shouldSkipStreaming: multi-message total triggers skip when sum exceeds li
     // Individual messages are each under the limit; verify the sum is what matters.
     const single = root.ChatRequest{ .messages = &[_]root.ChatMessage{m1}, .model = "m" };
     try std.testing.expect(!OpenAiCompatibleProvider.shouldSkipStreaming(25, single));
+}
+
+test "compatible API error log line carries no URL path token or query value" {
+    const allocator = std.testing.allocator;
+    const line = try std.fmt.allocPrint(allocator, compatible_api_error_log_fmt, compatibleApiErrorLogArgs(
+        "custom",
+        error.ApiError,
+        "https://llm.internal.example:8443/v1/tok_PATHSECRET/chat/completions?x_custom_auth=QUERYSECRET",
+        "bad request",
+    ));
+    defer allocator.free(line);
+    try std.testing.expect(std.mem.indexOf(u8, line, "PATHSECRET") == null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "QUERYSECRET") == null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "llm.internal.example:8443") != null);
 }

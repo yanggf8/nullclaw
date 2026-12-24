@@ -14,7 +14,9 @@ const log = std.log.scoped(.provider_sse);
 
 // Keep large request bodies out of argv. On Linux, a single oversized `-d`
 // argument can hit execve limits long before the total ARG_MAX budget.
-const MAX_INLINE_CURL_BODY_BYTES: usize = 64 * 1024;
+/// The verbose curl command log line (`formatCurlCommandForLog` output plus
+/// the redacted URL); shared with its test.
+const curl_command_log_fmt = "curl command: {s} (url {f})";
 
 /// Test seam: when set, a stream raises this flag right before it waits for
 /// curl, as a /stop arriving in that interval would. Always null outside
@@ -221,62 +223,6 @@ pub fn appendCurlStallDetectionArgs(argv_buf: [][]const u8, argc: *usize) void {
         argv_buf[argc.*] = arg;
         argc.* += 1;
     }
-}
-
-const CurlBodyArg = struct {
-    arg: []const u8,
-    temp_file: ?http_util.PrivateTempFile = null,
-    uses_temp_file: bool = false,
-
-    fn deinit(self: *CurlBodyArg, allocator: std.mem.Allocator) void {
-        if (!self.uses_temp_file) return;
-        allocator.free(self.arg);
-        if (self.temp_file) |*temp| temp.deinit();
-    }
-};
-
-fn prepareCurlBodyArg(
-    allocator: std.mem.Allocator,
-    body: []const u8,
-    log_enabled: bool,
-) !CurlBodyArg {
-    const should_use_temp_file = builtin.os.tag == .windows or body.len > MAX_INLINE_CURL_BODY_BYTES;
-    if (!should_use_temp_file) {
-        return .{ .arg = body };
-    }
-
-    const debug_log = std.log.scoped(.sse);
-    var prepared: CurlBodyArg = .{ .arg = body };
-
-    // Random exclusive name, mode 0600 on POSIX: two bodies prepared in the
-    // same second no longer collide, and the prompt is not world-readable.
-    var temp_file = http_util.createPrivateTempFile(allocator, temp_sweep.sse_body_prefix) catch |err| switch (err) {
-        error.TempDirNotFound => return error.TempDirNotFound,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.TempFileCreateFailed,
-    };
-    errdefer temp_file.deinit();
-
-    temp_file.file.writeAll(body) catch return error.TempFileWriteFailed;
-
-    if (log_enabled) {
-        debug_log.info("Using temp file for curl body: {s}, body_len={d}", .{ temp_file.path, body.len });
-        const verify_stat = temp_file.file.stat() catch return error.TempFileCreateFailed;
-        debug_log.info("Temp body file size: {d} bytes", .{verify_stat.size});
-    }
-    temp_file.close();
-
-    const arg = std.fmt.allocPrint(allocator, "@{s}", .{temp_file.path}) catch return error.OutOfMemory;
-    if (comptime builtin.os.tag == .windows) {
-        for (arg) |*c| {
-            if (c.* == '\\') c.* = '/';
-        }
-    }
-
-    prepared.arg = arg;
-    prepared.temp_file = temp_file;
-    prepared.uses_temp_file = true;
-    return prepared;
 }
 
 /// Content delta from an SSE chunk.
@@ -637,15 +583,13 @@ fn formatCurlCommandForLog(allocator: std.mem.Allocator, argv: []const []const u
 
 /// Build the curl argv for `curlStream` (extracted so tests can assert no
 /// credential reaches argv without spawning curl). The auth header goes
-/// through `http_util.appendCurlHeaderArgs` with `forced_secret`, and proxy
-/// userinfo / secret URLs go through `http_util.appendCurlUrlAndProxyArgs`
+/// through `http_util.appendCurlHeaderArgs` with `forced_secret`, and the
+/// URL plus any proxy userinfo go through `http_util.appendCurlUrlAndProxyArgs`
 /// via `-K <config>`, so no secret reaches argv.
 fn buildCurlStreamArgs(
     allocator: std.mem.Allocator,
     url: []const u8,
-    secret_url: bool,
-    body_arg: []const u8,
-    uses_temp_file: bool,
+    body: []const u8,
     fail_fast_arg: []const u8,
     timeout_str: ?[]const u8,
     auth_header: ?[]const u8,
@@ -656,6 +600,7 @@ fn buildCurlStreamArgs(
     argc: *usize,
     header_file: *?http_util.CurlHeaderFile,
     config_file: *?http_util.CurlConfigFile,
+    body_file: *?http_util.CurlBodyFile,
 ) !void {
     argv_buf[argc.*] = "curl";
     argc.* += 1;
@@ -689,36 +634,22 @@ fn buildCurlStreamArgs(
 
     http_util.appendCurlResolveArgs(argv_buf, argc, resolve_entry);
 
-    const tail_slots: usize = if (secret_url) 2 else 3;
-    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, secret_url, proxy, config_file);
+    const tail_slots: usize = 2;
+    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, proxy, config_file);
 
     try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, extra_headers, auth_header, header_file);
 
-    if (uses_temp_file) {
-        argv_buf[argc.*] = "--data-binary";
-        argc.* += 1;
-    } else {
-        argv_buf[argc.*] = "-d";
-        argc.* += 1;
-    }
-    argv_buf[argc.*] = body_arg;
-    argc.* += 1;
-    if (!secret_url) {
-        argv_buf[argc.*] = url;
-        argc.* += 1;
-    }
+    try http_util.appendCurlBodyFileArgs(allocator, argv_buf, argc, "--data-binary", "@", body, body_file);
 }
 
 /// Build the curl argv for `curlStreamAnthropic` (extracted like
 /// `buildCurlStreamArgs`); `headers` may carry the `x-api-key` credential,
 /// routed through the private header file by `appendCurlHeaderArgs`, and
-/// proxy userinfo / secret URLs go through `-K <config>`.
+/// the URL plus any proxy userinfo go through `-K <config>`.
 fn buildCurlStreamAnthropicArgs(
     allocator: std.mem.Allocator,
     url: []const u8,
-    secret_url: bool,
-    body_arg: []const u8,
-    uses_temp_file: bool,
+    body: []const u8,
     fail_fast_arg: []const u8,
     headers: []const []const u8,
     proxy: ?[]const u8,
@@ -727,6 +658,7 @@ fn buildCurlStreamAnthropicArgs(
     argc: *usize,
     header_file: *?http_util.CurlHeaderFile,
     config_file: *?http_util.CurlConfigFile,
+    body_file: *?http_util.CurlBodyFile,
 ) !void {
     argv_buf[argc.*] = "curl";
     argc.* += 1;
@@ -749,23 +681,12 @@ fn buildCurlStreamAnthropicArgs(
 
     http_util.appendCurlResolveArgs(argv_buf, argc, resolve_entry);
 
-    const tail_slots: usize = if (secret_url) 2 else 3;
-    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, secret_url, proxy, config_file);
+    const tail_slots: usize = 2;
+    try http_util.appendCurlUrlAndProxyArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, url, proxy, config_file);
 
     try http_util.appendCurlHeaderArgs(allocator, argv_buf[0 .. argv_buf.len - tail_slots], argc, headers, null, header_file);
 
-    if (uses_temp_file) {
-        argv_buf[argc.*] = "--data-binary";
-    } else {
-        argv_buf[argc.*] = "-d";
-    }
-    argc.* += 1;
-    argv_buf[argc.*] = body_arg;
-    argc.* += 1;
-    if (!secret_url) {
-        argv_buf[argc.*] = url;
-        argc.* += 1;
-    }
+    try http_util.appendCurlBodyFileArgs(allocator, argv_buf, argc, "--data-binary", "@", body, body_file);
 }
 
 /// Run curl in SSE streaming mode and parse output line by line.
@@ -805,11 +726,6 @@ pub fn curlStream(
     const resolve_entry = try http_util.buildSafeResolveEntryForRemoteUrl(allocator, url);
     defer if (resolve_entry) |entry| allocator.free(entry);
 
-    // On Windows, command line length is limited to ~32767 chars.
-    // Use a temp file there to avoid NameTooLong; keep other platforms in-memory.
-    var prepared_body = try prepareCurlBodyArg(allocator, body, log_enabled);
-    defer prepared_body.deinit(allocator);
-
     // The auth header is a credential regardless of its name: the builder
     // routes it (and any sensitive extra header) through a private header
     // file, so no secret reaches argv. The file is deleted by this defer,
@@ -819,20 +735,16 @@ pub fn curlStream(
     defer if (header_file) |*f| f.deinit();
     var config_file: ?http_util.CurlConfigFile = null;
     defer if (config_file) |*f| f.deinit();
-    try buildCurlStreamArgs(allocator, url, false, prepared_body.arg, prepared_body.uses_temp_file, curlFailFastArg(allocator), timeout_str, auth_header, extra_headers, proxy, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file);
+    // The request body (the whole prompt) goes to a private file passed as
+    // `--data-binary @<path>`, never inline in argv; also no argv length
+    // limit (Windows ~32767 chars) for large bodies.
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
+    try buildCurlStreamArgs(allocator, url, body, curlFailFastArg(allocator), timeout_str, auth_header, extra_headers, proxy, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
 
-    // Debug: log the request shape. The body argument is printed only when
-    // it is a temp-file reference (`@...`); inline bodies never reach the
-    // log — body_len is the only body signal.
-    // NOTE: no unit test for this log line (curlStream spawns a real curl);
-    // the `@` predicate and the formatter below are covered by the
-    // formatCurlCommandForLog tests.
+    // Debug: log the request shape; body_len is the only body signal.
     if (log_enabled) {
-        if (std.mem.startsWith(u8, prepared_body.arg, "@")) {
-            debug_log.info("curl argc={d}, body_len={d}, used_temp_file={}, body_arg={s}", .{ argc, body.len, prepared_body.uses_temp_file, prepared_body.arg });
-        } else {
-            debug_log.info("curl argc={d}, body_len={d}, used_temp_file={}", .{ argc, body.len, prepared_body.uses_temp_file });
-        }
+        debug_log.info("curl argc={d}, body_len={d}", .{ argc, body.len });
     }
 
     // Debug: log the full curl command. Built only when logging is enabled;
@@ -842,7 +754,8 @@ pub fn curlStream(
     if (log_enabled) {
         if (formatCurlCommandForLog(allocator, argv_buf[0..argc], null) catch null) |cmd_str| {
             defer allocator.free(cmd_str);
-            debug_log.info("curl command: {s}", .{cmd_str});
+            // The URL is in the -K config file, not argv: log it redacted.
+            debug_log.info(curl_command_log_fmt, .{ cmd_str, http_util.redactedUrl(url) });
         }
     }
 
@@ -1392,15 +1305,13 @@ pub fn curlStreamAnthropic(
     const resolve_entry = try http_util.buildSafeResolveEntryForRemoteUrl(allocator, url);
     defer if (resolve_entry) |entry| allocator.free(entry);
 
-    const log_enabled = verbose.isVerbose();
-    var prepared_body = try prepareCurlBodyArg(allocator, body, log_enabled);
-    defer prepared_body.deinit(allocator);
-
     var header_file: ?http_util.CurlHeaderFile = null;
     defer if (header_file) |*f| f.deinit();
     var config_file: ?http_util.CurlConfigFile = null;
     defer if (config_file) |*f| f.deinit();
-    try buildCurlStreamAnthropicArgs(allocator, url, false, prepared_body.arg, prepared_body.uses_temp_file, curlFailFastArg(allocator), headers, proxy, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file);
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
+    try buildCurlStreamAnthropicArgs(allocator, url, body, curlFailFastArg(allocator), headers, proxy, resolve_entry, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
 
     var child = std_compat.process.Child.init(argv_buf[0..argc], allocator);
     child.stdout_behavior = .Pipe;
@@ -1517,53 +1428,6 @@ test "parseSseLine valid delta without optional space" {
     }
 }
 
-test "prepareCurlBodyArg keeps small bodies inline except on Windows" {
-    const allocator = std.testing.allocator;
-    const body = [_]u8{'x'} ** 4096;
-    var prepared = try prepareCurlBodyArg(allocator, body[0..], false);
-    defer prepared.deinit(allocator);
-
-    if (builtin.os.tag == .windows) {
-        try std.testing.expect(prepared.uses_temp_file);
-        try std.testing.expect(std.mem.startsWith(u8, prepared.arg, "@"));
-    } else {
-        try std.testing.expect(!prepared.uses_temp_file);
-        try std.testing.expectEqualStrings(body[0..], prepared.arg);
-    }
-}
-
-test "prepareCurlBodyArg spills large bodies to temp file" {
-    const allocator = std.testing.allocator;
-    const body = [_]u8{'x'} ** (MAX_INLINE_CURL_BODY_BYTES + 1);
-    var prepared = try prepareCurlBodyArg(allocator, body[0..], false);
-    defer prepared.deinit(allocator);
-
-    try std.testing.expect(prepared.uses_temp_file);
-    try std.testing.expect(std.mem.startsWith(u8, prepared.arg, "@"));
-}
-
-// Regression: two large bodies prepared in the same second must not share a
-// temp path (the old `sse_body_<unix seconds>.tmp` name collided), and the
-// body file (the whole prompt) must be owner-only on POSIX.
-test "prepareCurlBodyArg gives distinct private paths for consecutive large bodies" {
-    const allocator = std.testing.allocator;
-    const body = [_]u8{'x'} ** (MAX_INLINE_CURL_BODY_BYTES + 1);
-    var first = try prepareCurlBodyArg(allocator, body[0..], false);
-    defer first.deinit(allocator);
-    var second = try prepareCurlBodyArg(allocator, body[0..], false);
-    defer second.deinit(allocator);
-
-    try std.testing.expect(first.uses_temp_file and second.uses_temp_file);
-    try std.testing.expect(!std.mem.eql(u8, first.arg, second.arg));
-
-    if (builtin.os.tag != .windows) {
-        const f = try std_compat.fs.openFileAbsolute(first.arg[1..], .{});
-        defer f.close();
-        const st = try f.stat();
-        try std.testing.expectEqual(@as(u32, 0o600), @as(u32, st.mode) & 0o777);
-    }
-}
-
 test "buildCurlStreamArgs keeps the auth header out of argv" {
     const allocator = std.testing.allocator;
     var argv_buf: [40][]const u8 = undefined;
@@ -1572,13 +1436,15 @@ test "buildCurlStreamArgs keeps the auth header out of argv" {
     defer if (header_file) |*f| f.deinit();
     var config_file: ?http_util.CurlConfigFile = null;
     defer if (config_file) |*f| f.deinit();
-    try buildCurlStreamArgs(allocator, "https://api.example.com/v1/chat", false, "body", false, "-f", null, "Authorization: Bearer sk-test-secret", &.{"X-Trace: abc"}, null, null, argv_buf[0..], &argc, &header_file, &config_file);
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
+    try buildCurlStreamArgs(allocator, "https://api.example.com/v1/chat", "body", "-f", null, "Authorization: Bearer sk-test-secret", &.{"X-Trace: abc"}, null, null, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
     for (argv_buf[0..argc]) |arg| {
         try std.testing.expect(std.mem.indexOf(u8, arg, "sk-test-secret") == null);
     }
     try std.testing.expect(header_file != null);
-    try std.testing.expect(config_file == null);
-    try std.testing.expectEqualStrings("https://api.example.com/v1/chat", argv_buf[argc - 1]);
+    try std.testing.expect(config_file != null);
+    for (argv_buf[0..argc]) |arg| try std.testing.expect(std.mem.indexOf(u8, arg, "api.example.com") == null);
 }
 
 test "buildCurlStreamAnthropicArgs keeps secret headers out of argv" {
@@ -1589,16 +1455,18 @@ test "buildCurlStreamAnthropicArgs keeps secret headers out of argv" {
     defer if (header_file) |*f| f.deinit();
     var config_file: ?http_util.CurlConfigFile = null;
     defer if (config_file) |*f| f.deinit();
-    try buildCurlStreamAnthropicArgs(allocator, "https://api.example.com/v1/messages", false, "body", false, "-f", &.{
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
+    try buildCurlStreamAnthropicArgs(allocator, "https://api.example.com/v1/messages", "body", "-f", &.{
         "x-api-key: sk-test-secret",
         "Accept: text/event-stream",
-    }, null, null, argv_buf[0..], &argc, &header_file, &config_file);
+    }, null, null, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
     for (argv_buf[0..argc]) |arg| {
         try std.testing.expect(std.mem.indexOf(u8, arg, "sk-test-secret") == null);
     }
     try std.testing.expect(header_file != null);
-    try std.testing.expect(config_file == null);
-    try std.testing.expectEqualStrings("https://api.example.com/v1/messages", argv_buf[argc - 1]);
+    try std.testing.expect(config_file != null);
+    for (argv_buf[0..argc]) |arg| try std.testing.expect(std.mem.indexOf(u8, arg, "api.example.com") == null);
 }
 
 test "buildCurlStreamArgs keeps proxy userinfo out of argv" {
@@ -1609,7 +1477,9 @@ test "buildCurlStreamArgs keeps proxy userinfo out of argv" {
     defer if (header_file) |*f| f.deinit();
     var config_file: ?http_util.CurlConfigFile = null;
     defer if (config_file) |*f| f.deinit();
-    try buildCurlStreamArgs(allocator, "https://api.example.com/v1/chat", false, "body", false, "-f", null, null, &.{}, "http://u:p4ss@proxy:3128", null, argv_buf[0..], &argc, &header_file, &config_file);
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
+    try buildCurlStreamArgs(allocator, "https://api.example.com/v1/chat", "body", "-f", null, null, &.{}, "http://u:p4ss@proxy:3128", null, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
     for (argv_buf[0..argc]) |arg| {
         try std.testing.expect(std.mem.indexOf(u8, arg, "p4ss") == null);
     }
@@ -1628,7 +1498,9 @@ test "buildCurlStreamAnthropicArgs keeps proxy userinfo out of argv" {
     defer if (header_file) |*f| f.deinit();
     var config_file: ?http_util.CurlConfigFile = null;
     defer if (config_file) |*f| f.deinit();
-    try buildCurlStreamAnthropicArgs(allocator, "https://api.example.com/v1/messages", false, "body", false, "-f", &.{}, "http://u:p4ss@proxy:3128", null, argv_buf[0..], &argc, &header_file, &config_file);
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
+    try buildCurlStreamAnthropicArgs(allocator, "https://api.example.com/v1/messages", "body", "-f", &.{}, "http://u:p4ss@proxy:3128", null, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
     for (argv_buf[0..argc]) |arg| {
         try std.testing.expect(std.mem.indexOf(u8, arg, "p4ss") == null);
     }
@@ -2713,4 +2585,72 @@ test "curlStream aborts curl and fails when its cancel watcher cannot start" {
     // Aborted and reaped: no process (not even a zombie) is left.
     try std.testing.expect(!process_util.processExists(child_pid));
     try std.testing.expect(elapsed_ms < 2000);
+}
+
+// Regression: a custom provider base_url may carry a credential in its path
+// or under any query parameter name; no request URL may reach curl argv.
+test "buildCurlStreamArgs and buildCurlStreamAnthropicArgs keep any url out of argv" {
+    const allocator = std.testing.allocator;
+    const url = "https://llm.internal.example/v1/tok_PATHSECRET/chat?x_custom_auth=QUERYSECRET";
+    inline for (.{ false, true }) |anthropic| {
+        var argv_buf: [40][]const u8 = undefined;
+        var argc: usize = 0;
+        var header_file: ?http_util.CurlHeaderFile = null;
+        defer if (header_file) |*f| f.deinit();
+        var config_file: ?http_util.CurlConfigFile = null;
+        defer if (config_file) |*f| f.deinit();
+        var body_file: ?http_util.CurlBodyFile = null;
+        defer if (body_file) |*f| f.deinit();
+        if (anthropic) {
+            try buildCurlStreamAnthropicArgs(allocator, url, "body", "-f", &.{}, null, null, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
+        } else {
+            try buildCurlStreamArgs(allocator, url, "body", "-f", null, null, &.{}, null, null, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
+        }
+        for (argv_buf[0..argc]) |arg| {
+            try std.testing.expect(std.mem.indexOf(u8, arg, "PATHSECRET") == null);
+            try std.testing.expect(std.mem.indexOf(u8, arg, "QUERYSECRET") == null);
+        }
+        try std.testing.expect(config_file != null);
+        const logged = try formatCurlCommandForLog(allocator, argv_buf[0..argc], null);
+        defer allocator.free(logged);
+        try std.testing.expect(std.mem.indexOf(u8, logged, "QUERYSECRET") == null);
+    }
+}
+
+// Regression: the verbose curl command line must carry no URL path token,
+// query value or request body: the URL and body travel in private files.
+test "curl command log line carries no url token, query value or body" {
+    const allocator = std.testing.allocator;
+    const url = "https://llm.internal.example/v1/tok_PATHSECRET/chat?x_custom_auth=QUERYSECRET";
+    var argv_buf: [40][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
+    try buildCurlStreamArgs(allocator, url, "{\"messages\":\"BODYSECRET\"}", "-f", null, null, &.{}, null, null, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
+    for (argv_buf[0..argc]) |arg| try std.testing.expect(std.mem.indexOf(u8, arg, "BODYSECRET") == null);
+    const cmd = try formatCurlCommandForLog(allocator, argv_buf[0..argc], null);
+    defer allocator.free(cmd);
+    const line = try std.fmt.allocPrint(allocator, curl_command_log_fmt, .{ cmd, http_util.redactedUrl(url) });
+    defer allocator.free(line);
+    try std.testing.expect(std.mem.indexOf(u8, line, "PATHSECRET") == null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "QUERYSECRET") == null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "BODYSECRET") == null);
+}
+
+test "buildCurlStreamAnthropicArgs keeps the request body out of argv" {
+    const allocator = std.testing.allocator;
+    var argv_buf: [40][]const u8 = undefined;
+    var argc: usize = 0;
+    var header_file: ?http_util.CurlHeaderFile = null;
+    defer if (header_file) |*f| f.deinit();
+    var config_file: ?http_util.CurlConfigFile = null;
+    defer if (config_file) |*f| f.deinit();
+    var body_file: ?http_util.CurlBodyFile = null;
+    defer if (body_file) |*f| f.deinit();
+    try buildCurlStreamAnthropicArgs(allocator, "https://api.example.com/v1/messages", "{\"messages\":\"BODYSECRET\"}", "-f", &.{}, null, null, argv_buf[0..], &argc, &header_file, &config_file, &body_file);
+    for (argv_buf[0..argc]) |arg| try std.testing.expect(std.mem.indexOf(u8, arg, "BODYSECRET") == null);
 }
