@@ -54,9 +54,83 @@ pub const Entry = struct {
     supervised: dispatch.SupervisedChannel,
     thread: ?std.Thread = null,
     polling_state: ?PollingState = null,
+    /// Polling channels: failed health probes in a row (see evaluatePollingHealth).
+    probe_failures: u32 = 0,
 };
 
 pub const PollingState = channel_loop.PollingState;
+
+/// A polling thread that has not finished a poll for this long is stuck.
+const STALE_THRESHOLD_SECS: i64 = 600;
+
+/// A poll that got a successful API response this recently proves the channel
+/// works, so the supervisor skips its own probe. It must exceed one full
+/// Telegram long-poll cycle (30 s server hold, 45 s curl max-time), or an idle
+/// but healthy loop would be probed between two polls.
+const RECENT_POLL_SUCCESS_SECS: i64 = 60;
+
+/// Failed probes in a row before a polling channel is restarted. One probe runs
+/// per supervision pass (10 s), so 3 is about 30 s of sustained failure; a lone
+/// failed probe (e.g. a getMe curl timeout) does not restart a working loop.
+const PROBE_FAILURES_BEFORE_RESTART: u32 = 3;
+
+pub const PollingVerdict = enum {
+    /// The thread is alive and the API is reachable (recent successful poll,
+    /// or the probe passed).
+    healthy,
+    /// The probe failed, but fewer than PROBE_FAILURES_BEFORE_RESTART times in a row.
+    degraded,
+    /// The thread is stale, or the probe failed PROBE_FAILURES_BEFORE_RESTART
+    /// times in a row.
+    restart,
+};
+
+pub const PollingHealthCheck = struct {
+    verdict: PollingVerdict,
+    /// Whether the channel's healthCheck() probe was called.
+    probed: bool,
+    /// The failed-probe streak to keep for the next pass (0 after a restart).
+    probe_failures: u32,
+    reason: []const u8 = "",
+};
+
+/// Decide one supervision pass for a polling channel. `last_successful_poll`
+/// is null for loops that do not record one (they always fall back to the
+/// probe) and 0 before the first successful poll. `prober.healthCheck()` is
+/// called only when the thread is not stale and no successful poll is recent.
+pub fn evaluatePollingHealth(
+    now: i64,
+    last_activity: i64,
+    last_successful_poll: ?i64,
+    probe_failures: u32,
+    prober: anytype,
+) PollingHealthCheck {
+    if (now - last_activity > STALE_THRESHOLD_SECS) {
+        return .{ .verdict = .restart, .probed = false, .probe_failures = 0, .reason = "polling thread stale" };
+    }
+
+    if (last_successful_poll) |at| {
+        const age = now - at;
+        if (at > 0 and age >= 0 and age <= RECENT_POLL_SUCCESS_SECS) {
+            return .{ .verdict = .healthy, .probed = false, .probe_failures = 0 };
+        }
+    }
+
+    if (prober.healthCheck()) {
+        return .{ .verdict = .healthy, .probed = true, .probe_failures = 0 };
+    }
+
+    const failures = probe_failures + 1;
+    if (failures >= PROBE_FAILURES_BEFORE_RESTART) {
+        return .{
+            .verdict = .restart,
+            .probed = true,
+            .probe_failures = 0,
+            .reason = std.fmt.comptimePrint("health check failed {d} times in a row", .{PROBE_FAILURES_BEFORE_RESTART}),
+        };
+    }
+    return .{ .verdict = .degraded, .probed = true, .probe_failures = failures, .reason = "health check failed" };
+}
 
 pub const ChannelManager = struct {
     allocator: Allocator,
@@ -99,6 +173,16 @@ pub const ChannelManager = struct {
             .weixin => |ls| ls.last_activity.load(.acquire),
             .matrix => |ls| ls.last_activity.load(.acquire),
             .max => |ls| ls.last_activity.load(.acquire),
+        };
+    }
+
+    /// Null for loops without a clear "the API answered" point (Signal's SSE
+    /// read and Matrix/Max return empty on error replies): those keep probing.
+    fn pollingLastSuccessfulPoll(state: PollingState) ?i64 {
+        return switch (state) {
+            .telegram => |ls| ls.last_successful_poll.load(.acquire),
+            .weixin => |ls| ls.last_successful_poll.load(.acquire),
+            .signal, .matrix, .max => null,
         };
     }
 
@@ -380,7 +464,6 @@ pub const ChannelManager = struct {
     /// Monitoring loop: check health, restart failed channels with backoff.
     /// Blocks until shutdown.
     pub fn supervisionLoop(self: *ChannelManager, state: *daemon.DaemonState) void {
-        const STALE_THRESHOLD_SECS: i64 = 600;
         const WATCH_INTERVAL_SECS: u64 = 10;
 
         while (!daemon.isShutdownRequested()) {
@@ -422,47 +505,67 @@ pub const ChannelManager = struct {
                 if (entry.listener_type != .polling) continue;
 
                 const polling_state = entry.polling_state orelse continue;
-                const now = std_compat.time.timestamp();
-                const last = pollingLastActivity(polling_state);
-                const stale = (now - last) > STALE_THRESHOLD_SECS;
+                const prev_probe_failures = entry.probe_failures;
+                const check = evaluatePollingHealth(
+                    std_compat.time.timestamp(),
+                    pollingLastActivity(polling_state),
+                    pollingLastSuccessfulPoll(polling_state),
+                    prev_probe_failures,
+                    entry.channel,
+                );
+                entry.probe_failures = check.probe_failures;
 
-                const probe_ok = entry.channel.healthCheck();
-
-                if (!stale and probe_ok) {
-                    health.markComponentOk(entry.name);
-                    state.markRunning("channels");
-                    if (entry.supervised.state != .running) entry.supervised.recordSuccess();
-                } else {
-                    const reason: []const u8 = if (stale) "polling thread stale" else "health check failed";
-                    log.warn("{s} issue: {s}", .{ entry.name, reason });
-                    health.markComponentError(entry.name, reason);
-
-                    entry.supervised.recordFailure();
-
-                    if (entry.supervised.shouldRestart()) {
-                        log.info("Restarting {s} (attempt {d})", .{ entry.name, entry.supervised.restart_count });
-                        state.markError("channels", reason);
-
-                        // Stop old thread
-                        self.stopPollingThread(entry);
-
-                        // Backoff
-                        std_compat.thread.sleep(entry.supervised.currentBackoffMs() * std.time.ns_per_ms);
-
-                        // Respawn
-                        if (self.runtime) |rt| {
-                            self.spawnPollingThread(entry, rt) catch |err| {
-                                log.err("Failed to respawn {s} thread: {}", .{ entry.name, err });
-                                continue;
-                            };
-                            entry.supervised.recordSuccess();
-                            state.markRunning("channels");
-                            health.markComponentOk(entry.name);
+                switch (check.verdict) {
+                    .healthy => {
+                        if (prev_probe_failures > 0) {
+                            log.info("{s} healthy again after {d} failed health check(s)", .{ entry.name, prev_probe_failures });
                         }
-                    } else if (entry.supervised.state == .gave_up) {
-                        state.markError("channels", "gave up after max restarts");
-                        health.markComponentError(entry.name, "gave up after max restarts");
-                    }
+                        health.markComponentOk(entry.name);
+                        state.markRunning("channels");
+                        if (entry.supervised.state != .running) entry.supervised.recordSuccess();
+                    },
+                    .degraded => {
+                        // Below the restart threshold: the poll loop may still be
+                        // working, so leave the health status alone and warn once
+                        // per streak.
+                        if (check.probe_failures == 1) {
+                            log.warn("{s} health check failed; restarting if it fails {d} times in a row", .{ entry.name, PROBE_FAILURES_BEFORE_RESTART });
+                        } else {
+                            log.debug("{s} health check failed ({d}/{d})", .{ entry.name, check.probe_failures, PROBE_FAILURES_BEFORE_RESTART });
+                        }
+                    },
+                    .restart => {
+                        const reason = check.reason;
+                        log.warn("{s} issue: {s}", .{ entry.name, reason });
+                        health.markComponentError(entry.name, reason);
+
+                        entry.supervised.recordFailure();
+
+                        if (entry.supervised.shouldRestart()) {
+                            log.info("Restarting {s} (attempt {d})", .{ entry.name, entry.supervised.restart_count });
+                            state.markError("channels", reason);
+
+                            // Stop old thread
+                            self.stopPollingThread(entry);
+
+                            // Backoff
+                            std_compat.thread.sleep(entry.supervised.currentBackoffMs() * std.time.ns_per_ms);
+
+                            // Respawn
+                            if (self.runtime) |rt| {
+                                self.spawnPollingThread(entry, rt) catch |err| {
+                                    log.err("Failed to respawn {s} thread: {}", .{ entry.name, err });
+                                    continue;
+                                };
+                                entry.supervised.recordSuccess();
+                                state.markRunning("channels");
+                                health.markComponentOk(entry.name);
+                            }
+                        } else if (entry.supervised.state == .gave_up) {
+                            state.markError("channels", "gave up after max restarts");
+                            health.markComponentError(entry.name, "gave up after max restarts");
+                        }
+                    },
                 }
             }
 
@@ -506,6 +609,124 @@ test "ListenerType enum values distinct" {
     try std.testing.expect(@intFromEnum(ListenerType.polling) != @intFromEnum(ListenerType.gateway_loop));
     try std.testing.expect(@intFromEnum(ListenerType.gateway_loop) != @intFromEnum(ListenerType.webhook_only));
     try std.testing.expect(@intFromEnum(ListenerType.webhook_only) != @intFromEnum(ListenerType.not_implemented));
+}
+
+/// Stand-in for Channel.healthCheck(): fixed answer, counts calls.
+const FakeProbe = struct {
+    ok: bool,
+    calls: u32 = 0,
+
+    fn healthCheck(self: *FakeProbe) bool {
+        self.calls += 1;
+        return self.ok;
+    }
+};
+
+// A realistic epoch; the thread polled 5 s ago unless a test says otherwise.
+const test_now: i64 = 1_766_000_000;
+const test_alive: i64 = test_now - 5;
+
+test "evaluatePollingHealth single failed probe degrades without restart" {
+    var probe = FakeProbe{ .ok = false };
+    const check = evaluatePollingHealth(test_now, test_alive, null, 0, &probe);
+    try std.testing.expectEqual(PollingVerdict.degraded, check.verdict);
+    try std.testing.expect(check.probed);
+    try std.testing.expectEqual(@as(u32, 1), check.probe_failures);
+    try std.testing.expectEqual(@as(u32, 1), probe.calls);
+}
+
+test "evaluatePollingHealth restarts after consecutive failed probes" {
+    var probe = FakeProbe{ .ok = false };
+    var failures: u32 = 0;
+    var pass: u32 = 1;
+    while (pass < PROBE_FAILURES_BEFORE_RESTART) : (pass += 1) {
+        const check = evaluatePollingHealth(test_now, test_alive, null, failures, &probe);
+        try std.testing.expectEqual(PollingVerdict.degraded, check.verdict);
+        try std.testing.expectEqual(pass, check.probe_failures);
+        failures = check.probe_failures;
+    }
+    const check = evaluatePollingHealth(test_now, test_alive, null, failures, &probe);
+    try std.testing.expectEqual(PollingVerdict.restart, check.verdict);
+    try std.testing.expectEqual(@as(u32, 0), check.probe_failures);
+    try std.testing.expect(std.mem.indexOf(u8, check.reason, "health check failed") != null);
+    try std.testing.expectEqual(PROBE_FAILURES_BEFORE_RESTART, probe.calls);
+}
+
+test "evaluatePollingHealth successful probe resets the failure streak" {
+    var probe = FakeProbe{ .ok = true };
+    const check = evaluatePollingHealth(test_now, test_alive, null, PROBE_FAILURES_BEFORE_RESTART - 1, &probe);
+    try std.testing.expectEqual(PollingVerdict.healthy, check.verdict);
+    try std.testing.expect(check.probed);
+    try std.testing.expectEqual(@as(u32, 0), check.probe_failures);
+
+    // The next failure starts a new streak instead of reaching the threshold.
+    probe.ok = false;
+    const after = evaluatePollingHealth(test_now, test_alive, null, check.probe_failures, &probe);
+    try std.testing.expectEqual(PollingVerdict.degraded, after.verdict);
+    try std.testing.expectEqual(@as(u32, 1), after.probe_failures);
+}
+
+test "evaluatePollingHealth recent successful poll skips the probe" {
+    var probe = FakeProbe{ .ok = false };
+    const check = evaluatePollingHealth(
+        test_now,
+        test_alive,
+        test_now - RECENT_POLL_SUCCESS_SECS,
+        PROBE_FAILURES_BEFORE_RESTART - 1,
+        &probe,
+    );
+    try std.testing.expectEqual(PollingVerdict.healthy, check.verdict);
+    try std.testing.expect(!check.probed);
+    try std.testing.expectEqual(@as(u32, 0), probe.calls);
+    // A successful poll also resets the streak.
+    try std.testing.expectEqual(@as(u32, 0), check.probe_failures);
+}
+
+test "evaluatePollingHealth probes when the last successful poll is old or missing" {
+    const last_successful_polls = [_]?i64{
+        test_now - RECENT_POLL_SUCCESS_SECS - 1, // too old
+        0, // no successful poll yet
+        null, // loop does not record one
+        test_now + 30, // clock went backwards: not trusted
+    };
+    for (last_successful_polls) |lsp| {
+        var probe = FakeProbe{ .ok = true };
+        const check = evaluatePollingHealth(test_now, test_alive, lsp, 0, &probe);
+        try std.testing.expectEqual(PollingVerdict.healthy, check.verdict);
+        try std.testing.expect(check.probed);
+        try std.testing.expectEqual(@as(u32, 1), probe.calls);
+    }
+}
+
+test "evaluatePollingHealth stale thread restarts regardless of probe and polls" {
+    var probe = FakeProbe{ .ok = true };
+    const check = evaluatePollingHealth(
+        test_now,
+        test_now - STALE_THRESHOLD_SECS - 1,
+        test_now - 1,
+        0,
+        &probe,
+    );
+    try std.testing.expectEqual(PollingVerdict.restart, check.verdict);
+    try std.testing.expectEqualStrings("polling thread stale", check.reason);
+    try std.testing.expect(!check.probed);
+    try std.testing.expectEqual(@as(u32, 0), probe.calls);
+}
+
+test "pollingLastSuccessfulPoll is tracked for telegram and weixin only" {
+    var tg = channel_loop.TelegramLoopState.init();
+    tg.recordPoll(test_now, true);
+    try std.testing.expectEqual(@as(?i64, test_now), ChannelManager.pollingLastSuccessfulPoll(.{ .telegram = &tg }));
+
+    var wx = channel_loop.WeixinLoopState.init();
+    try std.testing.expectEqual(@as(?i64, 0), ChannelManager.pollingLastSuccessfulPoll(.{ .weixin = &wx }));
+
+    var sg = channel_loop.SignalLoopState.init();
+    try std.testing.expectEqual(@as(?i64, null), ChannelManager.pollingLastSuccessfulPoll(.{ .signal = &sg }));
+    var mx = channel_loop.MatrixLoopState.init();
+    try std.testing.expectEqual(@as(?i64, null), ChannelManager.pollingLastSuccessfulPoll(.{ .matrix = &mx }));
+    var max_state = channel_loop.MaxLoopState.init();
+    try std.testing.expectEqual(@as(?i64, null), ChannelManager.pollingLastSuccessfulPoll(.{ .max = &max_state }));
 }
 
 test "isPollingSourceDuplicate detects duplicate signal source" {

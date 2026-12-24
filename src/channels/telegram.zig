@@ -656,6 +656,11 @@ pub const TelegramChannel = struct {
     transcriber: ?voice.Transcriber = null,
     last_update_id: i64,
     proxy: ?[]const u8,
+    /// Set by pollUpdates: true only when the last getUpdates call got a
+    /// successful response (a `result` array, possibly empty). Error replies
+    /// such as `{"ok":false,...}` and transport failures leave it false. The
+    /// polling loop reads it to record proof that the API is reachable.
+    last_poll_api_ok: bool = false,
 
     bot_username: ?[]const u8 = null,
     bot_user_id: ?i64 = null,
@@ -2534,11 +2539,21 @@ pub const TelegramChannel = struct {
         return writer.buffered();
     }
 
+    /// The update list of a successful getUpdates reply, or null when the reply
+    /// is not one (`{"ok":false,...}`, a non-object, or no `result` array).
+    fn getUpdatesResultItems(value: std.json.Value) ?[]const std.json.Value {
+        if (value != .object) return null;
+        const result_val = value.object.get("result") orelse return null;
+        if (result_val != .array) return null;
+        return result_val.array.items;
+    }
+
     /// Poll for updates using long-polling (getUpdates) via curl.
     /// Returns a slice of ChannelMessages allocated on the given allocator.
     /// Voice and audio messages are automatically transcribed via Groq Whisper
     /// when a Groq API key is configured (config or GROQ_API_KEY env var).
     pub fn pollUpdates(self: *TelegramChannel, allocator: std.mem.Allocator) ![]root.ChannelMessage {
+        self.last_poll_api_ok = false;
         self.maybeSweepTempMediaFiles();
         self.cleanupExpiredInteractions();
 
@@ -2580,11 +2595,8 @@ pub const TelegramChannel = struct {
         // Parse JSON response to extract messages
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp_body, .{}) catch return &.{};
         defer parsed.deinit();
-        if (parsed.value != .object) return &.{};
-
-        const result_val = parsed.value.object.get("result") orelse return &.{};
-        if (result_val != .array) return &.{};
-        const result_array = result_val.array.items;
+        const result_array = getUpdatesResultItems(parsed.value) orelse return &.{};
+        self.last_poll_api_ok = true;
 
         var messages: std.ArrayListUnmanaged(root.ChannelMessage) = .empty;
         // Track media_group_id per message for post-loop merging
@@ -5137,6 +5149,29 @@ test "telegram buildGetUpdatesBody includes callback_query" {
     const body = try TelegramChannel.buildGetUpdatesBody(&buf, 10, 30);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"callback_query\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"message\"") != null);
+}
+
+test "telegram getUpdatesResultItems accepts only a result array" {
+    const allocator = std.testing.allocator;
+    const Case = struct { body: []const u8, items: ?usize };
+    const cases = [_]Case{
+        .{ .body = "{\"ok\":true,\"result\":[]}", .items = 0 },
+        .{ .body = "{\"ok\":true,\"result\":[{\"update_id\":1},{\"update_id\":2}]}", .items = 2 },
+        .{ .body = "{\"ok\":false,\"error_code\":401,\"description\":\"Unauthorized\"}", .items = null },
+        .{ .body = "{\"ok\":false,\"error_code\":409,\"description\":\"Conflict\"}", .items = null },
+        .{ .body = "{\"ok\":true,\"result\":{}}", .items = null },
+        .{ .body = "[]", .items = null },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, case.body, .{});
+        defer parsed.deinit();
+        const got = TelegramChannel.getUpdatesResultItems(parsed.value);
+        if (case.items) |n| {
+            try std.testing.expectEqual(n, got.?.len);
+        } else {
+            try std.testing.expect(got == null);
+        }
+    }
 }
 
 test "telegram isAuthorizedIdentity enforces group allowlist and ids" {

@@ -1243,8 +1243,14 @@ fn matrixRoomPeerId(reply_target: ?[]const u8) []const u8 {
 // ════════════════════════════════════════════════════════════════════════════
 
 pub const TelegramLoopState = struct {
-    /// Updated after each pollUpdates() — epoch seconds.
+    /// Updated after each pollUpdates(), failed ones included — epoch seconds.
+    /// Proves the thread is alive, not that the API is reachable.
     last_activity: Atomic(i64),
+    /// Epoch seconds of the last poll that got a successful API response
+    /// (an empty update list included); 0 until the first one. Failed polls
+    /// leave it alone, so the supervisor can trust a recent value as proof
+    /// that the API is reachable and skip its own probe.
+    last_successful_poll: Atomic(i64),
     /// Supervisor sets this to ask the polling thread to stop.
     stop_requested: Atomic(bool),
     /// Thread handle for join().
@@ -1253,8 +1259,16 @@ pub const TelegramLoopState = struct {
     pub fn init() TelegramLoopState {
         return .{
             .last_activity = Atomic(i64).init(std_compat.time.timestamp()),
+            .last_successful_poll = Atomic(i64).init(0),
             .stop_requested = Atomic(bool).init(false),
         };
+    }
+
+    /// Record a finished poll attempt at `now`; `api_ok` says whether the API
+    /// answered with a successful response.
+    pub fn recordPoll(self: *TelegramLoopState, now: i64, api_ok: bool) void {
+        self.last_activity.store(now, .release);
+        if (api_ok) self.last_successful_poll.store(now, .release);
     }
 };
 
@@ -1571,13 +1585,14 @@ pub fn runTelegramLoop(
     while (!loop_state.stop_requested.load(.acquire) and !daemon.isShutdownRequested()) {
         const messages = tg_ptr.pollUpdates(allocator) catch |err| {
             log.warn("Telegram poll error: {}", .{err});
-            loop_state.last_activity.store(std_compat.time.timestamp(), .release);
+            loop_state.recordPoll(std_compat.time.timestamp(), false);
             std_compat.thread.sleep(5 * std.time.ns_per_s);
             continue;
         };
 
-        // Update activity after each poll (even if no messages)
-        loop_state.last_activity.store(std_compat.time.timestamp(), .release);
+        // Update activity after each poll (even if no messages); count it as
+        // a successful poll only if Telegram answered with an update list.
+        loop_state.recordPoll(std_compat.time.timestamp(), tg_ptr.last_poll_api_ok);
 
         for (messages) |msg| {
             // Reply-to logic
@@ -1878,8 +1893,14 @@ pub const SignalLoopState = struct {
 // ════════════════════════════════════════════════════════════════════════════
 
 pub const WeixinLoopState = struct {
-    /// Updated after each pollMessages() — epoch seconds.
+    /// Updated after each pollMessages(), failed ones included — epoch seconds.
+    /// Proves the thread is alive, not that the API is reachable.
     last_activity: Atomic(i64),
+    /// Epoch seconds of the last poll that got a successful API response
+    /// (an empty update list included); 0 until the first one. Failed polls
+    /// leave it alone, so the supervisor can trust a recent value as proof
+    /// that the API is reachable and skip its own probe.
+    last_successful_poll: Atomic(i64),
     /// Supervisor sets this to ask the polling thread to stop.
     stop_requested: Atomic(bool),
     /// Thread handle for join().
@@ -1888,8 +1909,16 @@ pub const WeixinLoopState = struct {
     pub fn init() WeixinLoopState {
         return .{
             .last_activity = Atomic(i64).init(std_compat.time.timestamp()),
+            .last_successful_poll = Atomic(i64).init(0),
             .stop_requested = Atomic(bool).init(false),
         };
+    }
+
+    /// Record a finished poll attempt at `now`; `api_ok` says whether the API
+    /// answered with a successful response.
+    pub fn recordPoll(self: *WeixinLoopState, now: i64, api_ok: bool) void {
+        self.last_activity.store(now, .release);
+        if (api_ok) self.last_successful_poll.store(now, .release);
     }
 };
 
@@ -2044,12 +2073,14 @@ pub fn runWeixinLoop(
     while (!loop_state.stop_requested.load(.acquire) and !daemon.isShutdownRequested()) {
         const messages = wx_ptr.pollMessages(allocator) catch |err| {
             log.warn("Weixin poll error: {}", .{err});
-            loop_state.last_activity.store(std_compat.time.timestamp(), .release);
+            loop_state.recordPoll(std_compat.time.timestamp(), false);
             std_compat.thread.sleep(5 * std.time.ns_per_s);
             continue;
         };
 
-        loop_state.last_activity.store(std_compat.time.timestamp(), .release);
+        // pollMessages fails on transport errors and on non-zero ret/errcode,
+        // so a returned slice means the API answered successfully.
+        loop_state.recordPoll(std_compat.time.timestamp(), true);
 
         for (messages) |msg| {
             const reply_target = msg.reply_target orelse msg.sender;
@@ -2589,6 +2620,35 @@ test "TelegramLoopState last_activity update" {
     state.last_activity.store(std_compat.time.timestamp(), .release);
     const after = state.last_activity.load(.acquire);
     try std.testing.expect(after >= before);
+}
+
+test "TelegramLoopState recordPoll moves last_successful_poll only on api_ok" {
+    var state = TelegramLoopState.init();
+    try std.testing.expectEqual(@as(i64, 0), state.last_successful_poll.load(.acquire));
+
+    state.recordPoll(1_000, false);
+    try std.testing.expectEqual(@as(i64, 1_000), state.last_activity.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 0), state.last_successful_poll.load(.acquire));
+
+    state.recordPoll(1_030, true);
+    try std.testing.expectEqual(@as(i64, 1_030), state.last_activity.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 1_030), state.last_successful_poll.load(.acquire));
+
+    state.recordPoll(1_080, false);
+    try std.testing.expectEqual(@as(i64, 1_080), state.last_activity.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 1_030), state.last_successful_poll.load(.acquire));
+}
+
+test "WeixinLoopState recordPoll moves last_successful_poll only on api_ok" {
+    var state = WeixinLoopState.init();
+    try std.testing.expectEqual(@as(i64, 0), state.last_successful_poll.load(.acquire));
+
+    state.recordPoll(500, false);
+    try std.testing.expectEqual(@as(i64, 500), state.last_activity.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 0), state.last_successful_poll.load(.acquire));
+
+    state.recordPoll(540, true);
+    try std.testing.expectEqual(@as(i64, 540), state.last_successful_poll.load(.acquire));
 }
 
 test "polling subagent drain delivers only matching origin account" {
