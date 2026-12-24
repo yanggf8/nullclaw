@@ -809,9 +809,9 @@ fn channelSupervisorThread(
         return;
     };
 
-    if (started > 0) {
-        state.markRunning("channels");
-        health.markComponentOk("channels");
+    // Supervise when something runs or failed to start (it is retried even
+    // when nothing started); the loop sets "channels" from the entries.
+    if (mgr.shouldSupervise(started)) {
         mgr.supervisionLoop(state); // blocks until shutdown
     } else {
         health.markComponentOk("channels");

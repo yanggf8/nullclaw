@@ -4,6 +4,7 @@
 //! generic system that handles all configured channels.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const std_compat = @import("compat");
 const Allocator = std.mem.Allocator;
 const bus_mod = @import("bus.zig");
@@ -56,6 +57,11 @@ pub const Entry = struct {
     polling_state: ?PollingState = null,
     /// Polling channels: failed health probes in a row (see evaluatePollingHealth).
     probe_failures: u32 = 0,
+    /// Polling channels: set when a respawn failed and the thread is down; the
+    /// next respawn may be tried from this time on (epoch ms, see
+    /// evaluateRespawn). Null while the thread runs. Stays set after
+    /// supervision gave up, so the entry stays down.
+    respawn_at_ms: ?i64 = null,
 };
 
 pub const PollingState = channel_loop.PollingState;
@@ -130,6 +136,155 @@ pub fn evaluatePollingHealth(
         };
     }
     return .{ .verdict = .degraded, .probed = true, .probe_failures = failures, .reason = "health check failed" };
+}
+
+/// Health reason while a polling thread is down after a failed spawn.
+const POLLING_DOWN_REASON = "polling thread down: spawn failed";
+const GAVE_UP_REASON = "gave up after max restarts";
+const GATEWAY_FAILING_REASON = "gateway health check failed";
+
+pub const RespawnDecision = enum {
+    /// The backoff has passed: try to respawn the thread now.
+    retry_now,
+    /// The backoff has not passed yet: leave the thread down this pass.
+    wait,
+    /// Supervision gave up after max_restarts: never respawn again.
+    gave_up,
+};
+
+/// Decide one supervision pass for a polling channel whose thread is down
+/// after a failed respawn (`respawn_at_ms` from recordRespawnFailure).
+pub fn evaluateRespawn(now_ms: i64, respawn_at_ms: i64, supervised: *const dispatch.SupervisedChannel) RespawnDecision {
+    if (supervised.state == .gave_up) return .gave_up;
+    if (now_ms < respawn_at_ms) return .wait;
+    return .retry_now;
+}
+
+/// Count a failed respawn against max_restarts and grow the backoff. Returns
+/// when the next respawn may be tried, or null once supervision gave up.
+pub fn recordRespawnFailure(supervised: *dispatch.SupervisedChannel, now_ms: i64) ?i64 {
+    supervised.recordFailure();
+    if (supervised.state == .gave_up) return null;
+    return now_ms +| std.math.lossyCast(i64, supervised.currentBackoffMs());
+}
+
+/// Record a failed spawn of a polling thread, at startup or on a respawn:
+/// the entry is down, its next spawn is scheduled with the supervisor's
+/// backoff from `now_ms`, the moment the spawn failed (or supervision gives
+/// up), and its health says so.
+fn markPollingSpawnFailed(entry: *Entry, now_ms: i64, err: anyerror) void {
+    if (recordRespawnFailure(&entry.supervised, now_ms)) |at| {
+        entry.respawn_at_ms = at;
+        log.warn("Failed to spawn {s} thread: {}; retrying in {d} ms (restart {d}/{d})", .{
+            entry.name,
+            err,
+            at - now_ms,
+            entry.supervised.restart_count,
+            entry.supervised.max_restarts,
+        });
+        health.markComponentError(entry.name, POLLING_DOWN_REASON);
+    } else {
+        entry.respawn_at_ms = now_ms;
+        // Test runs drive this path on purpose; a logged error fails them.
+        if (!builtin.is_test) log.err("Failed to spawn {s} thread: {}; gave up after {d} restarts", .{
+            entry.name,
+            err,
+            entry.supervised.restart_count,
+        });
+        health.markComponentError(entry.name, GAVE_UP_REASON);
+    }
+}
+
+/// Start a polling entry's thread at startup. A failed spawn leaves the entry
+/// down for supervision to retry, like a failed respawn. Returns whether the
+/// thread started.
+fn startPollingEntry(entry: *Entry, spawner: anytype) bool {
+    spawner.spawn(entry) catch |err| {
+        markPollingSpawnFailed(entry, spawner.nowMs(), err);
+        return false;
+    };
+    entry.supervised.recordSuccess();
+    return true;
+}
+
+/// Try to respawn a polling channel's thread. On failure the entry stays down
+/// with the next attempt scheduled (or supervision gives up); on success it
+/// returns to normal supervision. The backoff counts from when the spawn
+/// failed (`spawner.nowMs()`), not from when the pass began: earlier entries
+/// and the old thread's join may have taken long.
+fn respawnPollingThread(entry: *Entry, spawner: anytype) void {
+    spawner.spawn(entry) catch |err| {
+        markPollingSpawnFailed(entry, spawner.nowMs(), err);
+        return;
+    };
+    entry.respawn_at_ms = null;
+    entry.probe_failures = 0;
+    entry.supervised.recordSuccess();
+    health.markComponentOk(entry.name);
+}
+
+/// Why the "channels" component is down after a supervision pass, or null
+/// when it is up: a polling entry that gave up or is down after a failed
+/// respawn, or a gateway-loop entry that gave up or is failing its health
+/// check. The worst state wins.
+pub fn channelsDownReason(entries: []const Entry) ?[]const u8 {
+    var polling_down = false;
+    var gateway_failing = false;
+    for (entries) |entry| {
+        switch (entry.listener_type) {
+            .polling => {
+                if (entry.supervised.state == .gave_up) return GAVE_UP_REASON;
+                if (entry.respawn_at_ms != null) polling_down = true;
+            },
+            .gateway_loop => {
+                if (entry.supervised.state == .gave_up) return GAVE_UP_REASON;
+                if (entry.supervised.state == .restarting) gateway_failing = true;
+            },
+            .webhook_only, .send_only, .not_implemented => {},
+        }
+    }
+    if (polling_down) return POLLING_DOWN_REASON;
+    if (gateway_failing) return GATEWAY_FAILING_REASON;
+    return null;
+}
+
+/// Set the "channels" status (daemon state and health) from all entries at
+/// the end of a supervision pass, so one entry's healthy pass cannot hide
+/// another entry's outage. The daemon state's error is set only when it
+/// changes, so a lasting outage does not bump its restart count every pass.
+fn updateChannelsStatus(state: *daemon.DaemonState, entries: []const Entry) void {
+    if (channelsDownReason(entries)) |reason| {
+        if (!channelsMarkedDown(state, reason)) state.markError("channels", reason);
+        health.markComponentError("channels", reason);
+    } else {
+        state.markRunning("channels");
+        health.markComponentOk("channels");
+    }
+}
+
+fn channelsMarkedDown(state: *const daemon.DaemonState, reason: []const u8) bool {
+    for (state.components[0..state.component_count]) |comp_opt| {
+        const comp = comp_opt orelse continue;
+        if (!std.mem.eql(u8, comp.name, "channels")) continue;
+        const last_error = comp.last_error orelse return false;
+        return !comp.running and std.mem.eql(u8, last_error, reason);
+    }
+    return false;
+}
+
+/// One supervision pass for a polling channel whose thread is down after a
+/// failed respawn: retry once the backoff has passed, else keep its health
+/// marked as down. Never sleeps. "channels" is set by updateChannelsStatus.
+fn superviseDownPollingEntry(entry: *Entry, now_ms: i64, spawner: anytype) void {
+    const respawn_at_ms = entry.respawn_at_ms orelse return;
+    switch (evaluateRespawn(now_ms, respawn_at_ms, &entry.supervised)) {
+        .gave_up => health.markComponentError(entry.name, GAVE_UP_REASON),
+        .wait => health.markComponentError(entry.name, POLLING_DOWN_REASON),
+        .retry_now => {
+            log.info("Respawning {s} thread (restart {d}/{d})", .{ entry.name, entry.supervised.restart_count, entry.supervised.max_restarts });
+            respawnPollingThread(entry, spawner);
+        },
+    }
 }
 
 pub const ChannelManager = struct {
@@ -214,10 +369,47 @@ pub const ChannelManager = struct {
         entry.thread = spawned.thread;
     }
 
+    /// Spawns polling threads for startPollingEntry / respawnPollingThread,
+    /// and reads the clock when a spawn fails.
+    const PollingSpawner = struct {
+        manager: *ChannelManager,
+
+        fn spawn(self: PollingSpawner, entry: *Entry) !void {
+            const rt = self.manager.runtime orelse return error.NoRuntime;
+            try self.manager.spawnPollingThread(entry, rt);
+        }
+
+        fn nowMs(_: PollingSpawner) i64 {
+            return std_compat.time.milliTimestamp();
+        }
+    };
+
+    /// Whether a polling entry claims its polling source: its thread runs,
+    /// or it is down after a failed spawn and will retry. A down entry keeps
+    /// its claim, so a second entry for the same source is never started
+    /// beside it (two Telegram pollers on one token get 409 Conflict).
+    fn claimsPollingSource(entry: Entry) bool {
+        return entry.polling_state != null or entry.supervised.state == .running or entry.respawn_at_ms != null;
+    }
+
+    /// startAll: whether an earlier entry already claims the polling source
+    /// of entries[current_index].
     fn isPollingSourceDuplicate(
         allocator: Allocator,
         entries: []const Entry,
         current_index: usize,
+        polling_desc: *const channel_adapters.PollingDescriptor,
+    ) bool {
+        return pollingSourceClaimedByOther(allocator, entries, current_index, entries[0..current_index], polling_desc);
+    }
+
+    /// Whether any entry in `others` other than entries[current_index]
+    /// claims the polling source of entries[current_index].
+    fn pollingSourceClaimedByOther(
+        allocator: Allocator,
+        entries: []const Entry,
+        current_index: usize,
+        others: []const Entry,
         polling_desc: *const channel_adapters.PollingDescriptor,
     ) bool {
         const source_key_fn = polling_desc.source_key orelse return false;
@@ -228,19 +420,33 @@ pub const ChannelManager = struct {
         const current_source = source_key_fn(allocator, current.channel) orelse return false;
         defer allocator.free(current_source);
 
-        var i: usize = 0;
-        while (i < current_index) : (i += 1) {
-            const prev = entries[i];
-            if (!std.mem.eql(u8, prev.adapter_key, polling_desc.channel_name)) continue;
-            if (prev.listener_type != .polling) continue;
-            if (prev.supervised.state != .running) continue;
+        for (others, 0..) |other, i| {
+            if (i == current_index) continue;
+            if (!std.mem.eql(u8, other.adapter_key, polling_desc.channel_name)) continue;
+            if (other.listener_type != .polling) continue;
+            if (!claimsPollingSource(other)) continue;
 
-            const prev_source = source_key_fn(allocator, prev.channel) orelse continue;
-            const duplicate = std.mem.eql(u8, prev_source, current_source);
-            allocator.free(prev_source);
+            const other_source = source_key_fn(allocator, other.channel) orelse continue;
+            const duplicate = std.mem.eql(u8, other_source, current_source);
+            allocator.free(other_source);
             if (duplicate) return true;
         }
         return false;
+    }
+
+    /// A down polling entry about to retry stands down when another entry
+    /// already claims its source: it returns to the state of a duplicate
+    /// skipped at startup (idle, no retry, not counted as down), because the
+    /// source is being polled and a second poller would fight the first.
+    /// Returns whether it stood down.
+    fn yieldClaimedPollingSource(self: *ChannelManager, index: usize) bool {
+        const entry = &self.entries.items[index];
+        const polling_desc = channel_adapters.findPollingDescriptor(entry.adapter_key) orelse return false;
+        if (!pollingSourceClaimedByOther(self.allocator, self.entries.items, index, self.entries.items, polling_desc)) return false;
+        log.warn("{s} account_id={s}: another entry polls the same source; not respawning this one", .{ entry.name, entry.account_id });
+        entry.respawn_at_ms = null;
+        entry.supervised = dispatch.spawnSupervisedChannel(entry.channel, entry.supervised.max_restarts);
+        return true;
     }
 
     fn stopPollingThread(self: *ChannelManager, entry: *Entry) void {
@@ -397,12 +603,8 @@ pub const ChannelManager = struct {
                         }
                     }
 
-                    self.spawnPollingThread(entry, self.runtime.?) catch |err| {
-                        log.err("Failed to spawn {s} thread: {}", .{ entry.name, err });
-                        continue;
-                    };
-
-                    entry.supervised.recordSuccess();
+                    // A failed spawn leaves the entry down; supervision retries it.
+                    if (!startPollingEntry(entry, PollingSpawner{ .manager = self })) continue;
                     started += 1;
                     log.info("{s} polling thread started", .{entry.name});
                 },
@@ -414,7 +616,11 @@ pub const ChannelManager = struct {
                     // Gateway-loop channels (Discord, Mattermost, Slack, IRC, QQ, OneBot)
                     // manage their own connection/read loops.
                     entry.channel.start() catch |err| {
+                        // Counted as a failure: supervision retries it (its
+                        // health check fails) and "channels" shows it.
                         log.warn("Failed to start {s} gateway: {}", .{ entry.name, err });
+                        entry.supervised.recordFailure();
+                        health.markComponentError(entry.name, "gateway start failed");
                         continue;
                     };
                     started += 1;
@@ -461,121 +667,153 @@ pub const ChannelManager = struct {
         }
     }
 
+    /// Whether an entry failed to start and waits for supervision to retry
+    /// it (a polling spawn or gateway start that failed). Entries skipped on
+    /// purpose (duplicate polling source, no runtime, not implemented) do not
+    /// count: their supervised state stays idle and respawn_at_ms null.
+    pub fn hasFailedStarts(self: *const ChannelManager) bool {
+        for (self.entries.items) |entry| {
+            switch (entry.listener_type) {
+                .polling => if (entry.respawn_at_ms != null) return true,
+                .gateway_loop => if (entry.supervised.state == .restarting or entry.supervised.state == .gave_up) return true,
+                .webhook_only, .send_only, .not_implemented => {},
+            }
+        }
+        return false;
+    }
+
+    /// Whether the daemon must run supervisionLoop after startAll returned
+    /// `started`: something runs, or something failed to start and must be
+    /// retried (even when nothing started).
+    pub fn shouldSupervise(self: *const ChannelManager, started: usize) bool {
+        return started > 0 or self.hasFailedStarts();
+    }
+
+    /// Waits out restart backoffs in supervisePass.
+    const BackoffSleeper = struct {
+        fn sleepMs(_: BackoffSleeper, ms: u64) void {
+            std_compat.thread.sleep(ms * std.time.ns_per_ms);
+        }
+    };
+
     /// Monitoring loop: check health, restart failed channels with backoff.
-    /// Blocks until shutdown.
+    /// Blocks until shutdown. Sets "channels" from the entries right away, then
+    /// after every pass.
     pub fn supervisionLoop(self: *ChannelManager, state: *daemon.DaemonState) void {
         const WATCH_INTERVAL_SECS: u64 = 10;
 
+        updateChannelsStatus(state, self.entries.items);
         while (!daemon.isShutdownRequested()) {
             std_compat.thread.sleep(WATCH_INTERVAL_SECS * std.time.ns_per_s);
             if (daemon.isShutdownRequested()) break;
+            self.supervisePass(state, PollingSpawner{ .manager = self }, BackoffSleeper{});
+        }
+    }
 
-            for (self.entries.items) |*entry| {
-                // Gateway-loop channels: health check + restart on failure
-                if (entry.listener_type == .gateway_loop) {
-                    const probe_ok = entry.channel.healthCheck();
-                    if (probe_ok) {
-                        health.markComponentOk(entry.name);
-                        if (entry.supervised.state != .running) entry.supervised.recordSuccess();
-                    } else {
-                        log.warn("{s} gateway health check failed", .{entry.name});
-                        health.markComponentError(entry.name, "gateway health check failed");
-                        entry.supervised.recordFailure();
-
-                        if (entry.supervised.shouldRestart()) {
-                            log.info("Restarting {s} gateway (attempt {d})", .{ entry.name, entry.supervised.restart_count });
-                            state.markError("channels", "gateway health check failed");
-                            entry.channel.stop();
-                            std_compat.thread.sleep(entry.supervised.currentBackoffMs() * std.time.ns_per_ms);
-                            entry.channel.start() catch |err| {
-                                log.err("Failed to restart {s} gateway: {}", .{ entry.name, err });
-                                continue;
-                            };
-                            entry.supervised.recordSuccess();
-                            state.markRunning("channels");
-                            health.markComponentOk(entry.name);
-                        } else if (entry.supervised.state == .gave_up) {
-                            state.markError("channels", "gave up after max restarts");
-                            health.markComponentError(entry.name, "gave up after max restarts");
-                        }
-                    }
-                    continue;
-                }
-
-                if (entry.listener_type != .polling) continue;
-
-                const polling_state = entry.polling_state orelse continue;
-                const prev_probe_failures = entry.probe_failures;
-                const check = evaluatePollingHealth(
-                    std_compat.time.timestamp(),
-                    pollingLastActivity(polling_state),
-                    pollingLastSuccessfulPoll(polling_state),
-                    prev_probe_failures,
-                    entry.channel,
-                );
-                entry.probe_failures = check.probe_failures;
-
-                switch (check.verdict) {
-                    .healthy => {
-                        if (prev_probe_failures > 0) {
-                            log.info("{s} healthy again after {d} failed health check(s)", .{ entry.name, prev_probe_failures });
-                        }
-                        health.markComponentOk(entry.name);
-                        state.markRunning("channels");
-                        if (entry.supervised.state != .running) entry.supervised.recordSuccess();
-                    },
-                    .degraded => {
-                        // Below the restart threshold: the poll loop may still be
-                        // working, so leave the health status alone and warn once
-                        // per streak.
-                        if (check.probe_failures == 1) {
-                            log.warn("{s} health check failed; restarting if it fails {d} times in a row", .{ entry.name, PROBE_FAILURES_BEFORE_RESTART });
-                        } else {
-                            log.debug("{s} health check failed ({d}/{d})", .{ entry.name, check.probe_failures, PROBE_FAILURES_BEFORE_RESTART });
-                        }
-                    },
-                    .restart => {
-                        const reason = check.reason;
-                        log.warn("{s} issue: {s}", .{ entry.name, reason });
-                        health.markComponentError(entry.name, reason);
-
-                        entry.supervised.recordFailure();
-
-                        if (entry.supervised.shouldRestart()) {
-                            log.info("Restarting {s} (attempt {d})", .{ entry.name, entry.supervised.restart_count });
-                            state.markError("channels", reason);
-
-                            // Stop old thread
-                            self.stopPollingThread(entry);
-
-                            // Backoff
-                            std_compat.thread.sleep(entry.supervised.currentBackoffMs() * std.time.ns_per_ms);
-
-                            // Respawn
-                            if (self.runtime) |rt| {
-                                self.spawnPollingThread(entry, rt) catch |err| {
-                                    log.err("Failed to respawn {s} thread: {}", .{ entry.name, err });
-                                    continue;
-                                };
-                                entry.supervised.recordSuccess();
-                                state.markRunning("channels");
-                                health.markComponentOk(entry.name);
-                            }
-                        } else if (entry.supervised.state == .gave_up) {
-                            state.markError("channels", "gave up after max restarts");
-                            health.markComponentError(entry.name, "gave up after max restarts");
-                        }
-                    },
-                }
+    /// One supervision pass over every entry. Entries only mark their own
+    /// health component; "channels" (daemon state and health) is written only
+    /// by updateChannelsStatus at the end, from all entries. `spawner`
+    /// (re)spawns polling threads and reads the clock (`nowMs`);
+    /// `sleeper.sleepMs` waits out restart backoffs.
+    fn supervisePass(self: *ChannelManager, state: *daemon.DaemonState, spawner: anytype, sleeper: anytype) void {
+        for (self.entries.items, 0..) |*entry, index| {
+            switch (entry.listener_type) {
+                .gateway_loop => superviseGatewayEntry(entry, sleeper),
+                .polling => self.supervisePollingEntry(index, spawner, sleeper),
+                .webhook_only, .send_only, .not_implemented => {},
             }
+        }
+        updateChannelsStatus(state, self.entries.items);
+    }
 
-            // If no polling channels, just mark healthy
-            const has_polling = for (self.entries.items) |entry| {
-                if (entry.listener_type == .polling) break true;
-            } else false;
-            if (!has_polling) {
-                health.markComponentOk("channels");
-            }
+    /// Gateway-loop channels: health check, restart on failure.
+    fn superviseGatewayEntry(entry: *Entry, sleeper: anytype) void {
+        if (entry.channel.healthCheck()) {
+            health.markComponentOk(entry.name);
+            if (entry.supervised.state != .running) entry.supervised.recordSuccess();
+            return;
+        }
+
+        log.warn("{s} gateway health check failed", .{entry.name});
+        health.markComponentError(entry.name, GATEWAY_FAILING_REASON);
+        entry.supervised.recordFailure();
+
+        if (entry.supervised.shouldRestart()) {
+            log.info("Restarting {s} gateway (attempt {d})", .{ entry.name, entry.supervised.restart_count });
+            entry.channel.stop();
+            sleeper.sleepMs(entry.supervised.currentBackoffMs());
+            entry.channel.start() catch |err| {
+                log.err("Failed to restart {s} gateway: {}", .{ entry.name, err });
+                return;
+            };
+            entry.supervised.recordSuccess();
+            health.markComponentOk(entry.name);
+        } else if (entry.supervised.state == .gave_up) {
+            health.markComponentError(entry.name, GAVE_UP_REASON);
+        }
+    }
+
+    fn supervisePollingEntry(self: *ChannelManager, index: usize, spawner: anytype, sleeper: anytype) void {
+        const entry = &self.entries.items[index];
+        // Read the clock per entry, not once per pass: earlier entries'
+        // probes, joins and backoffs take time, and a successful poll newer
+        // than a pass-start time would look like a negative age and be probed.
+        const now_ms = spawner.nowMs();
+        if (entry.respawn_at_ms) |respawn_at_ms| {
+            // Re-check the source claim before a retry spawns a second poller.
+            if (evaluateRespawn(now_ms, respawn_at_ms, &entry.supervised) == .retry_now and
+                self.yieldClaimedPollingSource(index)) return;
+            superviseDownPollingEntry(entry, now_ms, spawner);
+            return;
+        }
+
+        const polling_state = entry.polling_state orelse return;
+        const prev_probe_failures = entry.probe_failures;
+        const check = evaluatePollingHealth(
+            @divFloor(now_ms, std.time.ms_per_s),
+            pollingLastActivity(polling_state),
+            pollingLastSuccessfulPoll(polling_state),
+            prev_probe_failures,
+            entry.channel,
+        );
+        entry.probe_failures = check.probe_failures;
+
+        switch (check.verdict) {
+            .healthy => {
+                if (prev_probe_failures > 0) {
+                    log.info("{s} healthy again after {d} failed health check(s)", .{ entry.name, prev_probe_failures });
+                }
+                health.markComponentOk(entry.name);
+                if (entry.supervised.state != .running) entry.supervised.recordSuccess();
+            },
+            .degraded => {
+                // Below the restart threshold: the poll loop may still be
+                // working, so leave the health status alone and warn once
+                // per streak.
+                if (check.probe_failures == 1) {
+                    log.warn("{s} health check failed; restarting if it fails {d} times in a row", .{ entry.name, PROBE_FAILURES_BEFORE_RESTART });
+                } else {
+                    log.debug("{s} health check failed ({d}/{d})", .{ entry.name, check.probe_failures, PROBE_FAILURES_BEFORE_RESTART });
+                }
+            },
+            .restart => {
+                const reason = check.reason;
+                log.warn("{s} issue: {s}", .{ entry.name, reason });
+                health.markComponentError(entry.name, reason);
+
+                entry.supervised.recordFailure();
+
+                if (entry.supervised.shouldRestart()) {
+                    log.info("Restarting {s} (attempt {d})", .{ entry.name, entry.supervised.restart_count });
+                    self.stopPollingThread(entry);
+                    sleeper.sleepMs(entry.supervised.currentBackoffMs());
+                    // A failure leaves the entry down and later passes retry
+                    // it (superviseDownPollingEntry).
+                    respawnPollingThread(entry, spawner);
+                } else if (entry.supervised.state == .gave_up) {
+                    health.markComponentError(entry.name, GAVE_UP_REASON);
+                }
+            },
         }
     }
 
@@ -711,6 +949,521 @@ test "evaluatePollingHealth stale thread restarts regardless of probe and polls"
     try std.testing.expectEqualStrings("polling thread stale", check.reason);
     try std.testing.expect(!check.probed);
     try std.testing.expectEqual(@as(u32, 0), probe.calls);
+}
+
+/// Stand-in for ChannelManager.PollingSpawner: fails while `fail` is set,
+/// counts calls.
+const FakeSpawner = struct {
+    fail: bool,
+    calls: u32 = 0,
+    /// When set, each call records whether this daemon state's "channels"
+    /// component (index 0) read running at that moment of the pass.
+    watch: ?*const daemon.DaemonState = null,
+    saw_channels_running: ?bool = null,
+    /// What nowMs() reads.
+    clock_ms: i64 = test_now_ms,
+    /// How long each spawn call takes on that clock (a slow spawn).
+    spawn_takes_ms: i64 = 0,
+
+    fn spawn(self: *FakeSpawner, entry: *Entry) !void {
+        _ = entry;
+        self.calls += 1;
+        self.clock_ms += self.spawn_takes_ms;
+        if (self.watch) |ds| self.saw_channels_running = ds.components[0].?.running;
+        if (self.fail) return error.SpawnFailed;
+    }
+
+    fn nowMs(self: *FakeSpawner) i64 {
+        return self.clock_ms;
+    }
+};
+
+/// Stand-in for ChannelManager.BackoffSleeper: adds up instead of sleeping.
+const FakeSleeper = struct {
+    slept_ms: u64 = 0,
+    /// When set, sleeping moves this spawner's clock forward.
+    clock: ?*FakeSpawner = null,
+
+    fn sleepMs(self: *FakeSleeper, ms: u64) void {
+        self.slept_ms += ms;
+        if (self.clock) |spawner| spawner.clock_ms += @intCast(ms);
+    }
+};
+
+/// A gateway-loop channel with a settable health check that counts starts.
+const FakeGatewayChannel = struct {
+    healthy: bool = false,
+    starts: u32 = 0,
+    checks: u32 = 0,
+
+    const vtable = Channel.VTable{
+        .start = start,
+        .stop = stop,
+        .send = send,
+        .name = name,
+        .healthCheck = healthCheck,
+    };
+
+    fn channel(self: *FakeGatewayChannel) Channel {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+    fn start(ptr: *anyopaque) anyerror!void {
+        const self: *FakeGatewayChannel = @ptrCast(@alignCast(ptr));
+        self.starts += 1;
+    }
+    fn stop(_: *anyopaque) void {}
+    fn send(_: *anyopaque, _: []const u8, _: []const u8, _: []const []const u8) anyerror!void {}
+    fn name(_: *anyopaque) []const u8 {
+        return "fake-gateway";
+    }
+    fn healthCheck(ptr: *anyopaque) bool {
+        const self: *FakeGatewayChannel = @ptrCast(@alignCast(ptr));
+        self.checks += 1;
+        return self.healthy;
+    }
+};
+
+fn testGatewayEntry(gw: *FakeGatewayChannel, entry_name: []const u8) Entry {
+    return .{
+        .name = entry_name,
+        .adapter_key = "discord",
+        .channel = gw.channel(),
+        .listener_type = .gateway_loop,
+        .supervised = dispatch.spawnSupervisedChannel(gw.channel(), 5),
+    };
+}
+
+/// An idle polling entry, as collectConfiguredChannels leaves it.
+fn testIdlePollingEntry(sig: *@import("channels/signal.zig").SignalChannel, entry_name: []const u8) Entry {
+    return .{
+        .name = entry_name,
+        .adapter_key = "signal",
+        .channel = sig.channel(),
+        .listener_type = .polling,
+        .supervised = dispatch.spawnSupervisedChannel(sig.channel(), 5),
+    };
+}
+
+const test_manager_config = Config{
+    .workspace_dir = "/tmp",
+    .config_path = "/tmp/config.json",
+    .allocator = std.testing.allocator,
+};
+
+const test_now_ms: i64 = test_now * std.time.ms_per_s;
+
+/// A running polling entry whose restart was just decided (the supervisor
+/// calls recordFailure before it respawns), as in supervisionLoop.
+fn testRestartingEntry(sig: *@import("channels/signal.zig").SignalChannel, name: []const u8) Entry {
+    var supervised = dispatch.spawnSupervisedChannel(sig.channel(), 5);
+    supervised.recordSuccess();
+    supervised.recordFailure();
+    return .{
+        .name = name,
+        .adapter_key = "signal",
+        .channel = sig.channel(),
+        .listener_type = .polling,
+        .supervised = supervised,
+    };
+}
+
+fn testSignalChannel() @import("channels/signal.zig").SignalChannel {
+    return @import("channels/signal.zig").SignalChannel.init(
+        std.testing.allocator,
+        "http://127.0.0.1:8080",
+        "+15550001111",
+        &.{},
+        &.{},
+        false,
+        false,
+    );
+}
+
+fn testDaemonState() daemon.DaemonState {
+    var ds = daemon.DaemonState{};
+    ds.addComponent("channels");
+    return ds;
+}
+
+fn expectComponentError(name: []const u8, reason: []const u8) !void {
+    const h = health.getComponentHealth(name) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("error", h.status);
+    try std.testing.expectEqualStrings(reason, h.last_error orelse "");
+}
+
+test "evaluateRespawn waits for the backoff and respects gave_up" {
+    var sig = testSignalChannel();
+    var supervised = dispatch.spawnSupervisedChannel(sig.channel(), 5);
+    supervised.recordFailure();
+    try std.testing.expectEqual(RespawnDecision.wait, evaluateRespawn(test_now_ms - 1, test_now_ms, &supervised));
+    try std.testing.expectEqual(RespawnDecision.retry_now, evaluateRespawn(test_now_ms, test_now_ms, &supervised));
+    try std.testing.expectEqual(RespawnDecision.retry_now, evaluateRespawn(test_now_ms + 1, test_now_ms, &supervised));
+    supervised.state = .gave_up;
+    try std.testing.expectEqual(RespawnDecision.gave_up, evaluateRespawn(test_now_ms + 1, test_now_ms, &supervised));
+}
+
+test "failed respawn leaves the polling entry down and a later pass retries it" {
+    var sig = testSignalChannel();
+    var entry = testRestartingEntry(&sig, "test-respawn-retry");
+    var ds = testDaemonState();
+    var spawner = FakeSpawner{ .fail = true };
+
+    respawnPollingThread(&entry, &spawner);
+    try std.testing.expectEqual(@as(u32, 1), spawner.calls);
+    const respawn_at = entry.respawn_at_ms orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(test_now_ms + @as(i64, @intCast(entry.supervised.currentBackoffMs())), respawn_at);
+    try std.testing.expect(respawn_at > test_now_ms);
+    try expectComponentError("test-respawn-retry", POLLING_DOWN_REASON);
+    updateChannelsStatus(&ds, &.{entry});
+    try std.testing.expect(!ds.components[0].?.running);
+
+    // Before the backoff has passed: no attempt, still reported down.
+    superviseDownPollingEntry(&entry, respawn_at - 1, &spawner);
+    try std.testing.expectEqual(@as(u32, 1), spawner.calls);
+    try expectComponentError("test-respawn-retry", POLLING_DOWN_REASON);
+
+    // Once it has passed: retried.
+    superviseDownPollingEntry(&entry, respawn_at, &spawner);
+    try std.testing.expectEqual(@as(u32, 2), spawner.calls);
+    try std.testing.expect(entry.respawn_at_ms != null);
+}
+
+test "repeated respawn failures grow the backoff and give up after max_restarts" {
+    var sig = testSignalChannel();
+    var entry = testRestartingEntry(&sig, "test-respawn-give-up");
+    var ds = testDaemonState();
+    var spawner = FakeSpawner{ .fail = true };
+
+    var now = test_now_ms;
+    respawnPollingThread(&entry, &spawner);
+    var prev_delay = (entry.respawn_at_ms orelse return error.TestUnexpectedResult) - now;
+    var passes: u32 = 0;
+    while (entry.supervised.state != .gave_up) : (passes += 1) {
+        if (passes > entry.supervised.max_restarts) return error.TestUnexpectedResult;
+        try expectComponentError("test-respawn-give-up", POLLING_DOWN_REASON);
+        now = entry.respawn_at_ms orelse return error.TestUnexpectedResult;
+        spawner.clock_ms = now;
+        superviseDownPollingEntry(&entry, now, &spawner);
+        if (entry.supervised.state == .gave_up) break;
+        const delay = (entry.respawn_at_ms orelse return error.TestUnexpectedResult) - now;
+        try std.testing.expect(delay > prev_delay);
+        prev_delay = delay;
+    }
+
+    // The restart decision counts once, each failed respawn once more.
+    try std.testing.expectEqual(entry.supervised.max_restarts, entry.supervised.restart_count);
+    try std.testing.expectEqual(entry.supervised.max_restarts - 1, spawner.calls);
+    try expectComponentError("test-respawn-give-up", GAVE_UP_REASON);
+    updateChannelsStatus(&ds, &.{entry});
+    try std.testing.expectEqualStrings(GAVE_UP_REASON, ds.components[0].?.last_error.?);
+    try std.testing.expect(!ds.components[0].?.running);
+
+    // Given up: no further attempts, however long we wait; still down.
+    superviseDownPollingEntry(&entry, now + std.time.ms_per_hour, &spawner);
+    try std.testing.expectEqual(entry.supervised.max_restarts - 1, spawner.calls);
+    try std.testing.expect(entry.respawn_at_ms != null);
+    try expectComponentError("test-respawn-give-up", GAVE_UP_REASON);
+}
+
+test "successful respawn after a failed one returns to normal supervision" {
+    var sig = testSignalChannel();
+    var entry = testRestartingEntry(&sig, "test-respawn-recover");
+    var ds = testDaemonState();
+    var spawner = FakeSpawner{ .fail = true };
+
+    respawnPollingThread(&entry, &spawner);
+    try expectComponentError("test-respawn-recover", POLLING_DOWN_REASON);
+
+    spawner.fail = false;
+    superviseDownPollingEntry(&entry, entry.respawn_at_ms orelse return error.TestUnexpectedResult, &spawner);
+    try std.testing.expectEqual(@as(u32, 2), spawner.calls);
+    try std.testing.expect(entry.respawn_at_ms == null);
+    try std.testing.expectEqual(dispatch.SupervisedChannel.State.running, entry.supervised.state);
+    try std.testing.expectEqual(@as(u32, 0), entry.supervised.restart_count);
+    try std.testing.expectEqualStrings("ok", health.getComponentHealth("test-respawn-recover").?.status);
+    updateChannelsStatus(&ds, &.{entry});
+    try std.testing.expect(ds.components[0].?.running);
+
+    // Back up: the down-entry pass leaves it alone.
+    superviseDownPollingEntry(&entry, test_now_ms + std.time.ms_per_hour, &spawner);
+    try std.testing.expectEqual(@as(u32, 2), spawner.calls);
+}
+
+test "channelsDownReason reports the worst entry state" {
+    var sig = testSignalChannel();
+    var up = testRestartingEntry(&sig, "test-agg-up");
+    up.supervised.recordSuccess();
+    var down = testRestartingEntry(&sig, "test-agg-down");
+    down.respawn_at_ms = test_now_ms;
+    var gave_up = testRestartingEntry(&sig, "test-agg-gave-up");
+    gave_up.respawn_at_ms = test_now_ms;
+    gave_up.supervised.state = .gave_up;
+    var gateway = testRestartingEntry(&sig, "test-agg-gateway");
+    gateway.listener_type = .gateway_loop;
+
+    try std.testing.expectEqual(@as(?[]const u8, null), channelsDownReason(&.{up}));
+    try std.testing.expectEqualStrings(POLLING_DOWN_REASON, channelsDownReason(&.{ up, down }).?);
+    try std.testing.expectEqualStrings(GAVE_UP_REASON, channelsDownReason(&.{ down, gave_up, up }).?);
+    // A gateway entry failing its health check (recordFailure → restarting).
+    try std.testing.expectEqualStrings(GATEWAY_FAILING_REASON, channelsDownReason(&.{ up, gateway }).?);
+    gateway.supervised.recordSuccess();
+    try std.testing.expectEqual(@as(?[]const u8, null), channelsDownReason(&.{ up, gateway }));
+}
+
+test "channels stays error while one polling entry gave up and another is healthy" {
+    var sig = testSignalChannel();
+    var healthy = testRestartingEntry(&sig, "test-agg-healthy");
+    healthy.supervised.recordSuccess();
+    var gave_up = testRestartingEntry(&sig, "test-agg-given-up");
+    gave_up.respawn_at_ms = test_now_ms;
+    gave_up.supervised.state = .gave_up;
+    var ds = testDaemonState();
+
+    // Whatever a pass marked before (e.g. a healthy entry, or a gateway
+    // restart), the end-of-pass status shows the outage.
+    ds.markRunning("channels");
+    health.markComponentOk("channels");
+    updateChannelsStatus(&ds, &.{ healthy, gave_up });
+    try std.testing.expect(!ds.components[0].?.running);
+    try std.testing.expectEqualStrings(GAVE_UP_REASON, ds.components[0].?.last_error.?);
+    try expectComponentError("channels", GAVE_UP_REASON);
+
+    // A lasting outage is not counted again on every pass.
+    const restarts = ds.components[0].?.restart_count;
+    updateChannelsStatus(&ds, &.{ healthy, gave_up });
+    try std.testing.expectEqual(restarts, ds.components[0].?.restart_count);
+
+    // Once no entry is down, "channels" is running again.
+    updateChannelsStatus(&ds, &.{healthy});
+    try std.testing.expect(ds.components[0].?.running);
+    try std.testing.expectEqualStrings("ok", health.getComponentHealth("channels").?.status);
+}
+
+test "initial spawn failure leaves the polling entry down, supervised and retried" {
+    var reg = dispatch.ChannelRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    var sig = testSignalChannel();
+    const mgr = try ChannelManager.init(std.testing.allocator, &test_manager_config, &reg);
+    defer mgr.deinit();
+    try mgr.entries.append(std.testing.allocator, testIdlePollingEntry(&sig, "test-start-fail"));
+    const entry = &mgr.entries.items[0];
+    var ds = testDaemonState();
+    var spawner = FakeSpawner{ .fail = true };
+    var sleeper = FakeSleeper{};
+
+    // startAll's spawn fails: nothing started, but the entry is down, not skipped.
+    try std.testing.expect(!startPollingEntry(entry, &spawner));
+    const respawn_at = entry.respawn_at_ms orelse return error.TestUnexpectedResult;
+    try expectComponentError("test-start-fail", POLLING_DOWN_REASON);
+    // Nothing started, yet the daemon still runs supervision.
+    try std.testing.expect(mgr.shouldSupervise(0));
+
+    // Passes before the backoff: still down, "channels" says so.
+    spawner.clock_ms = respawn_at - 1;
+    mgr.supervisePass(&ds, &spawner, &sleeper);
+    try std.testing.expectEqual(@as(u32, 1), spawner.calls);
+    try std.testing.expect(!ds.components[0].?.running);
+    try std.testing.expectEqualStrings(POLLING_DOWN_REASON, ds.components[0].?.last_error.?);
+    try expectComponentError("channels", POLLING_DOWN_REASON);
+
+    // Once it has passed the spawn is retried; success brings it back.
+    spawner.fail = false;
+    spawner.clock_ms = respawn_at;
+    mgr.supervisePass(&ds, &spawner, &sleeper);
+    try std.testing.expectEqual(@as(u32, 2), spawner.calls);
+    try std.testing.expect(entry.respawn_at_ms == null);
+    try std.testing.expect(ds.components[0].?.running);
+    try std.testing.expect(!mgr.shouldSupervise(0));
+}
+
+test "entries skipped on purpose are not failed starts" {
+    var reg = dispatch.ChannelRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    var sig = testSignalChannel();
+    var gw = FakeGatewayChannel{};
+    const mgr = try ChannelManager.init(std.testing.allocator, &test_manager_config, &reg);
+    defer mgr.deinit();
+    // A duplicate polling source or a channel without runtime stays idle.
+    try mgr.entries.append(std.testing.allocator, testIdlePollingEntry(&sig, "test-skip-polling"));
+    try mgr.entries.append(std.testing.allocator, testGatewayEntry(&gw, "test-skip-gateway"));
+
+    try std.testing.expect(!mgr.hasFailedStarts());
+    try std.testing.expect(!mgr.shouldSupervise(0));
+    try std.testing.expect(mgr.shouldSupervise(1));
+    try std.testing.expectEqual(@as(?[]const u8, null), channelsDownReason(mgr.entries.items));
+
+    // A gateway whose start failed (startAll records the failure) counts.
+    mgr.entries.items[1].supervised.recordFailure();
+    try std.testing.expect(mgr.shouldSupervise(0));
+}
+
+test "a given-up gateway does not bump the channels restart count every pass" {
+    var reg = dispatch.ChannelRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    var gw = FakeGatewayChannel{ .healthy = false };
+    const mgr = try ChannelManager.init(std.testing.allocator, &test_manager_config, &reg);
+    defer mgr.deinit();
+    var entry = testGatewayEntry(&gw, "test-gw-gave-up");
+    entry.supervised.restart_count = entry.supervised.max_restarts;
+    entry.supervised.state = .gave_up;
+    try mgr.entries.append(std.testing.allocator, entry);
+    var ds = testDaemonState();
+    var spawner = FakeSpawner{ .fail = false };
+    var sleeper = FakeSleeper{};
+
+    const before = ds.components[0].?.restart_count;
+    var pass: u32 = 0;
+    while (pass < 3) : (pass += 1) mgr.supervisePass(&ds, &spawner, &sleeper);
+
+    try std.testing.expectEqual(before + 1, ds.components[0].?.restart_count);
+    try std.testing.expectEqualStrings(GAVE_UP_REASON, ds.components[0].?.last_error.?);
+    try expectComponentError("test-gw-gave-up", GAVE_UP_REASON);
+    try std.testing.expectEqual(@as(u32, 0), gw.starts);
+}
+
+test "a gateway restart does not show channels running while another entry is down" {
+    var reg = dispatch.ChannelRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    var gw = FakeGatewayChannel{ .healthy = false };
+    var sig = testSignalChannel();
+    const mgr = try ChannelManager.init(std.testing.allocator, &test_manager_config, &reg);
+    defer mgr.deinit();
+    var gateway = testGatewayEntry(&gw, "test-gw-restart");
+    gateway.supervised.recordSuccess();
+    try mgr.entries.append(std.testing.allocator, gateway);
+    var down = testIdlePollingEntry(&sig, "test-gw-mixed-down");
+    down.supervised.recordFailure();
+    down.respawn_at_ms = test_now_ms;
+    try mgr.entries.append(std.testing.allocator, down);
+
+    var ds = testDaemonState();
+    updateChannelsStatus(&ds, mgr.entries.items);
+    try std.testing.expect(!ds.components[0].?.running);
+
+    // The gateway (first) restarts successfully; the down polling entry
+    // (second) is retried in the same pass and fails again. Its spawner looks
+    // at "channels" mid-pass, after the gateway restart.
+    var spawner = FakeSpawner{ .fail = true, .watch = &ds };
+    var sleeper = FakeSleeper{};
+    mgr.supervisePass(&ds, &spawner, &sleeper);
+
+    try std.testing.expectEqual(@as(u32, 1), gw.starts);
+    try std.testing.expectEqual(dispatch.SupervisedChannel.State.running, mgr.entries.items[0].supervised.state);
+    try std.testing.expect(sleeper.slept_ms > 0);
+    try std.testing.expectEqual(@as(?bool, false), spawner.saw_channels_running);
+    try std.testing.expect(!ds.components[0].?.running);
+    try std.testing.expectEqualStrings(POLLING_DOWN_REASON, ds.components[0].?.last_error.?);
+    try expectComponentError("channels", POLLING_DOWN_REASON);
+}
+
+test "a polling entry down after a failed spawn keeps its source claim" {
+    var sig_a = testSignalChannel();
+    var sig_b = testSignalChannel();
+    var spawner = FakeSpawner{ .fail = true };
+    var entries = [_]Entry{
+        testIdlePollingEntry(&sig_a, "test-claim-a"),
+        testIdlePollingEntry(&sig_b, "test-claim-b"),
+    };
+    // startAll: the first account's spawn fails...
+    try std.testing.expect(!startPollingEntry(&entries[0], &spawner));
+    // ...and the second account on the same source is still a duplicate.
+    const desc = channel_adapters.findPollingDescriptor("signal").?;
+    try std.testing.expect(ChannelManager.isPollingSourceDuplicate(std.testing.allocator, &entries, 1, desc));
+}
+
+test "a down polling entry stands down instead of respawning beside a live owner" {
+    var reg = dispatch.ChannelRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    var sig_a = testSignalChannel();
+    var sig_b = testSignalChannel();
+    const mgr = try ChannelManager.init(std.testing.allocator, &test_manager_config, &reg);
+    defer mgr.deinit();
+    var owner = testIdlePollingEntry(&sig_a, "test-yield-owner");
+    owner.supervised.recordSuccess();
+    try mgr.entries.append(std.testing.allocator, owner);
+    var down = testIdlePollingEntry(&sig_b, "test-yield-down");
+    down.supervised.recordFailure();
+    down.respawn_at_ms = test_now_ms;
+    try mgr.entries.append(std.testing.allocator, down);
+    var ds = testDaemonState();
+    var spawner = FakeSpawner{ .fail = false };
+    var sleeper = FakeSleeper{};
+
+    mgr.supervisePass(&ds, &spawner, &sleeper);
+
+    // Not spawned: it is now a skipped duplicate, not down and not retried.
+    try std.testing.expectEqual(@as(u32, 0), spawner.calls);
+    const yielded = mgr.entries.items[1];
+    try std.testing.expect(yielded.respawn_at_ms == null);
+    try std.testing.expectEqual(dispatch.SupervisedChannel.State.idle, yielded.supervised.state);
+    try std.testing.expect(ds.components[0].?.running);
+    try std.testing.expect(!mgr.hasFailedStarts());
+}
+
+test "a failed respawn late in a slow pass still waits its backoff" {
+    var reg = dispatch.ChannelRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    var sig = testSignalChannel();
+    const mgr = try ChannelManager.init(std.testing.allocator, &test_manager_config, &reg);
+    defer mgr.deinit();
+    var down = testIdlePollingEntry(&sig, "test-slow-pass");
+    down.supervised.recordFailure();
+    down.respawn_at_ms = test_now_ms;
+    try mgr.entries.append(std.testing.allocator, down);
+    var ds = testDaemonState();
+    // The retry is due at test_now_ms, but the spawn takes 2 minutes to fail.
+    const failed_at = test_now_ms + 2 * std.time.ms_per_min;
+    var spawner = FakeSpawner{ .fail = true, .spawn_takes_ms = 2 * std.time.ms_per_min };
+    var sleeper = FakeSleeper{};
+
+    mgr.supervisePass(&ds, &spawner, &sleeper);
+
+    try std.testing.expectEqual(@as(u32, 1), spawner.calls);
+    const respawn_at = mgr.entries.items[0].respawn_at_ms orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(failed_at + @as(i64, @intCast(mgr.entries.items[0].supervised.currentBackoffMs())), respawn_at);
+    try std.testing.expect(respawn_at > failed_at);
+}
+
+test "a pass reads the clock per entry, so a poll after the pass began is recent" {
+    const allocator = std.testing.allocator;
+    var reg = dispatch.ChannelRegistry.init(allocator);
+    defer reg.deinit();
+    var gw = FakeGatewayChannel{ .healthy = false };
+    var poller = FakeGatewayChannel{ .healthy = false };
+    const mgr = try ChannelManager.init(allocator, &test_manager_config, &reg);
+    defer mgr.deinit();
+
+    // First entry: a gateway restart whose backoff takes the pass past 1 s.
+    var gateway = testGatewayEntry(&gw, "test-clock-gateway");
+    gateway.supervised.recordSuccess();
+    try mgr.entries.append(allocator, gateway);
+
+    // Second entry: a Telegram loop that polled successfully 1 s after the
+    // pass began (mgr.deinit frees the loop state).
+    const tg = try allocator.create(channel_loop.TelegramLoopState);
+    tg.* = channel_loop.TelegramLoopState.init();
+    tg.recordPoll(test_now + 1, true);
+    try mgr.entries.append(allocator, .{
+        .name = "test-clock-poller",
+        .adapter_key = "telegram",
+        .channel = poller.channel(),
+        .listener_type = .polling,
+        .supervised = dispatch.spawnSupervisedChannel(poller.channel(), 5),
+        .polling_state = .{ .telegram = tg },
+    });
+
+    var ds = testDaemonState();
+    var spawner = FakeSpawner{ .fail = false };
+    var sleeper = FakeSleeper{ .clock = &spawner };
+    mgr.supervisePass(&ds, &spawner, &sleeper);
+
+    try std.testing.expectEqual(@as(u32, 1), gw.starts);
+    try std.testing.expect(spawner.clock_ms >= test_now_ms + std.time.ms_per_s);
+    // The poll is recent at the time this entry was checked: no probe, no
+    // failed-probe streak toward a restart.
+    try std.testing.expectEqual(@as(u32, 0), poller.checks);
+    try std.testing.expectEqual(@as(u32, 0), mgr.entries.items[1].probe_failures);
+    try std.testing.expectEqualStrings("ok", health.getComponentHealth("test-clock-poller").?.status);
 }
 
 test "pollingLastSuccessfulPoll is tracked for telegram and weixin only" {

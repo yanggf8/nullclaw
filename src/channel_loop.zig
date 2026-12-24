@@ -1583,6 +1583,18 @@ pub fn runTelegramLoop(
     const enable_parallel = max_parallel_tasks > 1;
 
     while (!loop_state.stop_requested.load(.acquire) and !daemon.isShutdownRequested()) {
+        // After an error reply (409/401/429, unparsable body) wait out the
+        // backoff / retry_after the channel recorded, also as the first step of
+        // a respawned thread. Record activity first: the wait is capped at
+        // telegram.POLL_RETRY_AFTER_MAX_SECS (300 s), inside the supervisor's
+        // 600 s stale threshold, so a waiting thread is not judged stuck.
+        const wait_ms = telegram.pollWaitMs(std_compat.time.milliTimestamp(), tg_ptr.poll_not_before_ms);
+        if (wait_ms > 0) {
+            loop_state.last_activity.store(std_compat.time.timestamp(), .release);
+            sleepUnlessStopped(wait_ms, &loop_state.stop_requested);
+            continue;
+        }
+
         const messages = tg_ptr.pollUpdates(allocator) catch |err| {
             log.warn("Telegram poll error: {}", .{err});
             loop_state.recordPoll(std_compat.time.timestamp(), false);
@@ -1864,7 +1876,24 @@ pub fn runTelegramLoop(
             .send_fn = sendTelegramSubagentResult,
         });
 
-        health.markComponentOk("telegram");
+        // An error reply ({"ok":false,...}) is not proof of health.
+        if (tg_ptr.last_poll_api_ok) health.markComponentOk("telegram");
+    }
+}
+
+/// Slice length for sleepUnlessStopped: how late a stop request may be noticed.
+const STOPPABLE_SLEEP_SLICE_MS: u64 = 100;
+
+/// Sleep for `delay_ms` in short slices, returning early once `stop_requested`
+/// is set or a daemon shutdown is requested, so a backoff never delays a
+/// supervisor restart or shutdown by more than one slice.
+fn sleepUnlessStopped(delay_ms: u64, stop_requested: *const Atomic(bool)) void {
+    var remaining = delay_ms;
+    while (remaining > 0) {
+        if (stop_requested.load(.acquire) or daemon.isShutdownRequested()) return;
+        const slice: u64 = @min(remaining, STOPPABLE_SLEEP_SLICE_MS);
+        std_compat.thread.sleep(slice * std.time.ns_per_ms);
+        remaining -= slice;
     }
 }
 
@@ -2637,6 +2666,22 @@ test "TelegramLoopState recordPoll moves last_successful_poll only on api_ok" {
     state.recordPoll(1_080, false);
     try std.testing.expectEqual(@as(i64, 1_080), state.last_activity.load(.acquire));
     try std.testing.expectEqual(@as(i64, 1_030), state.last_successful_poll.load(.acquire));
+}
+
+test "sleepUnlessStopped returns at once when a stop is already requested" {
+    var state = TelegramLoopState.init();
+    state.stop_requested.store(true, .release);
+    const started = std_compat.time.milliTimestamp();
+    // Would block 5 minutes if the stop flag were ignored.
+    sleepUnlessStopped(telegram.POLL_RETRY_AFTER_MAX_SECS * std.time.ms_per_s, &state.stop_requested);
+    try std.testing.expect(std_compat.time.milliTimestamp() - started < 1_000);
+}
+
+test "sleepUnlessStopped with no delay does not sleep" {
+    var state = TelegramLoopState.init();
+    const started = std_compat.time.milliTimestamp();
+    sleepUnlessStopped(0, &state.stop_requested);
+    try std.testing.expect(std_compat.time.milliTimestamp() - started < 1_000);
 }
 
 test "WeixinLoopState recordPoll moves last_successful_poll only on api_ok" {

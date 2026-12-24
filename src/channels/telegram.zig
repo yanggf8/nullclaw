@@ -642,6 +642,86 @@ pub const SmartSplitIterator = struct {
     }
 };
 
+/// Backoff before the next getUpdates after an error reply (`{"ok":false,...}`
+/// or an unparsable body): 1 s, doubling per error reply in a row, capped at
+/// 30 s. Transport errors have their own fixed sleep in the polling loop.
+pub const POLL_ERROR_BACKOFF_INITIAL_MS: u64 = 1_000;
+pub const POLL_ERROR_BACKOFF_MAX_MS: u64 = 30_000;
+/// Upper bound on an honoured `parameters.retry_after`, and so on any wait
+/// before a poll (pollWaitMs). It stays well below the supervisor's 600 s
+/// stale-thread threshold, so a waiting thread does not read as stuck.
+pub const POLL_RETRY_AFTER_MAX_SECS: u64 = 300;
+
+/// Delay before the next getUpdates after `consecutive_errors` error replies
+/// in a row (0 means the last reply was not an error: no delay). A 429 reply's
+/// `retry_after` is honoured, bounded by POLL_RETRY_AFTER_MAX_SECS.
+pub fn pollErrorBackoffMs(consecutive_errors: u32, retry_after_secs: ?u64) u64 {
+    if (consecutive_errors == 0) return 0;
+    var delay: u64 = POLL_ERROR_BACKOFF_INITIAL_MS;
+    var i: u32 = 1;
+    while (i < consecutive_errors and delay < POLL_ERROR_BACKOFF_MAX_MS) : (i += 1) {
+        delay *= 2;
+    }
+    delay = @min(delay, POLL_ERROR_BACKOFF_MAX_MS);
+    if (retry_after_secs) |secs| {
+        const honoured_secs: u64 = @min(secs, POLL_RETRY_AFTER_MAX_SECS);
+        delay = @max(delay, honoured_secs * std.time.ms_per_s);
+    }
+    return delay;
+}
+
+/// How long to wait before the next getUpdates: the time left until
+/// `not_before_ms` (TelegramChannel.poll_not_before_ms), bounded by
+/// POLL_RETRY_AFTER_MAX_SECS in case the wall clock jumped back.
+pub fn pollWaitMs(now_ms: i64, not_before_ms: i64) u64 {
+    if (not_before_ms <= now_ms) return 0;
+    const left: u64 = @intCast(not_before_ms - now_ms);
+    return @min(left, POLL_RETRY_AFTER_MAX_SECS * std.time.ms_per_s);
+}
+
+/// What a getUpdates reply body turned out to be.
+pub const GetUpdatesReply = union(enum) {
+    /// A successful reply: its update list (possibly empty).
+    updates: []const std.json.Value,
+    /// `{"ok":false,...}`: Telegram refused the request (409, 401, 429, ...).
+    api_error: ApiError,
+    /// Not JSON, or JSON that is neither a successful nor an error reply.
+    unparsable,
+
+    pub const ApiError = struct {
+        error_code: ?i64 = null,
+        /// Borrowed from the parsed reply.
+        description: []const u8 = "",
+        /// `parameters.retry_after` in seconds, when the reply carries one.
+        retry_after_secs: ?u64 = null,
+    };
+};
+
+/// Classify a parsed getUpdates reply (a body that is not JSON at all is
+/// `.unparsable` without calling this).
+pub fn classifyGetUpdatesReply(value: std.json.Value) GetUpdatesReply {
+    if (TelegramChannel.getUpdatesResultItems(value)) |items| return .{ .updates = items };
+    if (value != .object) return .unparsable;
+    const ok_val = value.object.get("ok") orelse return .unparsable;
+    if (ok_val != .bool or ok_val.bool) return .unparsable;
+
+    var api_error: GetUpdatesReply.ApiError = .{};
+    if (value.object.get("error_code")) |code| {
+        if (code == .integer) api_error.error_code = code.integer;
+    }
+    if (value.object.get("description")) |desc| {
+        if (desc == .string) api_error.description = desc.string;
+    }
+    if (value.object.get("parameters")) |params| {
+        if (params == .object) {
+            if (params.object.get("retry_after")) |ra| {
+                if (ra == .integer and ra.integer > 0) api_error.retry_after_secs = @intCast(ra.integer);
+            }
+        }
+    }
+    return .{ .api_error = api_error };
+}
+
 /// Telegram channel — uses the Bot API with long-polling (getUpdates).
 /// Splits messages at 4096 chars (Telegram limit).
 pub const TelegramChannel = struct {
@@ -661,6 +741,15 @@ pub const TelegramChannel = struct {
     /// such as `{"ok":false,...}` and transport failures leave it false. The
     /// polling loop reads it to record proof that the API is reachable.
     last_poll_api_ok: bool = false,
+    /// Set by pollUpdates: getUpdates error replies in a row (`{"ok":false,...}`
+    /// or an unparsable body). A successful reply resets it; transport
+    /// failures leave it alone.
+    poll_error_streak: u32 = 0,
+    /// Set by pollUpdates: epoch ms before which the next getUpdates must not
+    /// be sent (error-reply backoff, a 429's retry_after); 0 for none. It lives
+    /// on the channel, not the loop, so a polling thread respawned by the
+    /// supervisor still waits it out (see pollWaitMs).
+    poll_not_before_ms: i64 = 0,
 
     bot_username: ?[]const u8 = null,
     bot_user_id: ?i64 = null,
@@ -2548,6 +2637,43 @@ pub const TelegramChannel = struct {
         return result_val.array.items;
     }
 
+    /// Track the getUpdates error-reply streak and set the time before which
+    /// the next poll must not be sent (poll_not_before_ms).
+    /// The first error reply of a streak is logged at warn, later ones at
+    /// debug. Only Telegram's error_code/description are logged, never the
+    /// request URL (it carries the bot token).
+    fn recordPollReply(self: *TelegramChannel, reply: GetUpdatesReply, now_ms: i64) void {
+        switch (reply) {
+            .updates => {
+                if (self.poll_error_streak > 0) {
+                    log.info("Telegram getUpdates ok again after {d} error replies", .{self.poll_error_streak});
+                }
+                self.poll_error_streak = 0;
+                self.poll_not_before_ms = 0;
+            },
+            .api_error => |api_error| {
+                self.poll_error_streak +|= 1;
+                const delay_ms = pollErrorBackoffMs(self.poll_error_streak, api_error.retry_after_secs);
+                self.poll_not_before_ms = now_ms +| std.math.lossyCast(i64, delay_ms);
+                if (self.poll_error_streak == 1) {
+                    log.warn("Telegram getUpdates error reply: error_code={?d} description={s}; retrying in {d} ms", .{ api_error.error_code, api_error.description, delay_ms });
+                } else {
+                    log.debug("Telegram getUpdates error reply #{d}: error_code={?d} description={s}; retrying in {d} ms", .{ self.poll_error_streak, api_error.error_code, api_error.description, delay_ms });
+                }
+            },
+            .unparsable => {
+                self.poll_error_streak +|= 1;
+                const delay_ms = pollErrorBackoffMs(self.poll_error_streak, null);
+                self.poll_not_before_ms = now_ms +| std.math.lossyCast(i64, delay_ms);
+                if (self.poll_error_streak == 1) {
+                    log.warn("Telegram getUpdates reply is not a valid API response; retrying in {d} ms", .{delay_ms});
+                } else {
+                    log.debug("Telegram getUpdates invalid reply #{d}; retrying in {d} ms", .{ self.poll_error_streak, delay_ms });
+                }
+            },
+        }
+    }
+
     /// Poll for updates using long-polling (getUpdates) via curl.
     /// Returns a slice of ChannelMessages allocated on the given allocator.
     /// Voice and audio messages are automatically transcribed via Groq Whisper
@@ -2593,9 +2719,17 @@ pub const TelegramChannel = struct {
         defer allocator.free(resp_body);
 
         // Parse JSON response to extract messages
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp_body, .{}) catch return &.{};
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp_body, .{}) catch {
+            self.recordPollReply(.unparsable, std_compat.time.milliTimestamp());
+            return &.{};
+        };
         defer parsed.deinit();
-        const result_array = getUpdatesResultItems(parsed.value) orelse return &.{};
+        const reply = classifyGetUpdatesReply(parsed.value);
+        self.recordPollReply(reply, std_compat.time.milliTimestamp());
+        const result_array = switch (reply) {
+            .updates => |items| items,
+            .api_error, .unparsable => return &.{},
+        };
         self.last_poll_api_ok = true;
 
         var messages: std.ArrayListUnmanaged(root.ChannelMessage) = .empty;
@@ -5172,6 +5306,115 @@ test "telegram getUpdatesResultItems accepts only a result array" {
             try std.testing.expect(got == null);
         }
     }
+}
+
+test "pollErrorBackoffMs doubles from 1 s to a 30 s cap" {
+    try std.testing.expectEqual(@as(u64, 0), pollErrorBackoffMs(0, null));
+    try std.testing.expectEqual(@as(u64, 1_000), pollErrorBackoffMs(1, null));
+    try std.testing.expectEqual(@as(u64, 2_000), pollErrorBackoffMs(2, null));
+    try std.testing.expectEqual(@as(u64, 4_000), pollErrorBackoffMs(3, null));
+    try std.testing.expectEqual(@as(u64, 16_000), pollErrorBackoffMs(5, null));
+    try std.testing.expectEqual(POLL_ERROR_BACKOFF_MAX_MS, pollErrorBackoffMs(6, null));
+    try std.testing.expectEqual(POLL_ERROR_BACKOFF_MAX_MS, pollErrorBackoffMs(std.math.maxInt(u32), null));
+}
+
+test "pollErrorBackoffMs honours retry_after within a bound" {
+    try std.testing.expectEqual(@as(u64, 7_000), pollErrorBackoffMs(1, 7));
+    // A shorter retry_after never shortens the grown backoff.
+    try std.testing.expectEqual(@as(u64, 16_000), pollErrorBackoffMs(5, 2));
+    try std.testing.expectEqual(POLL_RETRY_AFTER_MAX_SECS * std.time.ms_per_s, pollErrorBackoffMs(1, 86_400));
+}
+
+test "classifyGetUpdatesReply tells updates, error replies and junk apart" {
+    const allocator = std.testing.allocator;
+    const Expect = union(enum) {
+        updates: usize,
+        api_error: GetUpdatesReply.ApiError,
+        unparsable,
+    };
+    const Case = struct { body: []const u8, want: Expect };
+    const cases = [_]Case{
+        .{ .body = "{\"ok\":true,\"result\":[]}", .want = .{ .updates = 0 } },
+        .{ .body = "{\"ok\":true,\"result\":[{\"update_id\":1}]}", .want = .{ .updates = 1 } },
+        .{
+            .body = "{\"ok\":false,\"error_code\":409,\"description\":\"Conflict: terminated by other getUpdates request\"}",
+            .want = .{ .api_error = .{ .error_code = 409, .description = "Conflict: terminated by other getUpdates request" } },
+        },
+        .{
+            .body = "{\"ok\":false,\"error_code\":401,\"description\":\"Unauthorized\"}",
+            .want = .{ .api_error = .{ .error_code = 401, .description = "Unauthorized" } },
+        },
+        .{
+            .body = "{\"ok\":false,\"error_code\":429,\"description\":\"Too Many Requests: retry after 7\",\"parameters\":{\"retry_after\":7}}",
+            .want = .{ .api_error = .{ .error_code = 429, .description = "Too Many Requests: retry after 7", .retry_after_secs = 7 } },
+        },
+        .{ .body = "{\"ok\":false}", .want = .{ .api_error = .{} } },
+        .{ .body = "{\"ok\":false,\"parameters\":{\"retry_after\":\"soon\"}}", .want = .{ .api_error = .{} } },
+        .{ .body = "{\"ok\":true,\"result\":{}}", .want = .unparsable },
+        .{ .body = "{\"ok\":true}", .want = .unparsable },
+        .{ .body = "[]", .want = .unparsable },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, case.body, .{});
+        defer parsed.deinit();
+        const got = classifyGetUpdatesReply(parsed.value);
+        switch (case.want) {
+            .updates => |n| try std.testing.expectEqual(n, got.updates.len),
+            .api_error => |want| {
+                try std.testing.expect(got == .api_error);
+                try std.testing.expectEqual(want.error_code, got.api_error.error_code);
+                try std.testing.expectEqualStrings(want.description, got.api_error.description);
+                try std.testing.expectEqual(want.retry_after_secs, got.api_error.retry_after_secs);
+            },
+            .unparsable => try std.testing.expect(got == .unparsable),
+        }
+    }
+}
+
+test "recordPollReply counts error replies in a row and resets on success" {
+    var ch = TelegramChannel.init(std.testing.allocator, "123:ABC", &.{}, &.{}, "allowlist");
+    defer ch.deinitPendingInteractions();
+    const t0: i64 = 1_766_000_000_000;
+
+    ch.recordPollReply(.{ .api_error = .{ .error_code = 409, .description = "Conflict" } }, t0);
+    try std.testing.expectEqual(@as(u32, 1), ch.poll_error_streak);
+    try std.testing.expectEqual(t0 + 1_000, ch.poll_not_before_ms);
+
+    ch.recordPollReply(.{ .api_error = .{ .error_code = 409, .description = "Conflict" } }, t0);
+    try std.testing.expectEqual(@as(u32, 2), ch.poll_error_streak);
+    try std.testing.expectEqual(t0 + 2_000, ch.poll_not_before_ms);
+
+    ch.recordPollReply(.unparsable, t0);
+    try std.testing.expectEqual(@as(u32, 3), ch.poll_error_streak);
+    try std.testing.expectEqual(t0 + 4_000, ch.poll_not_before_ms);
+
+    ch.recordPollReply(.{ .updates = &.{} }, t0);
+    try std.testing.expectEqual(@as(u32, 0), ch.poll_error_streak);
+    try std.testing.expectEqual(@as(u64, 0), pollWaitMs(t0, ch.poll_not_before_ms));
+}
+
+test "a retry_after deadline outlives a polling-thread restart" {
+    // The supervisor's restart replaces the polling thread and its loop state;
+    // the TelegramChannel, and with it the deadline, stays.
+    var ch = TelegramChannel.init(std.testing.allocator, "123:ABC", &.{}, &.{}, "allowlist");
+    defer ch.deinitPendingInteractions();
+    const t0: i64 = 1_766_000_000_000;
+
+    ch.recordPollReply(.{ .api_error = .{ .error_code = 429, .description = "Too Many Requests", .retry_after_secs = 120 } }, t0);
+
+    // A thread respawned 40 s later must still wait the remaining 80 s
+    // before its first poll.
+    try std.testing.expectEqual(@as(u64, 80_000), pollWaitMs(t0 + 40_000, ch.poll_not_before_ms));
+    try std.testing.expectEqual(@as(u64, 0), pollWaitMs(t0 + 120_000, ch.poll_not_before_ms));
+}
+
+test "pollWaitMs is zero once the deadline passed and bounded before it" {
+    const t0: i64 = 1_766_000_000_000;
+    try std.testing.expectEqual(@as(u64, 0), pollWaitMs(t0, 0));
+    try std.testing.expectEqual(@as(u64, 0), pollWaitMs(t0, t0));
+    try std.testing.expectEqual(@as(u64, 1), pollWaitMs(t0, t0 + 1));
+    // A wall clock that jumped back never stretches a wait past the cap.
+    try std.testing.expectEqual(POLL_RETRY_AFTER_MAX_SECS * std.time.ms_per_s, pollWaitMs(t0, t0 + std.time.ms_per_day));
 }
 
 test "telegram isAuthorizedIdentity enforces group allowlist and ids" {
