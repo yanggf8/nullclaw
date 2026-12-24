@@ -2395,28 +2395,49 @@ test "formatCurlCommandForLog matches sensitive names, not values" {
 
 /// Local HTTP server for the stop tests: answers one request with a 200
 /// event stream holding one text delta, then stalls (no end-of-stream event)
-/// with the connection open until curl goes away, at most `stall_ms`.
+/// with the connection open until curl goes away. Until the request is read
+/// it waits with no time limit, as long as curl may still come: the test sets
+/// `client_done` once its curl call returned, which ends every wait.
 const StallingSseServer = struct {
-    const stall_ms: i64 = 3000;
+    /// The stall after the events, timed from when they were written: far
+    /// beyond the tests' 2000 ms stop bound, so only the stop can end curl in
+    /// time, and bounded, so a stop that fails ends the stream (and fails the
+    /// latency check) rather than hanging curlStreamAnthropic, which sets no
+    /// --max-time.
+    const stall_ns: i128 = 30 * std.time.ns_per_s;
+    const poll_slice_ms: i32 = 50;
 
     listener: std_compat.net.Server,
     events: []const u8,
     /// Announce a longer body than is sent and close right after the events,
     /// so curl ends at once with an error exit (partial transfer).
     close_short: bool = false,
+    client_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the stall ran out, before the server closes the stream: a
+    /// stream ended by this timeout was not ended by the stop.
+    stall_expired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    /// Waits until `fd` is readable (true) or the test's call returned
+    /// (false). No time limit: a slow curl is still served; a curl that hangs
+    /// itself is left to the test runner's --test-timeout.
+    fn waitReadable(self: *StallingSseServer, fd: std.posix.fd_t) bool {
+        while (!self.client_done.load(.acquire)) {
+            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&fds, poll_slice_ms) catch return false;
+            if (ready > 0) return true;
+        }
+        return false;
+    }
 
     fn serve(self: *StallingSseServer) void {
         if (comptime builtin.os.tag == .windows) return;
-        // A request that never comes (curl not started, or ended first) must
-        // not hold the test in accept(): wait for it at most `stall_ms`.
-        var listen_fds = [_]std.posix.pollfd{.{ .fd = self.listener.stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        const pending = std.posix.poll(&listen_fds, @intCast(stall_ms)) catch return;
-        if (pending == 0) return;
+        if (!self.waitReadable(self.listener.stream.handle)) return;
         var conn = self.listener.accept() catch return;
         defer conn.stream.close();
         var buf: [4096]u8 = undefined;
         var got: usize = 0;
         while (std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") == null and got < buf.len) {
+            if (!self.waitReadable(conn.stream.handle)) return;
             const n = conn.stream.read(buf[got..]) catch return;
             if (n == 0) return;
             got += n;
@@ -2428,15 +2449,18 @@ const StallingSseServer = struct {
         conn.stream.writeAll(head) catch return;
         conn.stream.writeAll(self.events) catch return;
         if (self.close_short) return;
-        const deadline = std_compat.time.milliTimestamp() + stall_ms;
-        while (std_compat.time.milliTimestamp() < deadline) {
+        const stall_end_ns = std_compat.time.monotonicNanoTimestamp() + stall_ns;
+        while (!self.client_done.load(.acquire) and std_compat.time.monotonicNanoTimestamp() < stall_end_ns) {
             var fds = [_]std.posix.pollfd{.{ .fd = conn.stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            const ready = std.posix.poll(&fds, 50) catch return;
+            const ready = std.posix.poll(&fds, poll_slice_ms) catch return;
             if (ready > 0) {
                 const n = conn.stream.read(&buf) catch return;
                 if (n == 0) return;
             }
         }
+        // The call has not returned, so the stall ran out; the deferred
+        // close comes after this store.
+        if (!self.client_done.load(.acquire)) self.stall_expired.store(true, .release);
     }
 };
 
@@ -2447,6 +2471,9 @@ const StopOnDeltaRecorder = struct {
     stop_on_delta: bool = true,
     text: std.ArrayListUnmanaged(u8) = .empty,
     finals: u32 = 0,
+    /// When the partial text first arrived (monotonic ns); with
+    /// `stop_on_delta`, taken right before the stop flag is set.
+    delta_ns: ?i128 = null,
 
     fn onChunk(ctx: *anyopaque, chunk: root.StreamChunk) void {
         const self: *StopOnDeltaRecorder = @ptrCast(@alignCast(ctx));
@@ -2455,6 +2482,7 @@ const StopOnDeltaRecorder = struct {
             return;
         }
         self.text.appendSlice(std.testing.allocator, chunk.delta) catch unreachable;
+        if (self.delta_ns == null) self.delta_ns = std_compat.time.monotonicNanoTimestamp();
         if (self.stop_on_delta) self.stop.store(true, .release);
     }
 };
@@ -2495,6 +2523,8 @@ fn expectStreamStop(run: StreamStopRun, when: StreamStopWhen) !void {
     defer server.listener.deinit();
     const server_thread = try std.Thread.spawn(.{}, StallingSseServer.serve, .{&server});
     defer server_thread.join();
+    // Runs before the join: once the call returned, curl is gone.
+    defer server.client_done.store(true, .release);
 
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/stream", .{server.listener.listen_address.in.getPort()});
@@ -2508,12 +2538,16 @@ fn expectStreamStop(run: StreamStopRun, when: StreamStopWhen) !void {
     defer rec.text.deinit(allocator);
     if (when == .before_wait) test_stop_before_wait = &stop;
     defer test_stop_before_wait = null;
-    const start_ms = std_compat.time.milliTimestamp();
+    // Mid-stream, curl's --max-time (60 s) outlasts the server's 30 s stall,
+    // so only the stop or that stall can end the stream, and `stall_expired`
+    // tells them apart even if the partial text reached the callback late.
+    // Before the wait the server closes at once: no stall to outlast.
+    const max_time_secs: u64 = if (when == .mid_stream) 60 else 10;
     const result = switch (run) {
-        .openai => curlStream(allocator, url, "{}", null, &.{}, 10, StopOnDeltaRecorder.onChunk, @ptrCast(&rec)),
+        .openai => curlStream(allocator, url, "{}", null, &.{}, max_time_secs, StopOnDeltaRecorder.onChunk, @ptrCast(&rec)),
         .anthropic => curlStreamAnthropic(allocator, url, "{}", &.{}, StopOnDeltaRecorder.onChunk, @ptrCast(&rec)),
     };
-    const elapsed_ms = std_compat.time.milliTimestamp() - start_ms;
+    const returned_ns = std_compat.time.monotonicNanoTimestamp();
     if (result) |reply| {
         if (reply.content) |c| allocator.free(c);
         if (reply.reasoning_content) |r| allocator.free(r);
@@ -2525,8 +2559,15 @@ fn expectStreamStop(run: StreamStopRun, when: StreamStopWhen) !void {
     try std.testing.expectEqualStrings("partial", rec.text.items);
     // No completion signal for a cancelled stream.
     try std.testing.expectEqual(@as(u32, 0), rec.finals);
-    // Well under the server's stall: the stop ended curl.
-    try std.testing.expect(elapsed_ms < 2000);
+    // Timed from the partial text, not from the call: curl's start and
+    // connect, slow under load, are not what is measured. Mid-stream, the
+    // stop was set then and the server stalls until curl goes away, so a
+    // prompt return means the stop ended curl. Before the wait, the server
+    // closed right after the text, so the call must not hang past it.
+    const latency_ns = returned_ns - rec.delta_ns.?;
+    try std.testing.expect(latency_ns < 2000 * std.time.ns_per_ms);
+    // A late delta could otherwise meet the stall's end and pass the bound.
+    if (when == .mid_stream) try std.testing.expect(!server.stall_expired.load(.acquire));
 }
 
 test "curlStream stops on the thread stop flag without returning the partial text" {
@@ -2558,6 +2599,8 @@ test "curlStream aborts curl and fails when its cancel watcher cannot start" {
     defer server.listener.deinit();
     const server_thread = try std.Thread.spawn(.{}, StallingSseServer.serve, .{&server});
     defer server_thread.join();
+    // Runs before the join: once the call returned, curl is gone.
+    defer server.client_done.store(true, .release);
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/stream", .{server.listener.listen_address.in.getPort()});
 
@@ -2571,9 +2614,9 @@ test "curlStream aborts curl and fails when its cancel watcher cannot start" {
 
     var rec = StopOnDeltaRecorder{ .stop = &stop, .stop_on_delta = false };
     defer rec.text.deinit(allocator);
-    const start_ms = std_compat.time.milliTimestamp();
+    const start_ns = std_compat.time.monotonicNanoTimestamp();
     const result = curlStream(allocator, url, "{}", null, &.{}, 10, StopOnDeltaRecorder.onChunk, @ptrCast(&rec));
-    const elapsed_ms = std_compat.time.milliTimestamp() - start_ms;
+    const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - start_ns;
     if (result) |reply| {
         if (reply.content) |c| allocator.free(c);
         if (reply.reasoning_content) |r| allocator.free(r);
@@ -2584,7 +2627,9 @@ test "curlStream aborts curl and fails when its cancel watcher cannot start" {
     try std.testing.expect(child_pid != 0);
     // Aborted and reaped: no process (not even a zombie) is left.
     try std.testing.expect(!process_util.processExists(child_pid));
-    try std.testing.expect(elapsed_ms < 2000);
+    // Timed from the call: it only spawns curl and aborts it, with no
+    // network wait, so a prompt return means curl was not left streaming.
+    try std.testing.expect(elapsed_ns < 2000 * std.time.ns_per_ms);
 }
 
 // Regression: a custom provider base_url may carry a credential in its path
