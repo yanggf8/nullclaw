@@ -1598,33 +1598,26 @@ test "run returns once the child is gone even if a descendant that left its grou
     // setsid'd descendant keeps the pipe open, out of reach of the group kill
     // and the timeout, and draining to EOF waited on it for good.
     const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
-    defer allocator.free(tmp_path);
-    const pid_path = try std_compat.fs.path.join(allocator, &.{ tmp_path, "escapee" });
+    var pid_dir = try PidDirForTest.init(allocator);
+    defer pid_dir.cleanup();
+    const pid_path = try std_compat.fs.path.join(allocator, &.{ pid_dir.path, "escapee" });
     defer allocator.free(pid_path);
     const command = try std.fmt.allocPrint(
         allocator,
-        "setsid sh -c 'echo $$ > \"{s}\"; exec sleep 30' >/dev/null & echo out",
+        "setsid sh -c '" ++ publish_pid_sh_for_test ++ " && exec sleep 30' >/dev/null & echo out",
         .{pid_path},
     );
     defer allocator.free(command);
 
     const start_ns = std_compat.time.nanoTimestamp();
-    const result = try run(allocator, &.{ "sh", "-c", command }, .{ .timeout_ns = 20 * std.time.ns_per_s });
+    const result = run(allocator, &.{ "sh", "-c", command }, .{ .timeout_ns = 20 * std.time.ns_per_s }) catch |err| {
+        killLateEscapeeForTest(allocator, pid_path);
+        return err;
+    };
     defer result.deinit(allocator);
     const elapsed_ns = std_compat.time.nanoTimestamp() - start_ns;
 
-    var escapee: ?std.posix.pid_t = null;
-    var i: usize = 0;
-    while (i < 100 and escapee == null) : (i += 1) {
-        if (std_compat.fs.cwd().readFileAlloc(allocator, pid_path, 64)) |bytes| {
-            defer allocator.free(bytes);
-            escapee = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, bytes, " \t\r\n"), 10) catch null;
-        } else |_| {}
-        if (escapee == null) std_compat.thread.sleep(20 * std.time.ns_per_ms);
-    }
+    const escapee = readPidFileForTest(allocator, pid_path, escape_test_ready_wait_ns, null);
     defer if (escapee) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
 
     try std.testing.expect(escapee != null);
@@ -1636,41 +1629,17 @@ test "run returns once the child is gone even if a descendant that left its grou
 test "run stops reading stderr after a timeout even if an escaped descendant keeps writing" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     // The timeout kills the child's group, but a setsid'd descendant that
-    // writes stderr every few ms never lets the drain go idle: without the
-    // stop request, run() read on until max_output_bytes filled.
+    // writes stderr every few ms never lets the drain go idle: run() once read
+    // on until max_output_bytes filled. Either the stop request or the drain's
+    // liveness check ends that on Linux, so this pins the bound and the
+    // watcher test below pins the stop itself.
     const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
-    defer allocator.free(tmp_path);
-    const pid_path = try std_compat.fs.path.join(allocator, &.{ tmp_path, "escapee" });
-    defer allocator.free(pid_path);
-    const command = try std.fmt.allocPrint(
-        allocator,
-        "setsid sh -c 'echo $$ > \"{s}\"; while :; do echo x >&2; sleep 0.01; done' >/dev/null & exec sleep 30",
-        .{pid_path},
-    );
-    defer allocator.free(command);
+    const outcome = try runEscapeTimeoutScenarioForTest(allocator, .writes_stderr);
+    defer outcome.result.deinit(allocator);
+    defer std.posix.kill(outcome.escapee, std.posix.SIG.KILL) catch {};
 
-    const start_ns = std_compat.time.nanoTimestamp();
-    const result = try run(allocator, &.{ "sh", "-c", command }, .{ .timeout_ns = 500 * std.time.ns_per_ms });
-    defer result.deinit(allocator);
-    const elapsed_ns = std_compat.time.nanoTimestamp() - start_ns;
-
-    var escapee: ?std.posix.pid_t = null;
-    var i: usize = 0;
-    while (i < 100 and escapee == null) : (i += 1) {
-        if (std_compat.fs.cwd().readFileAlloc(allocator, pid_path, 64)) |bytes| {
-            defer allocator.free(bytes);
-            escapee = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, bytes, " \t\r\n"), 10) catch null;
-        } else |_| {}
-        if (escapee == null) std_compat.thread.sleep(20 * std.time.ns_per_ms);
-    }
-    defer if (escapee) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
-
-    try std.testing.expect(escapee != null);
-    try std.testing.expect(result.timed_out);
-    try std.testing.expect(elapsed_ns < 5 * std.time.ns_per_s);
+    try std.testing.expect(outcome.result.timed_out);
+    try std.testing.expect(outcome.elapsed_ns < @as(i128, outcome.timeout_ns) + escape_test_return_bound_ns);
 }
 
 test "run returns once the child is gone even if an escaped descendant keeps writing stderr" {
@@ -1678,33 +1647,26 @@ test "run returns once the child is gone even if an escaped descendant keeps wri
     // A writer that escaped the group and writes every few ms keeps the pipe
     // readable, so a liveness check made only when the pipe is idle never ran.
     const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
-    defer allocator.free(tmp_path);
-    const pid_path = try std_compat.fs.path.join(allocator, &.{ tmp_path, "escapee" });
+    var pid_dir = try PidDirForTest.init(allocator);
+    defer pid_dir.cleanup();
+    const pid_path = try std_compat.fs.path.join(allocator, &.{ pid_dir.path, "escapee" });
     defer allocator.free(pid_path);
     const command = try std.fmt.allocPrint(
         allocator,
-        "setsid sh -c 'echo $$ > \"{s}\"; while :; do echo x >&2; sleep 0.01; done' >/dev/null & echo out",
+        "setsid sh -c '" ++ publish_pid_sh_for_test ++ " && while :; do echo x >&2; sleep 0.01; done' >/dev/null & echo out",
         .{pid_path},
     );
     defer allocator.free(command);
 
     const start_ns = std_compat.time.nanoTimestamp();
-    const result = try run(allocator, &.{ "sh", "-c", command }, .{ .timeout_ns = 20 * std.time.ns_per_s });
+    const result = run(allocator, &.{ "sh", "-c", command }, .{ .timeout_ns = 20 * std.time.ns_per_s }) catch |err| {
+        killLateEscapeeForTest(allocator, pid_path);
+        return err;
+    };
     defer result.deinit(allocator);
     const elapsed_ns = std_compat.time.nanoTimestamp() - start_ns;
 
-    var escapee: ?std.posix.pid_t = null;
-    var i: usize = 0;
-    while (i < 100 and escapee == null) : (i += 1) {
-        if (std_compat.fs.cwd().readFileAlloc(allocator, pid_path, 64)) |bytes| {
-            defer allocator.free(bytes);
-            escapee = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, bytes, " \t\r\n"), 10) catch null;
-        } else |_| {}
-        if (escapee == null) std_compat.thread.sleep(20 * std.time.ns_per_ms);
-    }
+    const escapee = readPidFileForTest(allocator, pid_path, escape_test_ready_wait_ns, null);
     defer if (escapee) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
 
     try std.testing.expect(escapee != null);
@@ -1713,58 +1675,155 @@ test "run returns once the child is gone even if an escaped descendant keeps wri
     try std.testing.expect(elapsed_ns < 5 * std.time.ns_per_s);
 }
 
-/// Test aid: the pid a test child wrote to `path`, waiting up to `wait_ns` for
-/// it. Null if it never came.
-fn readPidFileForTest(allocator: std.mem.Allocator, path: []const u8, wait_ns: u64) ?std.posix.pid_t {
+/// Test aid: a private directory for the pid files of the escape tests. It
+/// lives on tmpfs: with the disk busy syncing, creating one file under
+/// `.zig-cache` was seen to block for over 20 s, far beyond any wait here.
+const PidDirForTest = struct {
+    allocator: std.mem.Allocator,
+    path: []u8,
+    /// Set when the directory is on disk because tmpfs was not usable.
+    disk: ?std.testing.TmpDir,
+
+    fn init(allocator: std.mem.Allocator) !PidDirForTest {
+        return initIn(allocator, "/dev/shm");
+    }
+
+    /// Falls back to `std.testing.tmpDir` where `base` is missing or not
+    /// writable (some containers): the tests still hold there, they are only
+    /// exposed to disk stalls again.
+    fn initIn(allocator: std.mem.Allocator, base: []const u8) !PidDirForTest {
+        var random: [12]u8 = undefined;
+        std_compat.crypto.random.bytes(&random);
+        const path = try std.fmt.allocPrint(allocator, "{s}/nullclaw-test-{x}", .{ base, &random });
+        if (std_compat.fs.makeDirAbsolute(path)) |_| {
+            return .{ .allocator = allocator, .path = path, .disk = null };
+        } else |err| {
+            allocator.free(path);
+            std.log.warn("escape test: no pid directory in {s} ({s}); using the disk", .{ base, @errorName(err) });
+        }
+        var disk = std.testing.tmpDir(.{});
+        errdefer disk.cleanup();
+        const disk_path = try std_compat.fs.Dir.wrap(disk.dir).realpathAlloc(allocator, ".");
+        return .{ .allocator = allocator, .path = disk_path, .disk = disk };
+    }
+
+    fn cleanup(self: *PidDirForTest) void {
+        if (self.disk) |*disk| disk.cleanup() else std_compat.fs.deleteTreeAbsolute(self.path) catch {};
+        self.allocator.free(self.path);
+        self.* = undefined;
+    }
+};
+
+test "PidDirForTest removes its directory and falls back to disk without tmpfs" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const saved_level = std.testing.log_level;
+    std.testing.log_level = .err; // the fallback warning is expected here
+    defer std.testing.log_level = saved_level;
+
+    var parent = try PidDirForTest.init(allocator);
+    defer parent.cleanup();
+    const missing = try std_compat.fs.path.join(allocator, &.{ parent.path, "missing" });
+    defer allocator.free(missing);
+
+    for ([_][]const u8{ parent.path, missing }, [_]bool{ false, true }) |base, on_disk| {
+        var dir = try PidDirForTest.initIn(allocator, base);
+        const pid_path = std_compat.fs.path.join(allocator, &.{ dir.path, "pid" }) catch |err| {
+            dir.cleanup();
+            return err;
+        };
+        defer allocator.free(pid_path);
+        {
+            defer dir.cleanup();
+            try std.testing.expectEqual(on_disk, dir.disk != null);
+            const file = try std_compat.fs.createFileAbsolute(pid_path, .{});
+            file.close();
+        }
+        try std.testing.expectError(error.FileNotFound, std_compat.fs.accessAbsolute(std.fs.path.dirname(pid_path).?, .{}));
+    }
+}
+
+/// Shell snippet publishing the shell's pid to the file named by format
+/// argument 0. Written aside and renamed, so a reader sees no pid or the whole
+/// pid: a truncated one would parse and get the wrong process killed.
+/// Always continue it with `&&` and a single command: an escaped process that
+/// could not publish its pid must end, as nobody would know to kill it.
+const publish_pid_sh_for_test = "echo $$ > \"{0s}.tmp\" && mv \"{0s}.tmp\" \"{0s}\"";
+
+/// Test aid: the pid a test child published to `path`, waiting up to `wait_ns`
+/// for it, or until `give_up` is set. Null if it never came.
+fn readPidFileForTest(allocator: std.mem.Allocator, path: []const u8, wait_ns: u64, give_up: ?*const AtomicBool) ?std.posix.pid_t {
     const deadline_ns = deadlineAfter(wait_ns);
     while (true) {
+        // Loaded before the read, so a pid published before the flag is seen.
+        const last_try = if (give_up) |flag| flag.load(.acquire) else false;
         if (std_compat.fs.cwd().readFileAlloc(allocator, path, 64)) |bytes| {
             defer allocator.free(bytes);
             if (std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, bytes, " \t\r\n"), 10)) |pid| return pid else |_| {}
         } else |_| {}
-        if (deadlinePassed(deadline_ns)) return null;
+        if (last_try or deadlinePassed(deadline_ns)) return null;
         std_compat.thread.sleep(20 * std.time.ns_per_ms);
     }
 }
 
-/// Which of the child's pipes the escaped descendant keeps open.
-const EscapedPipeForTest = enum { stdout, stderr };
+/// Test aid for runs that ended without the escaped process in place: give a
+/// late one a moment to show up, so it is killed rather than left running. One
+/// later than that finds its pid directory gone, fails to publish and ends.
+fn killLateEscapeeForTest(allocator: std.mem.Allocator, pid_path: []const u8) void {
+    const pid = readPidFileForTest(allocator, pid_path, 300 * std.time.ns_per_ms, null) orelse return;
+    std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+}
+
+/// What the escaped descendant does with the child's pipes.
+const EscapeeForTest = enum {
+    /// Keeps stdout open without writing.
+    holds_stdout,
+    /// Keeps stderr open without writing.
+    holds_stderr,
+    /// Keeps stderr open and writes to it every few ms.
+    writes_stderr,
+};
 
 /// `sh -c` command for the escape tests. A setsid'd descendant leaves the
-/// child's process group, keeping `held` open, and publishes its pid to
-/// `pid_path` atomically (write, then rename). Only once that file exists does
-/// the child print "ready" — so a "ready" line in the captured stdout proves
-/// the escaped process was in place before any timeout or cancel. The child
-/// then waits on a plain sleep the group kill does reach; with `.stderr` held
-/// it first closes its stdout, so `run` sees stdout EOF before the timeout.
-fn escapedPipeHolderCommandForTest(allocator: std.mem.Allocator, pid_path: []const u8, held: EscapedPipeForTest) ![]u8 {
-    const escapee_redirect = switch (held) {
-        .stdout => "2>/dev/null",
-        .stderr => ">/dev/null",
+/// child's process group, keeps one of its pipes open as `kind` says, and
+/// publishes its pid to `pid_path`. Only once that file exists does the child
+/// print "ready" — so a "ready" line in the captured stdout proves the escaped
+/// process was in place before any timeout or cancel. The child then waits on
+/// a plain sleep the group kill does reach; with `.holds_stderr` it first
+/// closes its stdout, so `run` sees stdout EOF before the timeout.
+fn escapeCommandForTest(allocator: std.mem.Allocator, pid_path: []const u8, kind: EscapeeForTest) ![]u8 {
+    const escapee_tail = switch (kind) {
+        .holds_stdout, .holds_stderr => "exec sleep 30",
+        .writes_stderr => "while :; do echo x >&2; sleep 0.01; done",
     };
-    const child_tail = switch (held) {
-        .stdout => "exec sleep 30",
-        .stderr => "exec sleep 30 >&-",
+    const escapee_redirect = switch (kind) {
+        .holds_stdout => "2>/dev/null",
+        .holds_stderr, .writes_stderr => ">/dev/null",
+    };
+    const child_tail = switch (kind) {
+        .holds_stdout, .writes_stderr => "exec sleep 30",
+        .holds_stderr => "exec sleep 30 >&-",
     };
     return std.fmt.allocPrint(
         allocator,
-        "setsid sh -c 'echo $$ > \"{0s}.tmp\" && mv \"{0s}.tmp\" \"{0s}\"; exec sleep 30' {1s} & " ++
-            "while [ ! -s \"{0s}\" ]; do sleep 0.01; done; echo ready; {2s}",
-        .{ pid_path, escapee_redirect, child_tail },
+        "setsid sh -c '" ++ publish_pid_sh_for_test ++ " && {1s}' {2s} & " ++
+            "while [ ! -s \"{0s}\" ]; do sleep 0.01; done; echo ready; {3s}",
+        .{ pid_path, escapee_tail, escapee_redirect, child_tail },
     );
 }
 
 /// How long after its timeout or cancel `run` may take in the escape tests:
 /// the watcher's kill plus the post-stop drain, with ample slack.
 const escape_test_return_bound_ns: i128 = 2 * std.time.ns_per_s;
-/// How long the cancel test waits for the escaped process before cancelling.
+/// How long an escape test waits for the escaped process's pid. Not part of any
+/// time bound under test: it only runs out if the process never came up.
 const escape_test_ready_wait_ns: u64 = 10 * std.time.ns_per_s;
 
 /// Timeouts the timeout escape tests try in turn. A timeout only exercises the
 /// escape if the child got "ready" before it fired; on a loaded machine it may
 /// not, so the run is repeated with a longer timeout. The first is the
 /// unloaded case, the last tolerates heavy load and is still far below the 30 s
-/// the escaped process and the child live.
+/// the child (and an escaped process that only holds a pipe) lives.
 const escape_test_timeouts_ns = [_]u64{
     1500 * std.time.ns_per_ms,
     5 * std.time.ns_per_s,
@@ -1779,7 +1838,7 @@ const EscapeTimeoutRunForTest = struct {
     escapee: std.posix.pid_t,
 };
 
-/// Run the escape scenario holding `held` under the timeouts of
+/// Run the escape scenario of `kind` under the timeouts of
 /// `escape_test_timeouts_ns` until one attempt got "ready" first, and return
 /// that attempt. Earlier attempts, cut short by load, are discarded and any
 /// escaped process they left is killed. Fails with
@@ -1787,30 +1846,33 @@ const EscapeTimeoutRunForTest = struct {
 /// never pass without having exercised the escape.
 fn runEscapeTimeoutScenarioForTest(
     allocator: std.mem.Allocator,
-    tmp_path: []const u8,
-    held: EscapedPipeForTest,
+    kind: EscapeeForTest,
 ) !EscapeTimeoutRunForTest {
     for (escape_test_timeouts_ns, 0..) |timeout_ns, attempt| {
-        var name_buf: [32]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "escapee{d}", .{attempt});
-        const pid_path = try std_compat.fs.path.join(allocator, &.{ tmp_path, name });
+        // One directory per attempt, removed with it: an escaped process of a
+        // discarded attempt must not publish, and live on, during the next.
+        var pid_dir = try PidDirForTest.init(allocator);
+        defer pid_dir.cleanup();
+        const pid_path = try std_compat.fs.path.join(allocator, &.{ pid_dir.path, "escapee" });
         defer allocator.free(pid_path);
-        const command = try escapedPipeHolderCommandForTest(allocator, pid_path, held);
+        const command = try escapeCommandForTest(allocator, pid_path, kind);
         defer allocator.free(command);
 
         const start_ns = std_compat.time.monotonicNanoTimestamp();
-        const result = try run(allocator, &.{ "/bin/sh", "-c", command }, .{ .timeout_ns = timeout_ns });
+        const result = run(allocator, &.{ "/bin/sh", "-c", command }, .{ .timeout_ns = timeout_ns }) catch |err| {
+            killLateEscapeeForTest(allocator, pid_path);
+            return err;
+        };
         const elapsed_ns = std_compat.time.monotonicNanoTimestamp() - start_ns;
 
         // "ready" is printed only after the pid file exists, so the pid is
-        // there at once; without it, give a late escapee a moment to show up
-        // so it can be killed rather than left running.
-        const ready = std.mem.eql(u8, result.stdout, "ready\n");
-        const escapee = readPidFileForTest(allocator, pid_path, if (ready) std.time.ns_per_s else 300 * std.time.ns_per_ms);
-        if (ready) {
-            if (escapee) |pid| return .{ .result = result, .elapsed_ns = elapsed_ns, .timeout_ns = timeout_ns, .escapee = pid };
+        // there at once.
+        if (std.mem.eql(u8, result.stdout, "ready\n")) {
+            if (readPidFileForTest(allocator, pid_path, std.time.ns_per_s, null)) |pid| {
+                return .{ .result = result, .elapsed_ns = elapsed_ns, .timeout_ns = timeout_ns, .escapee = pid };
+            }
         }
-        if (escapee) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        killLateEscapeeForTest(allocator, pid_path);
         result.deinit(allocator);
         std.log.warn("escape test attempt {d}: not ready before the {d} ms timeout; retrying with a longer one", .{ attempt, timeout_ns / std.time.ns_per_ms });
     }
@@ -1823,12 +1885,7 @@ test "run returns on timeout even if an escaped descendant holds stdout open" {
     // kills the child's group, but a setsid'd descendant keeps the pipe open,
     // so EOF never came and run() outlived its timeout by as long as it lived.
     const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
-    defer allocator.free(tmp_path);
-
-    const outcome = try runEscapeTimeoutScenarioForTest(allocator, tmp_path, .stdout);
+    const outcome = try runEscapeTimeoutScenarioForTest(allocator, .holds_stdout);
     defer outcome.result.deinit(allocator);
     defer std.posix.kill(outcome.escapee, std.posix.SIG.KILL) catch {};
 
@@ -1841,13 +1898,11 @@ test "run returns on timeout even if an escaped descendant holds stdout open" {
 test "run returns on cancel even if an escaped descendant holds stdout open" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
-    defer allocator.free(tmp_path);
-    const pid_path = try std_compat.fs.path.join(allocator, &.{ tmp_path, "escapee" });
+    var pid_dir = try PidDirForTest.init(allocator);
+    defer pid_dir.cleanup();
+    const pid_path = try std_compat.fs.path.join(allocator, &.{ pid_dir.path, "escapee" });
     defer allocator.free(pid_path);
-    const command = try escapedPipeHolderCommandForTest(allocator, pid_path, .stdout);
+    const command = try escapeCommandForTest(allocator, pid_path, .holds_stdout);
     defer allocator.free(command);
 
     var cancel = AtomicBool.init(false);
@@ -1855,11 +1910,15 @@ test "run returns on cancel even if an escaped descendant holds stdout open" {
         res: ?RunResult = null,
         err: ?anyerror = null,
         finished_ns: i128 = 0,
+        done: AtomicBool = AtomicBool.init(false),
     };
     var outcome = Outcome{};
     const Runner = struct {
         fn runThread(alloc: std.mem.Allocator, argv_cmd: []const u8, flag: *const AtomicBool, out: *Outcome) void {
-            defer out.finished_ns = std_compat.time.monotonicNanoTimestamp();
+            defer {
+                out.finished_ns = std_compat.time.monotonicNanoTimestamp();
+                out.done.store(true, .release);
+            }
             out.res = run(alloc, &.{ "/bin/sh", "-c", argv_cmd }, .{ .cancel_flag = flag }) catch |err| {
                 out.err = err;
                 return;
@@ -1868,18 +1927,20 @@ test "run returns on cancel even if an escaped descendant holds stdout open" {
     };
 
     const t = try std.Thread.spawn(.{}, Runner.runThread, .{ allocator, command, &cancel, &outcome });
-    // Cancel only once the escaped process is in place (or after the
-    // generous wait, in which case the asserts below fail).
-    const escapee = readPidFileForTest(allocator, pid_path, escape_test_ready_wait_ns);
+    // Cancel only once the escaped process is in place (or once run() is
+    // already over or the wait ran out, in which case the checks below fail).
+    const escapee = readPidFileForTest(allocator, pid_path, escape_test_ready_wait_ns, &outcome.done);
     defer if (escapee) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
     const cancel_ns = std_compat.time.monotonicNanoTimestamp();
     cancel.store(true, .release);
     t.join();
+    defer if (outcome.res) |res| res.deinit(allocator);
+    if (escapee == null) killLateEscapeeForTest(allocator, pid_path);
 
+    // run()'s own error first: it also explains a missing escaped process.
+    if (outcome.err) |err| return err;
     try std.testing.expect(escapee != null);
-    try std.testing.expect(outcome.err == null);
     const result = outcome.res orelse return error.TestUnexpectedResult;
-    defer result.deinit(allocator);
     try std.testing.expect(result.interrupted);
     try std.testing.expect(!result.timed_out);
     try std.testing.expect(!result.success);
@@ -1894,12 +1955,7 @@ test "run returns after the timeout when stdout closed early and an escaped desc
     // drain's liveness check also ends it, so here this pins the bound and
     // the watcher test below pins the stop itself.
     const allocator = std.testing.allocator;
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const tmp_path = try std_compat.fs.Dir.wrap(tmp_dir.dir).realpathAlloc(allocator, ".");
-    defer allocator.free(tmp_path);
-
-    const outcome = try runEscapeTimeoutScenarioForTest(allocator, tmp_path, .stderr);
+    const outcome = try runEscapeTimeoutScenarioForTest(allocator, .holds_stderr);
     defer outcome.result.deinit(allocator);
     defer std.posix.kill(outcome.escapee, std.posix.SIG.KILL) catch {};
 
