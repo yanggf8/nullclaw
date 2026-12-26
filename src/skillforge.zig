@@ -432,8 +432,9 @@ fn cloneRepoWithGitFromEnv(
         allocator,
     );
     child.env_map = &git_env;
-    child.stderr_behavior = .Pipe;
-    child.stdout_behavior = .Pipe;
+    // Unused, and an unread pipe would block git once it is full.
+    child.stderr_behavior = .Ignore;
+    child.stdout_behavior = .Ignore;
 
     child.spawn() catch return error.CloneSpawnFailed;
     const term = child.wait() catch return error.CloneWaitFailed;
@@ -1176,6 +1177,57 @@ test "cloneRepoWithGit keeps url credentials out of argv" {
     const argv = try d.readFileAlloc(allocator, "argv", 1 << 16);
     defer allocator.free(argv);
     try std.testing.expectEqualStrings("origin https://example.com/o/r.git\n", argv);
+}
+
+test "cloneRepoWithGit does not block on output beyond the pipe capacity" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = std_compat.fs.Dir.wrap(tmp.dir);
+    try d.makePath("exec");
+    try d.writeFile(.{ .sub_path = "gitconfig", .data = "" });
+    {
+        // Git's https transport (see the test above) inherits git's stderr. This
+        // one writes 1 MiB there in the background and gives up after 20 s, so
+        // that a blocked write fails the test instead of hanging the suite.
+        const f = try d.createFile("exec/git-remote-https", .{});
+        defer f.close();
+        try f.chmod(0o755);
+        try f.writeAll(
+            \\#!/bin/sh
+            \\written="$NULLCLAW_TEST_CAPTURE/written"
+            \\{ head -c 1048576 /dev/zero >&2 && : > "$written"; } < /dev/null > /dev/null &
+            \\i=0
+            \\while [ ! -e "$written" ] && [ "$i" -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+            \\exit 1
+            \\
+        );
+    }
+    const base = try d.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const exec_path = try std_compat.fs.path.join(allocator, &.{ base, "exec" });
+    defer allocator.free(exec_path);
+    const gitconfig = try std_compat.fs.path.join(allocator, &.{ base, "gitconfig" });
+    defer allocator.free(gitconfig);
+    const target = try std_compat.fs.path.join(allocator, &.{ base, "target" });
+    defer allocator.free(target);
+
+    var parent = try process_util.initGitEnvMap(allocator);
+    defer parent.deinit();
+    try parent.put("HOME", base);
+    try parent.put("GIT_CONFIG_GLOBAL", gitconfig);
+    try parent.put("GIT_CONFIG_NOSYSTEM", "1");
+    try parent.put("GIT_TERMINAL_PROMPT", "0");
+    try parent.put("GIT_EXEC_PATH", exec_path);
+    try parent.put("NULLCLAW_TEST_CAPTURE", base);
+
+    cloneRepoWithGitFromEnv(allocator, "https://example.com/o/r.git", target, &parent) catch |err| switch (err) {
+        error.CloneSpawnFailed => return error.SkipZigTest, // git is not installed
+        error.CloneNonZeroExit => {},
+        else => return err,
+    };
+    try d.access("written", .{});
 }
 
 test "cloneRepoWithGit rejects malformed url credentials" {

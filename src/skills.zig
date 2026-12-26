@@ -2584,6 +2584,42 @@ fn installSkillFromWellKnownUrl(
     };
 }
 
+/// Fail before any network access when the workspace itself is missing or not a
+/// directory. It is not created here: a mistyped path must not silently become a
+/// new workspace.
+fn requireWorkspaceDir(allocator: std.mem.Allocator, workspace_dir: []const u8, detail_out: ?*?[]u8) !void {
+    fs_compat.accessPath(workspace_dir, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "workspace directory '{s}' does not exist: run `nullclaw onboard` to create it, or correct the configured workspace path",
+                .{workspace_dir},
+            );
+            defer allocator.free(msg);
+            setInstallErrorDetail(allocator, detail_out, msg);
+            return error.WorkspaceNotFound;
+        },
+        else => return err,
+    };
+    // The path exists. Reject only what is certainly not a directory: on Windows
+    // stat needs read access that installing does not, and reports a
+    // cloud-synced directory as an unknown reparse point.
+    const info = std_compat.fs.cwd().statFile(workspace_dir) catch return;
+    switch (info.kind) {
+        .directory, .sym_link, .unknown => {},
+        else => {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "workspace path '{s}' exists but is not a directory: correct the configured workspace path",
+                .{workspace_dir},
+            );
+            defer allocator.free(msg);
+            setInstallErrorDetail(allocator, detail_out, msg);
+            return error.NotDir;
+        },
+    }
+}
+
 pub fn installSkillWithDetail(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -2595,6 +2631,7 @@ pub fn installSkillWithDetail(
         setInstallErrorDetail(allocator, detail_out, "skill install sources must use https://");
         return error.SkillSecurityAuditFailed;
     }
+    try requireWorkspaceDir(allocator, workspace_dir, detail_out);
     if (isHttpsSource(source)) {
         if (shouldAttemptWellKnownIndex(source)) {
             if (installSkillsFromWellKnownIndex(allocator, source, workspace_dir, detail_out)) {
@@ -2634,6 +2671,7 @@ pub fn installSkillByNameWithDetail(
         setInstallErrorDetail(allocator, detail_out, "skill search query must not be empty");
         return error.SkillNotFound;
     }
+    try requireWorkspaceDir(allocator, workspace_dir, detail_out);
 
     var candidates = skillforge.scout(allocator, trimmed_query) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "skill registry search failed: {s}", .{@errorName(err)}) catch null;
@@ -4093,6 +4131,151 @@ test "installSkillByNameWithDetail rejects empty query" {
     );
     try std.testing.expect(detail != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "must not be empty") != null);
+}
+
+fn expectMissingWorkspaceDetail(detail: ?[]const u8, workspace_dir: []const u8) !void {
+    try std.testing.expect(detail != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, workspace_dir) != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "nullclaw onboard") != null);
+}
+
+test "installSkillWithDetail reports a missing workspace before using the source" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = std_compat.fs.Dir.wrap(tmp.dir);
+    try d.makePath("source");
+    try d.writeFile(.{ .sub_path = "source/SKILL.md", .data = "# Local skill\n" });
+    const base = try d.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const source = try std_compat.fs.path.join(allocator, &.{ base, "source" });
+    defer allocator.free(source);
+    const workspace = try std_compat.fs.path.join(allocator, &.{ base, "workspace" });
+    defer allocator.free(workspace);
+
+    // Nothing listens on port 1 of the loopback, so a request made before the
+    // workspace check would surface as a curl error instead.
+    for ([_][]const u8{
+        "https://127.0.0.1:1/owner/repo.git",
+        "https://127.0.0.1:1/skill.md",
+        "git@127.0.0.1:owner/repo.git",
+        source,
+    }) |missing_source| {
+        var detail: ?[]u8 = null;
+        defer if (detail) |msg| allocator.free(msg);
+        try std.testing.expectError(
+            error.WorkspaceNotFound,
+            installSkillWithDetail(allocator, missing_source, workspace, &detail),
+        );
+        try expectMissingWorkspaceDetail(detail, workspace);
+        try std.testing.expectError(error.FileNotFound, d.access("workspace", .{}));
+    }
+
+    // Only the workspace itself is required: its skills folder is still created.
+    try d.makePath("workspace");
+    try installSkillWithDetail(allocator, source, workspace, null);
+    try d.access("workspace/skills/source/SKILL.md", .{});
+}
+
+test "installSkillByNameWithDetail reports a missing workspace before searching" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = std_compat.fs.Dir.wrap(tmp.dir);
+    const base = try d.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const workspace = try std_compat.fs.path.join(allocator, &.{ base, "workspace" });
+    defer allocator.free(workspace);
+
+    var detail: ?[]u8 = null;
+    defer if (detail) |msg| allocator.free(msg);
+    // In tests the registry search finds nothing, so searching first would
+    // return SkillNotFound.
+    try std.testing.expectError(
+        error.WorkspaceNotFound,
+        installSkillByNameWithDetail(allocator, "some-skill", workspace, &detail),
+    );
+    try expectMissingWorkspaceDetail(detail, workspace);
+    try std.testing.expectError(error.FileNotFound, d.access("workspace", .{}));
+}
+
+test "installSkillWithDetail does not report other workspace access errors as missing" {
+    if (comptime zig_builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var detail: ?[]u8 = null;
+    defer if (detail) |msg| allocator.free(msg);
+    // Longer than NAME_MAX; unlike a permission error it also fails for root.
+    try std.testing.expectError(
+        error.NameTooLong,
+        installSkillWithDetail(allocator, "git@127.0.0.1:owner/repo.git", "/" ++ "a" ** 300, &detail),
+    );
+    try std.testing.expect(detail == null);
+}
+
+fn expectNotDirWorkspaceDetail(detail: ?[]const u8, workspace_path: []const u8) !void {
+    try std.testing.expect(detail != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, workspace_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "not a directory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "onboard") == null);
+}
+
+test "installSkillWithDetail rejects a file as workspace before fetching the source" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = std_compat.fs.Dir.wrap(tmp.dir);
+    try d.writeFile(.{ .sub_path = "workspace", .data = "a file" });
+    const workspace = try d.realpathAlloc(allocator, "workspace");
+    defer allocator.free(workspace);
+
+    var detail: ?[]u8 = null;
+    defer if (detail) |msg| allocator.free(msg);
+    // Fetching first would surface as a curl error: nothing listens there.
+    try std.testing.expectError(
+        error.NotDir,
+        installSkillWithDetail(allocator, "https://127.0.0.1:1/owner/repo.git", workspace, &detail),
+    );
+    try expectNotDirWorkspaceDetail(detail, workspace);
+}
+
+test "installSkillByNameWithDetail rejects a file as workspace before searching" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = std_compat.fs.Dir.wrap(tmp.dir);
+    try d.writeFile(.{ .sub_path = "workspace", .data = "a file" });
+    const workspace = try d.realpathAlloc(allocator, "workspace");
+    defer allocator.free(workspace);
+
+    var detail: ?[]u8 = null;
+    defer if (detail) |msg| allocator.free(msg);
+    // Searching first would return SkillNotFound: in tests the search finds nothing.
+    try std.testing.expectError(
+        error.NotDir,
+        installSkillByNameWithDetail(allocator, "some-skill", workspace, &detail),
+    );
+    try expectNotDirWorkspaceDetail(detail, workspace);
+}
+
+test "installSkillWithDetail accepts a symlink to a directory as workspace" {
+    if (comptime zig_builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = std_compat.fs.Dir.wrap(tmp.dir);
+    try d.makePath("real");
+    try d.makePath("source");
+    try d.writeFile(.{ .sub_path = "source/SKILL.md", .data = "# Local skill\n" });
+    try d.symLink("real", "workspace", .{});
+    const base = try d.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const source = try std_compat.fs.path.join(allocator, &.{ base, "source" });
+    defer allocator.free(source);
+    const workspace = try std_compat.fs.path.join(allocator, &.{ base, "workspace" });
+    defer allocator.free(workspace);
+
+    try installSkillWithDetail(allocator, source, workspace, null);
+    try d.access("real/skills/source/SKILL.md", .{});
 }
 
 test "selectBestSkillCandidate prefers the highest score" {
