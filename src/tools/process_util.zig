@@ -3,6 +3,7 @@ const std_compat = @import("compat");
 const AtomicBool = std.atomic.Value(bool);
 const builtin = @import("builtin");
 const thread_stacks = @import("../thread_stacks.zig");
+const url_percent = @import("../url_percent.zig");
 
 // Win32 APIs used for codepage fallback decoding on Windows.
 extern "kernel32" fn MultiByteToWideChar(
@@ -1022,6 +1023,182 @@ pub fn initGitEnvMapFrom(allocator: std.mem.Allocator, parent: ?*const std_compa
     errdefer env.deinit();
     try scrubGitLocalEnv(&env);
     return env;
+}
+
+/// Private variables through which `GIT_CREDENTIAL_HELPER` receives the
+/// credentials of a clone URL.
+const GIT_USERNAME_ENV = "NULLCLAW_GIT_USERNAME";
+const GIT_PASSWORD_ENV = "NULLCLAW_GIT_PASSWORD";
+
+/// Git credential helper (run by git through its own `sh`): answers `get` from
+/// the private variables and ignores `store` / `erase`. The text is constant,
+/// and `printf` is a shell builtin, so no credential reaches any argv.
+const GIT_CREDENTIAL_HELPER =
+    "!f() { test \"$1\" = get || exit 0; printf 'username=%s\\npassword=%s\\n' \"$" ++
+    GIT_USERNAME_ENV ++ "\" \"$" ++ GIT_PASSWORD_ENV ++ "\"; }; f";
+
+/// A git remote whose credentials were moved out of the URL by
+/// `prepareGitRemote`.
+pub const GitRemote = struct {
+    allocator: std.mem.Allocator,
+    /// The URL for git's argv, without http(s) credentials.
+    url: []u8,
+    /// Decoded credentials, kept to redact git's output.
+    username: ?[]u8 = null,
+    password: ?[]u8 = null,
+    /// The userinfo as spelled in the original URL, for the same purpose.
+    raw_userinfo: ?[]u8 = null,
+
+    pub fn deinit(self: *GitRemote) void {
+        self.allocator.free(self.url);
+        if (self.username) |value| self.allocator.free(value);
+        if (self.password) |value| self.allocator.free(value);
+        if (self.raw_userinfo) |value| self.allocator.free(value);
+    }
+
+    /// Copy of git output with every occurrence of the credentials (decoded,
+    /// percent-encoded, or as spelled in the URL) replaced by `***`. Git names the username in its
+    /// password prompt, and a server's message may repeat either value.
+    pub fn redactOutput(self: *const GitRemote, allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+        var secrets: [6][]const u8 = undefined;
+        var count: usize = 0;
+        var encoded: [2]?[]u8 = .{ null, null };
+        defer for (encoded) |value| if (value) |owned| allocator.free(owned);
+        for ([_]?[]u8{ self.username, self.password }, 0..) |value, i| {
+            const plain = value orelse continue;
+            if (plain.len == 0) continue;
+            encoded[i] = try url_percent.encode(allocator, plain);
+            secrets[count] = plain;
+            secrets[count + 1] = encoded[i].?;
+            count += 2;
+        }
+        if (self.raw_userinfo) |raw| {
+            const colon = std.mem.indexOfScalar(u8, raw, ':') orelse raw.len;
+            for ([_][]const u8{ raw[0..colon], raw[@min(colon + 1, raw.len)..] }) |value| {
+                if (value.len == 0) continue;
+                secrets[count] = value;
+                count += 1;
+            }
+        }
+
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var pos: usize = 0;
+        while (pos < text.len) {
+            // The longest match, so that no tail of a longer one is left over.
+            var matched: usize = 0;
+            for (secrets[0..count]) |secret| {
+                if (std.ascii.startsWithIgnoreCase(text[pos..], secret)) matched = @max(matched, secret.len);
+            }
+            if (matched > 0) {
+                try out.appendSlice(allocator, "***");
+                pos += matched;
+            } else {
+                try out.append(allocator, text[pos]);
+                pos += 1;
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+};
+
+/// Percent-decode one userinfo component. Malformed escapes, and the control
+/// characters git's line-based credential protocol cannot carry, are errors.
+fn decodeGitUserinfo(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < text.len) : (pos += 1) {
+        var byte = text[pos];
+        if (byte == '%') {
+            if (pos + 2 >= text.len) return error.InvalidGitUrlCredentials;
+            const high = std.fmt.charToDigit(text[pos + 1], 16) catch return error.InvalidGitUrlCredentials;
+            const low = std.fmt.charToDigit(text[pos + 2], 16) catch return error.InvalidGitUrlCredentials;
+            byte = high * 16 + low;
+            pos += 2;
+        }
+        if (byte == 0 or byte == '\r' or byte == '\n') return error.InvalidGitUrlCredentials;
+        try out.append(allocator, byte);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn putGitConfig(env: *std_compat.process.EnvMap, index: usize, key: []const u8, value: []const u8) !void {
+    var name_buf: [32]u8 = undefined;
+    try env.put(std.fmt.bufPrint(&name_buf, "GIT_CONFIG_KEY_{d}", .{index}) catch unreachable, key);
+    try env.put(std.fmt.bufPrint(&name_buf, "GIT_CONFIG_VALUE_{d}", .{index}) catch unreachable, value);
+}
+
+/// Move the credentials of an http(s) `url` into `env`, so that they appear in
+/// no argv (git passes the URL on to its transport processes) and not in the
+/// clone's .git/config. `env` must come from `initGitEnvMap*`: it may hold no
+/// GIT_CONFIG_COUNT yet. Any other URL is returned unchanged and adds nothing.
+///
+/// - `user:password@` (either may be empty): a credential helper for exactly
+///   this scheme, host and port supplies both. The user's own helpers are
+///   dropped for that scope, so they neither override nor store them.
+/// - `username@`: only the username is configured; the password still comes
+///   from the user's helpers or prompt, as with the username in the URL.
+///
+/// `error.InvalidGitUrlCredentials`: malformed userinfo, or no host to bind
+/// the credentials to.
+pub fn prepareGitRemote(allocator: std.mem.Allocator, url: []const u8, env: *std_compat.process.EnvMap) !GitRemote {
+    std.debug.assert(env.get("GIT_CONFIG_COUNT") == null);
+
+    const authority_start: usize = if (std.ascii.startsWithIgnoreCase(url, "https://"))
+        "https://".len
+    else if (std.ascii.startsWithIgnoreCase(url, "http://"))
+        "http://".len
+    else
+        return .{ .allocator = allocator, .url = try allocator.dupe(u8, url) };
+    const authority_end = std.mem.indexOfAnyPos(u8, url, authority_start, "/?#") orelse url.len;
+    const authority = url[authority_start..authority_end];
+    // The last '@': a raw one in the password must not stay in the URL.
+    const at = std.mem.lastIndexOfScalar(u8, authority, '@') orelse 0;
+    if (at == 0) return .{ .allocator = allocator, .url = try allocator.dupe(u8, url) };
+
+    const userinfo = authority[0..at];
+    const host = authority[at + 1 ..];
+    // Without a host the config scope below would match every host.
+    if (host.len == 0 or host[0] == ':') return error.InvalidGitUrlCredentials;
+
+    const url_scheme = url[0..authority_start];
+    var remote: GitRemote = .{
+        .allocator = allocator,
+        .url = try std.mem.concat(allocator, u8, &.{ url_scheme, url[authority_start + at + 1 ..] }),
+    };
+    errdefer remote.deinit();
+    remote.raw_userinfo = try allocator.dupe(u8, userinfo);
+    const colon = std.mem.indexOfScalar(u8, userinfo, ':');
+    remote.username = try decodeGitUserinfo(allocator, userinfo[0 .. colon orelse userinfo.len]);
+    if (colon) |pos| remote.password = try decodeGitUserinfo(allocator, userinfo[pos + 1 ..]);
+
+    // A URL with userinfo escapes the user's `url.<base>.insteadOf` rewrites
+    // (e.g. https to ssh). Rewriting the clean URL to itself outranks every
+    // shorter prefix. A user rewrite of exactly this complete URL still wins
+    // (git keeps the first of equally long matches), but the credentials stay
+    // bound to the original host.
+    const rewrite_key = try std.fmt.allocPrint(allocator, "url.{s}.insteadOf", .{remote.url});
+    defer allocator.free(rewrite_key);
+    try putGitConfig(env, 0, rewrite_key, remote.url);
+
+    const credential_key = try std.fmt.allocPrint(allocator, "credential.{s}{s}.{s}", .{
+        url_scheme,
+        host,
+        if (remote.password != null) "helper" else "username",
+    });
+    defer allocator.free(credential_key);
+    if (remote.password) |password| {
+        try putGitConfig(env, 1, credential_key, ""); // empty: reset the inherited list
+        try putGitConfig(env, 2, credential_key, GIT_CREDENTIAL_HELPER);
+        try env.put("GIT_CONFIG_COUNT", "3");
+        try env.put(GIT_USERNAME_ENV, remote.username.?);
+        try env.put(GIT_PASSWORD_ENV, password);
+    } else {
+        try putGitConfig(env, 1, credential_key, remote.username.?);
+        try env.put("GIT_CONFIG_COUNT", "2");
+    }
+    return remote;
 }
 
 /// `run` for a `git` child: same behaviour, but the child never sees an
@@ -2627,4 +2804,274 @@ test "scrubGitLocalEnv removes repo-local git variables and keeps the rest" {
     try std.testing.expectEqual(@as(usize, 2), env.count());
     try std.testing.expectEqualStrings("ssh -i key", env.get("GIT_SSH_COMMAND").?);
     try std.testing.expectEqualStrings("/home/x", env.get("HOME").?);
+}
+
+const GitRemoteCase = struct {
+    url: []const u8,
+    clean: []const u8,
+    scope: []const u8,
+    username: []const u8,
+    password: ?[]const u8,
+};
+
+test "prepareGitRemote moves http credentials from the url to the environment" {
+    const allocator = std.testing.allocator;
+    const cases = [_]GitRemoteCase{
+        .{ .url = "https://user_a:test-key@example.com/o/r.git", .clean = "https://example.com/o/r.git", .scope = "https://example.com", .username = "user_a", .password = "test-key" },
+        .{ .url = "http://user_a:test-key@example.com:8080/o/r.git", .clean = "http://example.com:8080/o/r.git", .scope = "http://example.com:8080", .username = "user_a", .password = "test-key" },
+        .{ .url = "HtTpS://user_a:test-key@example.com/r", .clean = "HtTpS://example.com/r", .scope = "HtTpS://example.com", .username = "user_a", .password = "test-key" },
+        // No path, query only, fragment only.
+        .{ .url = "https://u:p@example.com", .clean = "https://example.com", .scope = "https://example.com", .username = "u", .password = "p" },
+        .{ .url = "https://u:p@example.com?a=b@c", .clean = "https://example.com?a=b@c", .scope = "https://example.com", .username = "u", .password = "p" },
+        .{ .url = "https://u:p@example.com#b@c", .clean = "https://example.com#b@c", .scope = "https://example.com", .username = "u", .password = "p" },
+        .{ .url = "https://u:p@example.com/a@b/r.git", .clean = "https://example.com/a@b/r.git", .scope = "https://example.com", .username = "u", .password = "p" },
+        // IPv6.
+        .{ .url = "https://u:p@[::1]:8443/r.git", .clean = "https://[::1]:8443/r.git", .scope = "https://[::1]:8443", .username = "u", .password = "p" },
+        .{ .url = "https://u:p@[2001:db8::1]/r.git", .clean = "https://[2001:db8::1]/r.git", .scope = "https://[2001:db8::1]", .username = "u", .password = "p" },
+        // Raw '@' and ':' in the password: last '@', first ':'.
+        .{ .url = "https://u:p@ss:w@rd@example.com/r", .clean = "https://example.com/r", .scope = "https://example.com", .username = "u", .password = "p@ss:w@rd" },
+        // Percent-decoding; '+' is not a space in userinfo.
+        .{ .url = "https://u%40corp:%3a%2F%25%20+%C3%a9@example.com/r", .clean = "https://example.com/r", .scope = "https://example.com", .username = "u@corp", .password = ":/% +\xc3\xa9" },
+        // Empty password / empty username are still the user:password form.
+        .{ .url = "https://test-token:@example.com/r", .clean = "https://example.com/r", .scope = "https://example.com", .username = "test-token", .password = "" },
+        .{ .url = "https://:p@example.com/r", .clean = "https://example.com/r", .scope = "https://example.com", .username = "", .password = "p" },
+        // Username only.
+        .{ .url = "https://test-token@example.com:444/r", .clean = "https://example.com:444/r", .scope = "https://example.com:444", .username = "test-token", .password = null },
+        .{ .url = "https://a%3Ab@example.com/r", .clean = "https://example.com/r", .scope = "https://example.com", .username = "a:b", .password = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.url});
+        var env = std_compat.process.EnvMap.init(allocator);
+        defer env.deinit();
+        var remote = try prepareGitRemote(allocator, case.url, &env);
+        defer remote.deinit();
+        try std.testing.expectEqualStrings(case.clean, remote.url);
+
+        const rewrite_key = try std.fmt.allocPrint(allocator, "url.{s}.insteadOf", .{case.clean});
+        defer allocator.free(rewrite_key);
+        try std.testing.expectEqualStrings(rewrite_key, env.get("GIT_CONFIG_KEY_0").?);
+        try std.testing.expectEqualStrings(case.clean, env.get("GIT_CONFIG_VALUE_0").?);
+
+        if (case.password) |password| {
+            const helper_key = try std.fmt.allocPrint(allocator, "credential.{s}.helper", .{case.scope});
+            defer allocator.free(helper_key);
+            try std.testing.expectEqualStrings("3", env.get("GIT_CONFIG_COUNT").?);
+            try std.testing.expectEqualStrings(helper_key, env.get("GIT_CONFIG_KEY_1").?);
+            try std.testing.expectEqualStrings("", env.get("GIT_CONFIG_VALUE_1").?);
+            try std.testing.expectEqualStrings(helper_key, env.get("GIT_CONFIG_KEY_2").?);
+            try std.testing.expectEqualStrings(GIT_CREDENTIAL_HELPER, env.get("GIT_CONFIG_VALUE_2").?);
+            try std.testing.expectEqualStrings(case.username, env.get(GIT_USERNAME_ENV).?);
+            try std.testing.expectEqualStrings(password, env.get(GIT_PASSWORD_ENV).?);
+            try std.testing.expectEqual(@as(usize, 9), env.count());
+        } else {
+            const username_key = try std.fmt.allocPrint(allocator, "credential.{s}.username", .{case.scope});
+            defer allocator.free(username_key);
+            try std.testing.expectEqualStrings("2", env.get("GIT_CONFIG_COUNT").?);
+            try std.testing.expectEqualStrings(username_key, env.get("GIT_CONFIG_KEY_1").?);
+            try std.testing.expectEqualStrings(case.username, env.get("GIT_CONFIG_VALUE_1").?);
+            try std.testing.expectEqual(@as(usize, 5), env.count());
+        }
+    }
+}
+
+test "prepareGitRemote passes urls without http credentials through unchanged" {
+    const allocator = std.testing.allocator;
+    const urls = [_][]const u8{
+        "https://example.com/o/r.git",
+        "https://example.com",
+        "https://example.com/a@b/r.git",
+        "https://example.com/r?user=a:b@c",
+        "https://example.com#a:b@c",
+        "https://[::1]:8443/r.git",
+        "https://@example.com/r.git",
+        "ssh://git@example.com/o/r.git",
+        "ssh://user_a:test-key@example.com/o/r.git",
+        "git@example.com:o/r.git",
+        "git://example.com/r.git",
+        "file:///srv/a:b@c/r.git",
+        "/srv/a:b@c/r.git",
+        "C:\\skills\\r",
+        "https",
+        "",
+    };
+    for (urls) |url| {
+        var env = std_compat.process.EnvMap.init(allocator);
+        defer env.deinit();
+        var remote = try prepareGitRemote(allocator, url, &env);
+        defer remote.deinit();
+        try std.testing.expectEqualStrings(url, remote.url);
+        try std.testing.expectEqual(@as(usize, 0), env.count());
+    }
+}
+
+test "prepareGitRemote rejects malformed credentials and leaves the environment alone" {
+    const allocator = std.testing.allocator;
+    const urls = [_][]const u8{
+        "https://u:%zz@example.com/r",
+        "https://u:abc%4@example.com/r",
+        "https://u:abc%@example.com/r",
+        "https://u%2:p@example.com/r",
+        "https://u:a%00b@example.com/r",
+        "https://u:a%0Ab@example.com/r",
+        "https://u:a%0db@example.com/r",
+        "https://a%0ahost=other.example@example.com/r",
+        "https://u:a\nb@example.com/r",
+        // An empty host would make git match the helper against any host.
+        "https://u:p@/r",
+        "https://u:p@:8443/r",
+        "https://u:p@",
+    };
+    for (urls) |url| {
+        errdefer std.debug.print("case: {s}\n", .{url});
+        var env = std_compat.process.EnvMap.init(allocator);
+        defer env.deinit();
+        try std.testing.expectError(error.InvalidGitUrlCredentials, prepareGitRemote(allocator, url, &env));
+        try std.testing.expectEqual(@as(usize, 0), env.count());
+    }
+}
+
+test "GitRemote redactOutput hides credentials in plain and percent-encoded form" {
+    const allocator = std.testing.allocator;
+    var env = std_compat.process.EnvMap.init(allocator);
+    defer env.deinit();
+    var remote = try prepareGitRemote(allocator, "https://to%2Fk%40n:to%2fk%40n-long@example.com/r", &env);
+    defer remote.deinit();
+    const out = try remote.redactOutput(allocator, "fatal: 'https://to%2fk%40n@example.com': to/k@n-long to/k@n");
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("fatal: 'https://***@example.com': *** ***", out);
+
+    // The user's own spelling is neither the decoded nor the canonical form.
+    var spelled_env = std_compat.process.EnvMap.init(allocator);
+    defer spelled_env.deinit();
+    var spelled = try prepareGitRemote(allocator, "https://us%65r_a:sec%72et@example.com/r", &spelled_env);
+    defer spelled.deinit();
+    const spelled_out = try spelled.redactOutput(allocator, "remote: us%65r_a / sec%72et / user_a / secret denied");
+    defer allocator.free(spelled_out);
+    try std.testing.expectEqualStrings("remote: *** / *** / *** / *** denied", spelled_out);
+
+    var plain_env = std_compat.process.EnvMap.init(allocator);
+    defer plain_env.deinit();
+    var plain = try prepareGitRemote(allocator, "https://example.com/r", &plain_env);
+    defer plain.deinit();
+    const same = try plain.redactOutput(allocator, "fatal: boom");
+    defer allocator.free(same);
+    try std.testing.expectEqualStrings("fatal: boom", same);
+}
+
+/// Run the real `git credential <op>` for `request_url` in the environment
+/// `prepareGitRemote` builds for `remote_url`, isolated from the developer's
+/// git config. The only user helper is `user_helper`.
+fn runGitCredentialForTest(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    remote_url: []const u8,
+    op: []const u8,
+    request: []const u8,
+    user_helper: []const u8,
+) !RunResult {
+    var env = try initGitEnvMap(allocator);
+    defer env.deinit();
+    const global = try std.fmt.allocPrint(allocator, "{s}/gitconfig", .{dir});
+    defer allocator.free(global);
+    const request_path = try std.fmt.allocPrint(allocator, "{s}/request", .{dir});
+    defer allocator.free(request_path);
+    {
+        const file = try std_compat.fs.createFileAbsolute(global, .{});
+        defer file.close();
+        try file.writeAll("[credential]\n\thelper = \"");
+        try file.writeAll(user_helper);
+        try file.writeAll("\"\n");
+    }
+    {
+        const file = try std_compat.fs.createFileAbsolute(request_path, .{});
+        defer file.close();
+        try file.writeAll(request);
+    }
+    try env.put("HOME", dir);
+    // The test directory may lie inside a checkout: do not read its config.
+    try env.put("GIT_CEILING_DIRECTORIES", std_compat.fs.path.dirname(dir).?);
+    try env.put("GIT_CONFIG_GLOBAL", global);
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    _ = env.swapRemove("GIT_ASKPASS");
+    _ = env.swapRemove("SSH_ASKPASS");
+    var remote = try prepareGitRemote(allocator, remote_url, &env);
+    defer remote.deinit();
+    return run(allocator, &.{ "sh", "-c", "exec git credential \"$1\" < request", "sh", op }, .{ .cwd = dir, .env_map = &env });
+}
+
+fn gitMissingForTest(allocator: std.mem.Allocator) bool {
+    const result = runGit(allocator, &.{ "git", "--version" }, .{}) catch return true;
+    defer result.deinit(allocator);
+    return !result.success;
+}
+
+test "prepareGitRemote credentials reach git for their own host only" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    if (gitMissingForTest(allocator)) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(dir);
+
+    // Would answer for every host if it were asked, and records every call.
+    const user_helper = "!f() { echo $1 >> $HOME/called; echo username=other; echo password=from-user-helper; }; f";
+    // Decoded: user ` a'$b`, password ` "$HOME\n`x`%s@'; `.
+    const remote_url = "https://%20a%27%24b:%20%22%24HOME%5Cn%60x%60%25s%40%27%3B%20@[::1]:8443/o/r.git";
+
+    {
+        const res = try runGitCredentialForTest(allocator, dir, remote_url, "fill", "url=https://[::1]:8443/o/r.git\n\n", user_helper);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.success);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "username= a'$b\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "password= \"$HOME\\n`x`%s@'; \n") != null);
+    }
+    {
+        const res = try runGitCredentialForTest(allocator, dir, "https://test-token:@example.com/r", "fill", "url=https://example.com/r\n\n", user_helper);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.success);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "username=test-token\n") != null);
+        try std.testing.expect(std.mem.endsWith(u8, res.stdout, "password=\n"));
+    }
+    // The user's helper neither overrode nor stored nor erased anything.
+    for ([_][]const u8{ "approve", "reject" }) |op| {
+        const res = try runGitCredentialForTest(allocator, dir, remote_url, op, "protocol=https\nhost=[::1]:8443\nusername=u\npassword=p\n\n", user_helper);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.success);
+        try std.testing.expectEqualStrings("", res.stdout);
+    }
+    try std.testing.expectError(error.FileNotFound, std_compat.fs.Dir.wrap(tmp.dir).access("called", .{}));
+
+    // Another host, port or scheme gets the user's helper, never ours.
+    for ([_][]const u8{ "url=https://example.com/o/r.git\n\n", "url=https://[::1]/o/r.git\n\n", "url=http://[::1]:8443/o/r.git\n\n" }) |request| {
+        const res = try runGitCredentialForTest(allocator, dir, remote_url, "fill", request, user_helper);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.success);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "password=from-user-helper\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "a'$b") == null);
+    }
+    try std_compat.fs.Dir.wrap(tmp.dir).access("called", .{});
+}
+
+test "prepareGitRemote username only keeps the password with the user's helper" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    if (gitMissingForTest(allocator)) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(dir);
+
+    const user_helper = "!f() { echo password=from-user-helper; }; f";
+    const res = try runGitCredentialForTest(allocator, dir, "https://to%20k%40n@example.com/r", "fill", "url=https://example.com/r\n\n", user_helper);
+    defer res.deinit(allocator);
+    try std.testing.expect(res.success);
+    try std.testing.expect(std.mem.indexOf(u8, res.stdout, "username=to k@n\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.stdout, "password=from-user-helper\n") != null);
+
+    // Not for another host: no username known, so git has to ask and fails.
+    const other = try runGitCredentialForTest(allocator, dir, "https://to%20k%40n@example.com/r", "fill", "url=https://example.org/r\n\n", user_helper);
+    defer other.deinit(allocator);
+    try std.testing.expect(!other.success);
 }

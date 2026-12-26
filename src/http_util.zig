@@ -487,6 +487,26 @@ pub fn redactedUrl(url: []const u8) RedactedUrl {
     return .{ .url = url };
 }
 
+/// `url` rendered with `{f}` without its userinfo and otherwise complete, for
+/// messages to the user. Text without `scheme://` is rendered unchanged.
+pub const UrlWithoutUserinfo = struct {
+    url: []const u8,
+
+    pub fn format(self: UrlWithoutUserinfo, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const url = self.url;
+        const after_scheme: usize = if (std.mem.indexOf(u8, url, "://")) |scheme| scheme + 3 else return w.writeAll(url);
+        const authority_end = std.mem.indexOfAnyPos(u8, url, after_scheme, "/?#") orelse url.len;
+        const authority = url[after_scheme..authority_end];
+        const host_start = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| at + 1 else 0;
+        try w.writeAll(url[0..after_scheme]);
+        try w.writeAll(url[after_scheme + host_start ..]);
+    }
+};
+
+pub fn urlWithoutUserinfo(url: []const u8) UrlWithoutUserinfo {
+    return .{ .url = url };
+}
+
 fn writeCurlConfigLine(file: std_compat.fs.File, key: []const u8, value: []const u8) error{TempFileWriteFailed}!void {
     file.writeAll(key) catch return error.TempFileWriteFailed;
     file.writeAll(" = \"") catch return error.TempFileWriteFailed;
@@ -2380,6 +2400,24 @@ fn expectRedactedUrl(expected: []const u8, url: []const u8) !void {
     var buf: [256]u8 = undefined;
     const out = try std.fmt.bufPrint(&buf, "{f}", .{redactedUrl(url)});
     try std.testing.expectEqualStrings(expected, out);
+}
+
+test "urlWithoutUserinfo drops only the userinfo" {
+    const cases = [_][2][]const u8{
+        .{ "https://user_a:test-key@example.com/o/r.git", "https://example.com/o/r.git" },
+        .{ "https://test-token@example.com:8443", "https://example.com:8443" },
+        .{ "https://u:p@ss@example.com/a@b?c=d@e", "https://example.com/a@b?c=d@e" },
+        .{ "ssh://git@example.com/r.git", "ssh://example.com/r.git" },
+        .{ "https://example.com/a@b", "https://example.com/a@b" },
+        .{ "git@example.com:o/r.git", "git@example.com:o/r.git" },
+        .{ "/srv/skills/a@b", "/srv/skills/a@b" },
+        .{ "", "" },
+    };
+    for (cases) |case| {
+        var buf: [128]u8 = undefined;
+        const out = try std.fmt.bufPrint(&buf, "{f}", .{urlWithoutUserinfo(case[0])});
+        try std.testing.expectEqualStrings(case[1], out);
+    }
 }
 
 test "redactedUrl keeps only scheme, host and port" {

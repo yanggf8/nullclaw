@@ -401,17 +401,34 @@ fn cloneErrorMessage(err: anyerror) []const u8 {
         error.CloneSpawnFailed => "Failed to spawn git clone",
         error.CloneWaitFailed => "Failed to wait for git clone",
         error.CloneNonZeroExit => "git clone exited with non-zero status",
+        error.CloneInvalidCredentials => "Repository URL has malformed credentials",
         error.CloneTerminated => "git clone terminated by signal",
         else => "Failed to clone repository",
     };
 }
 
 fn cloneRepoWithGit(allocator: std.mem.Allocator, repo_url: []const u8, target_path: []const u8) !void {
+    return cloneRepoWithGitFromEnv(allocator, repo_url, target_path, null);
+}
+
+/// `parent_env` is the environment the git child would inherit (null = this
+/// process's). Repo-local git variables in it are always scrubbed.
+fn cloneRepoWithGitFromEnv(
+    allocator: std.mem.Allocator,
+    repo_url: []const u8,
+    target_path: []const u8,
+    parent_env: ?*const std_compat.process.EnvMap,
+) !void {
     // Scrub: clones into a fresh nullclaw-chosen target_path, not the caller's repo.
-    var git_env = process_util.initGitEnvMap(allocator) catch return error.CloneSpawnFailed;
+    var git_env = process_util.initGitEnvMapFrom(allocator, parent_env) catch return error.CloneSpawnFailed;
     defer git_env.deinit();
+    var remote = process_util.prepareGitRemote(allocator, repo_url, &git_env) catch |err| switch (err) {
+        error.InvalidGitUrlCredentials => return error.CloneInvalidCredentials,
+        else => return error.CloneSpawnFailed,
+    };
+    defer remote.deinit();
     var child = std_compat.process.Child.init(
-        &.{ "git", "clone", "--depth", "1", repo_url, target_path },
+        &.{ "git", "clone", "--depth", "1", remote.url, target_path },
         allocator,
     );
     child.env_map = &git_env;
@@ -1115,6 +1132,57 @@ test "integrate verifies cloned skill structure before success" {
     const target_path = try std.fmt.allocPrint(allocator, "{s}/test-skill-1", .{skills_dir});
     defer allocator.free(target_path);
     try std_compat.fs.accessAbsolute(target_path, .{});
+}
+
+test "cloneRepoWithGit keeps url credentials out of argv" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = std_compat.fs.Dir.wrap(tmp.dir);
+    try d.makePath("exec");
+    try d.writeFile(.{ .sub_path = "gitconfig", .data = "" });
+    {
+        // Git runs its https transport as `git-remote-https <remote> <url>`
+        // from GIT_EXEC_PATH; this one records its argv and never connects.
+        const f = try d.createFile("exec/git-remote-https", .{});
+        defer f.close();
+        try f.chmod(0o755);
+        try f.writeAll("#!/bin/sh\necho \"$*\" > \"$NULLCLAW_TEST_CAPTURE/argv\"\nexit 1\n");
+    }
+    const base = try d.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const exec_path = try std_compat.fs.path.join(allocator, &.{ base, "exec" });
+    defer allocator.free(exec_path);
+    const gitconfig = try std_compat.fs.path.join(allocator, &.{ base, "gitconfig" });
+    defer allocator.free(gitconfig);
+    const target = try std_compat.fs.path.join(allocator, &.{ base, "target" });
+    defer allocator.free(target);
+
+    var parent = try process_util.initGitEnvMap(allocator);
+    defer parent.deinit();
+    try parent.put("HOME", base);
+    try parent.put("GIT_CONFIG_GLOBAL", gitconfig);
+    try parent.put("GIT_CONFIG_NOSYSTEM", "1");
+    try parent.put("GIT_TERMINAL_PROMPT", "0");
+    try parent.put("GIT_EXEC_PATH", exec_path);
+    try parent.put("NULLCLAW_TEST_CAPTURE", base);
+
+    cloneRepoWithGitFromEnv(allocator, "https://user_a:test-key@example.com/o/r.git", target, &parent) catch |err| switch (err) {
+        error.CloneSpawnFailed => return error.SkipZigTest, // git is not installed
+        error.CloneNonZeroExit => {},
+        else => return err,
+    };
+    const argv = try d.readFileAlloc(allocator, "argv", 1 << 16);
+    defer allocator.free(argv);
+    try std.testing.expectEqualStrings("origin https://example.com/o/r.git\n", argv);
+}
+
+test "cloneRepoWithGit rejects malformed url credentials" {
+    try std.testing.expectError(
+        error.CloneInvalidCredentials,
+        cloneRepoWithGit(std.testing.allocator, "https://user_a:%zz@example.com/o/r.git", "/nonexistent/target"),
+    );
 }
 
 test "integrate reports clone failures before structure checks" {

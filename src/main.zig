@@ -2661,7 +2661,7 @@ fn runSkills(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
             std.debug.print("Failed to install skill: {s}\n", .{@errorName(err)});
             std_compat.process.exit(1);
         };
-        std.debug.print("Skill installed from: {s}\n", .{direct_source.?});
+        std.debug.print("Skill installed from: {f}\n", .{yc.http_util.urlWithoutUserinfo(direct_source.?)});
     } else if (std.mem.eql(u8, subcmd, "remove")) {
         if (sub_args.len < 2) {
             std.debug.print("Usage: nullclaw skills remove <name>\n", .{});

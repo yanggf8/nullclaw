@@ -1374,7 +1374,7 @@ fn installSkillsFromWellKnownIndex(
 
     if (index_resp.status_code == 404) return error.ManifestNotFound;
     if (index_resp.status_code < 200 or index_resp.status_code >= 300) {
-        const msg = try std.fmt.allocPrint(allocator, "web skill discovery failed: GET {s} returned HTTP {d}", .{ index_url, index_resp.status_code });
+        const msg = try std.fmt.allocPrint(allocator, "web skill discovery failed: GET {f} returned HTTP {d}", .{ http_util.urlWithoutUserinfo(index_url), index_resp.status_code });
         defer allocator.free(msg);
         setInstallErrorDetail(allocator, detail_out, msg);
         return error.ManifestNotFound;
@@ -2384,9 +2384,16 @@ fn installSkillFromGitWithParentEnv(
     // Scrub: clone into a fresh nullclaw-created target, never the caller's (hook's) repo.
     var git_env = try process_util.initGitEnvMapFrom(allocator, parent_env);
     defer git_env.deinit();
+    var remote = process_util.prepareGitRemote(allocator, source, &git_env) catch |err| {
+        if (err == error.InvalidGitUrlCredentials) {
+            setInstallErrorDetail(allocator, detail_out, "git URL has malformed credentials: check its host and percent-encoding");
+        }
+        return err;
+    };
+    defer remote.deinit();
     const clone_result = std_compat.process.Child.run(.{
         .allocator = allocator,
-        .argv = &.{ "git", "clone", "--depth", "1", source },
+        .argv = &.{ "git", "clone", "--depth", "1", remote.url },
         .cwd = skills_dir_path,
         .env_map = &git_env,
         .max_output_bytes = 64 * 1024,
@@ -2404,7 +2411,10 @@ fn installSkillFromGitWithParentEnv(
 
     switch (clone_result.term) {
         .exited => |code| if (code != 0) {
-            const stderr_trimmed = std.mem.trim(u8, clone_result.stderr, " \t\r\n");
+            // Redact before the cap, which could cut a credential in two.
+            const stderr_redacted = try remote.redactOutput(allocator, clone_result.stderr);
+            defer allocator.free(stderr_redacted);
+            const stderr_trimmed = std.mem.trim(u8, stderr_redacted, " \t\r\n");
             if (stderr_trimmed.len > 0) {
                 const stderr_cap = stderr_trimmed[0..@min(stderr_trimmed.len, 2048)];
                 const msg = try std.fmt.allocPrint(allocator, "git clone failed (exit {d}): {s}", .{ code, stderr_cap });
@@ -2525,7 +2535,7 @@ fn installSkillFromWellKnownUrl(
 
         if (resp.status_code == 404) continue;
         if (resp.status_code < 200 or resp.status_code >= 300) {
-            const msg = try std.fmt.allocPrint(allocator, "web skill discovery failed: GET {s} returned HTTP {d}", .{ candidate_url, resp.status_code });
+            const msg = try std.fmt.allocPrint(allocator, "web skill discovery failed: GET {f} returned HTTP {d}", .{ http_util.urlWithoutUserinfo(candidate_url), resp.status_code });
             defer allocator.free(msg);
             setInstallErrorDetail(allocator, detail_out, msg);
             return error.ManifestNotFound;
@@ -2566,7 +2576,7 @@ fn installSkillFromWellKnownUrl(
             defer allocator.free(msg);
             setInstallErrorDetail(allocator, detail_out, msg);
         } else if (fetched_url) |url| {
-            const msg = try std.fmt.allocPrint(allocator, "failed to install skill fetched from {s}: {s}", .{ url, @errorName(err) });
+            const msg = try std.fmt.allocPrint(allocator, "failed to install skill fetched from {f}: {s}", .{ http_util.urlWithoutUserinfo(url), @errorName(err) });
             defer allocator.free(msg);
             setInstallErrorDetail(allocator, detail_out, msg);
         }
@@ -4908,6 +4918,103 @@ test "installSkillFromGit ignores an inherited repo-local git environment" {
     const index_after = try std_compat.fs.cwd().readFileAlloc(allocator, outer_index, 1 << 20);
     defer allocator.free(index_after);
     try std.testing.expectEqualSlices(u8, index_before, index_after);
+}
+
+/// Stands in for git's own https transport: git runs it as
+/// `git-remote-https <remote> <url>` from GIT_EXEC_PATH, so the real
+/// `git clone` runs without a network. Records its own argv (and, where /proc
+/// exists, that of its parent `git remote-https`), the clone's .git/config and the
+/// credentials git resolves, then fails while echoing the credentials back.
+const FAKE_GIT_HTTPS_TRANSPORT =
+    \\#!/bin/sh
+    \\out="$NULLCLAW_TEST_CAPTURE"
+    \\echo "$0 $*" > "$out/argv"
+    \\[ -d /proc/self ] && tr '\0' ' ' < "/proc/$PPID/cmdline" >> "$out/argv"
+    \\cat "$GIT_DIR/config" > "$out/config"
+    \\printf 'url=%s\n\n' "$2" | git credential fill > "$out/filled"
+    \\echo "fatal: Authentication failed for 'https://$NULLCLAW_GIT_USERNAME:$NULLCLAW_GIT_PASSWORD@example.com/'" >&2
+    \\exit 1
+    \\
+;
+
+test "installSkillFromGit keeps url credentials out of argv, git config and errors" {
+    if (comptime zig_builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    if (!checkBinaryExists(allocator, "git")) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = std_compat.fs.Dir.wrap(tmp.dir);
+    try d.makePath("workspace");
+    try d.makePath("exec");
+    try d.writeFile(.{ .sub_path = "gitconfig", .data = "" });
+    {
+        const f = try d.createFile("exec/git-remote-https", .{});
+        defer f.close();
+        try f.chmod(0o755);
+        try f.writeAll(FAKE_GIT_HTTPS_TRANSPORT);
+    }
+    const base = try d.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const workspace = try std_compat.fs.path.join(allocator, &.{ base, "workspace" });
+    defer allocator.free(workspace);
+    const exec_path = try std_compat.fs.path.join(allocator, &.{ base, "exec" });
+    defer allocator.free(exec_path);
+    const gitconfig = try std_compat.fs.path.join(allocator, &.{ base, "gitconfig" });
+    defer allocator.free(gitconfig);
+
+    var parent = try process_util.initGitEnvMap(allocator);
+    defer parent.deinit();
+    try parent.put("HOME", base);
+    try parent.put("GIT_CONFIG_GLOBAL", gitconfig);
+    try parent.put("GIT_CONFIG_NOSYSTEM", "1");
+    try parent.put("GIT_TERMINAL_PROMPT", "0");
+    try parent.put("GIT_EXEC_PATH", exec_path);
+    try parent.put("NULLCLAW_TEST_CAPTURE", base);
+
+    var detail: ?[]u8 = null;
+    defer if (detail) |msg| allocator.free(msg);
+    try std.testing.expectError(
+        error.GitCloneAuthFailed,
+        installSkillFromGitWithParentEnv(allocator, "https://user_a:s3cr%20t@example.com/o/r.git", workspace, &detail, &parent),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "Authentication failed") != null);
+
+    const argv = try d.readFileAlloc(allocator, "argv", 1 << 16);
+    defer allocator.free(argv);
+    const config = try d.readFileAlloc(allocator, "config", 1 << 16);
+    defer allocator.free(config);
+    const filled = try d.readFileAlloc(allocator, "filled", 1 << 16);
+    defer allocator.free(filled);
+    try std.testing.expect(std.mem.indexOf(u8, argv, "git-remote-https origin https://example.com/o/r.git\n") != null);
+    // The parent's command line, NUL-separated in /proc: proves it was captured.
+    if (comptime zig_builtin.os.tag == .linux) {
+        try std.testing.expect(std.mem.indexOf(u8, argv, "git remote-https origin https://example.com/o/r.git ") != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, config, "https://example.com/o/r.git") != null);
+    for ([_][]const u8{ argv, config, detail.? }) |visible| {
+        for ([_][]const u8{ "user_a", "s3cr" }) |secret| {
+            try std.testing.expect(std.mem.indexOf(u8, visible, secret) == null);
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, filled, "username=user_a\npassword=s3cr t\n") != null);
+}
+
+test "installSkillFromGit rejects malformed url credentials without echoing them" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+
+    var detail: ?[]u8 = null;
+    defer if (detail) |msg| allocator.free(msg);
+    try std.testing.expectError(
+        error.InvalidGitUrlCredentials,
+        installSkillFromGit(allocator, "https://user_a:s3cr%zz@example.com/o/r.git", base, &detail),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "s3cr") == null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "user_a") == null);
 }
 
 test "installSkillFromGit supports root markdown-only repository" {
