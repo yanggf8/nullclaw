@@ -125,7 +125,10 @@ pub const McpServer = struct {
         var child = std_compat.process.Child.init(argv_list.items, self.allocator);
         child.stdin_behavior = .Pipe;
         child.stdout_behavior = .Pipe;
-        child.stderr_behavior = .Pipe;
+        // Nothing reads the server's stderr: as a pipe it would fill up and
+        // block a chatty server mid-request. Not inherited either, because
+        // third-party output may carry secrets into our logs.
+        child.stderr_behavior = .Ignore;
         // Put launchers and their descendants in one group so a timed-out MCP
         // request cannot strand wrappers such as flock, ssh, or npx. Unlike
         // `process_util.isolateProcessGroup` (which skips isolation when our
@@ -860,6 +863,45 @@ test "McpServer stdio server revives after a request timeout" {
         id.* = parsed.value.object.get("id").?.integer;
     }
     try std.testing.expect(ids[0] < ids[1]);
+}
+
+/// Fake stdio MCP server: writes `$1` bytes to stderr before answering each
+/// request (notifications carry no id and get no answer). The one result shape
+/// satisfies both `initialize` and `tools/list`. Exits when stdin closes.
+const fake_chatty_mcp_script =
+    \\id=0
+    \\while read -r l; do
+    \\  case "$l" in *'"id":'*) ;; *) continue ;; esac
+    \\  id=$((id + 1))
+    \\  head -c "$1" /dev/zero >&2 || exit 1
+    \\  printf '{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2024-11-05","tools":[]}}\n' "$id"
+    \\done
+;
+
+test "McpServer stdio server logging more than a pipe buffer to stderr still answers" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    // Regression: stderr was a pipe nobody read, so a server blocked once its
+    // log output exceeded the pipe capacity (64 KiB on Linux): within one
+    // request, or added up over several.
+    for ([_][]const u8{ "1048576", "24576" }) |stderr_bytes_per_request| {
+        var server = McpServer.init(std.testing.allocator, .{
+            .name = "chatty",
+            .transport = "stdio",
+            .command = "sh",
+            .args = &.{ "-c", fake_chatty_mcp_script, "sh", stderr_bytes_per_request },
+            // Only waited out when the server blocks; generous for slow machines.
+            .timeout_ms = 10_000,
+        });
+        defer server.deinit();
+
+        try server.connect();
+        for (0..4) |_| {
+            const defs = try server.listTools();
+            defer std.testing.allocator.free(defs);
+            try std.testing.expectEqual(@as(usize, 0), defs.len);
+        }
+    }
 }
 
 test "McpServer stdio server is not resurrected after deinit" {
